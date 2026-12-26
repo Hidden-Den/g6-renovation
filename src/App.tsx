@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { g6Api, normalizeCommandError } from "./api/g6";
+import { DEFAULT_BUILTIN_PROFILES, g6Api, normalizeCommandError } from "./api/g6";
 import type {
   AppStateSnapshot,
   AudioFormatPreset,
@@ -8,11 +8,16 @@ import type {
   DacFilter,
   NavTab,
   OutputTarget,
+  SbImportCandidate,
+  SbImportScanResult,
+  SbxEffect,
+  SmartVolumeMode,
   SpdifOutMode,
 } from "./api/types";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { ConflictBanner } from "./components/ConflictBanner";
 import { ErrorToast } from "./components/ErrorToast";
+import { SbImportDialog } from "./components/SbImportDialog";
 import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
 import { detectInitialLocale, saveLocale, translate, type I18nKey, type Locale } from "./i18n";
@@ -27,6 +32,7 @@ import { DeviceView } from "./views/DeviceView";
 import { OutputView } from "./views/OutputView";
 import { PlaceholderView } from "./views/PlaceholderView";
 import { SettingsView } from "./views/SettingsView";
+import { SoundView } from "./views/SoundView";
 
 const SIDEBAR_STORAGE_KEY = "app_sidebar_width";
 const SIDEBAR_DEFAULT = 260;
@@ -79,6 +85,27 @@ const INITIAL_STATE: AppStateSnapshot = {
     dacFilter: "fast_min",
     sbxActive: false,
     scoutActive: false,
+    dsp: {
+      sbx: {
+        surroundEnabled: false,
+        surroundLevel: 0,
+        crystalizerEnabled: false,
+        crystalizerLevel: 0,
+        bassEnabled: false,
+        bassLevel: 0,
+        bassXover: 80,
+        smartVolumeEnabled: false,
+        smartVolumeLevel: 0,
+        smartVolumeMode: "normal",
+        dialogPlusEnabled: false,
+        dialogPlusLevel: 0,
+      },
+      eq: {
+        enabled: false,
+        preamp: 0,
+        bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      },
+    },
   },
   audio: {
     endpointFound: false,
@@ -97,7 +124,16 @@ const INITIAL_STATE: AppStateSnapshot = {
     destroyOnClose: true,
   },
   sbCommandRunning: false,
+  profiles: DEFAULT_BUILTIN_PROFILES,
+  activeProfileId: null,
 };
+
+function readInitialImportOpen(): boolean {
+  if (typeof window !== "undefined") {
+    return new URLSearchParams(window.location.search).get("import") === "1";
+  }
+  return false;
+}
 
 export function App() {
   const [locale, setLocaleState] = useState<Locale>(detectInitialLocale);
@@ -113,6 +149,10 @@ export function App() {
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [errorToast, setErrorToast] = useState<CommandError | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState<boolean>(readInitialImportOpen);
+  const [importLoading, setImportLoading] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importScan, setImportScan] = useState<SbImportScanResult | null>(null);
 
   // Resizable sidebar + cursor-tracking edge glow
   const [sidebarWidth, setSidebarWidth] = useState<number>(readInitialSidebarWidth);
@@ -121,6 +161,7 @@ export function App() {
   const dragStartRef = useRef<{ x: number; w: number } | null>(null);
   const zoomToastTimerRef = useRef<number | null>(null);
   const volumeSeqRef = useRef(0);
+  const dspSeqRef = useRef(0);
 
   const t = useCallback((key: I18nKey) => translate(locale, key), [locale]);
 
@@ -310,6 +351,112 @@ export function App() {
     void runAction(() => g6Api.refreshState());
   }, [runAction]);
 
+  const runDspQuiet = useCallback((fn: () => Promise<AppStateSnapshot>) => {
+    const seq = ++dspSeqRef.current;
+    void fn()
+      .then((next) => {
+        if (seq === dspSeqRef.current) {
+          setState(next);
+        }
+      })
+      .catch((err) => setErrorToast(normalizeCommandError(err)));
+  }, []);
+
+  const handleSetSbxMaster = useCallback(
+    (enabled: boolean) => runDspQuiet(() => g6Api.setSbxMaster(enabled)),
+    [runDspQuiet]
+  );
+
+  const handleSetScoutMode = useCallback(
+    (enabled: boolean) => runDspQuiet(() => g6Api.setScoutMode(enabled)),
+    [runDspQuiet]
+  );
+
+  const handleSetSbxEffect = useCallback(
+    (effect: SbxEffect, enabled?: boolean, level?: number) =>
+      runDspQuiet(() => g6Api.setSbxEffect(effect, enabled, level)),
+    [runDspQuiet]
+  );
+
+  const handleSetSmartVolumeMode = useCallback(
+    (mode: SmartVolumeMode) => runDspQuiet(() => g6Api.setSmartVolumeMode(mode)),
+    [runDspQuiet]
+  );
+
+  const handleSetBassXover = useCallback(
+    (hz: number) => runDspQuiet(() => g6Api.setBassXover(hz)),
+    [runDspQuiet]
+  );
+
+  const handleSetEqEnabled = useCallback(
+    (enabled: boolean) => runDspQuiet(() => g6Api.setEqEnabled(enabled)),
+    [runDspQuiet]
+  );
+
+  const handleSetEqPreamp = useCallback(
+    (db: number) => runDspQuiet(() => g6Api.setEqPreamp(db)),
+    [runDspQuiet]
+  );
+
+  const handleSetEqBand = useCallback(
+    (bandIndex: number, db: number) => runDspQuiet(() => g6Api.setEqBand(bandIndex, db)),
+    [runDspQuiet]
+  );
+
+  const handleResetEqFlat = useCallback(
+    () => runDspQuiet(() => g6Api.resetEqFlat()),
+    [runDspQuiet]
+  );
+
+  const handleApplyProfile = useCallback(
+    (profileId: string) => void runAction(() => g6Api.applyProfile(profileId)),
+    [runAction]
+  );
+
+  const handleSaveCustomProfile = useCallback(
+    (name: string) => void runAction(() => g6Api.saveCustomProfile(name)),
+    [runAction]
+  );
+
+  const handleDeleteProfile = useCallback(
+    (profileId: string) => void runAction(() => g6Api.deleteProfile(profileId)),
+    [runAction]
+  );
+
+  const handleScanImports = useCallback((customDir?: string) => {
+    setImportLoading(true);
+    void g6Api
+      .scanSbCommandImports(customDir)
+      .then((res) => setImportScan(res))
+      .catch((err) => setErrorToast(normalizeCommandError(err)))
+      .finally(() => setImportLoading(false));
+  }, []);
+
+  const handleOpenImport = useCallback(() => {
+    setImportOpen(true);
+    handleScanImports();
+  }, [handleScanImports]);
+
+  const handleImportItems = useCallback((items: SbImportCandidate[]) => {
+    if (items.length === 0) return;
+    setImporting(true);
+    void g6Api
+      .importSbCommandItems(items)
+      .then((next) => {
+        setState(next);
+        setImportOpen(false);
+        setErrorToast(null);
+      })
+      .catch((err) => setErrorToast(normalizeCommandError(err)))
+      .finally(() => setImporting(false));
+  }, []);
+
+  useEffect(() => {
+    if (importOpen && importScan === null && !importLoading) {
+      handleScanImports();
+    }
+  }, [importOpen, importScan, importLoading, handleScanImports]);
+
   // Split resizer handlers
   const setGlowY = (clientY: number) => {
     const shell = splitShellRef.current;
@@ -383,6 +530,19 @@ export function App() {
         run: () => handleSetDirectMode(!state.hid.directMode),
       },
       {
+        id: "act-scout",
+        label: t("palette.toggleScout"),
+        run: () => handleSetScoutMode(!state.hid.scoutActive),
+      },
+      {
+        id: "act-import",
+        label: t("palette.openImport"),
+        run: () => {
+          setActiveTab("sound");
+          handleOpenImport();
+        },
+      },
+      {
         id: "act-mute",
         label: t("palette.toggleMute"),
         run: () => handleSetMute(!state.audio.muted),
@@ -402,11 +562,14 @@ export function App() {
       t,
       state.hid.output,
       state.hid.directMode,
+      state.hid.scoutActive,
       state.audio.muted,
       theme,
       locale,
       handleSetOutput,
       handleSetDirectMode,
+      handleSetScoutMode,
+      handleOpenImport,
       handleSetMute,
       setTheme,
       setLocale,
@@ -468,14 +631,23 @@ export function App() {
               )}
 
               {activeTab === "sound" && (
-                <PlaceholderView
+                <SoundView
                   t={t}
-                  titleKey="sound.title"
-                  subtitleKey="sound.subtitle"
-                  cardTitleKey="sound.comingSoonTitle"
-                  cardDescKey="sound.comingSoonDesc"
-                  badgeKey="common.badgeM2"
-                  showDirectBanner={state.hid.directMode}
+                  state={state}
+                  busy={busy}
+                  onSetSbxMaster={handleSetSbxMaster}
+                  onSetScoutMode={handleSetScoutMode}
+                  onSetSbxEffect={handleSetSbxEffect}
+                  onSetSmartVolumeMode={handleSetSmartVolumeMode}
+                  onSetBassXover={handleSetBassXover}
+                  onSetEqEnabled={handleSetEqEnabled}
+                  onSetEqPreamp={handleSetEqPreamp}
+                  onSetEqBand={handleSetEqBand}
+                  onResetEqFlat={handleResetEqFlat}
+                  onApplyProfile={handleApplyProfile}
+                  onSaveCustomProfile={handleSaveCustomProfile}
+                  onDeleteProfile={handleDeleteProfile}
+                  onOpenImport={handleOpenImport}
                 />
               )}
 
@@ -579,6 +751,17 @@ export function App() {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         actions={paletteActions}
+      />
+
+      <SbImportDialog
+        t={t}
+        open={importOpen}
+        loading={importLoading}
+        importing={importing}
+        scanResult={importScan}
+        onScan={handleScanImports}
+        onImport={handleImportItems}
+        onClose={() => setImportOpen(false)}
       />
     </div>
   );

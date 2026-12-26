@@ -245,6 +245,62 @@ input[type="range"].g6-slider:active::-webkit-slider-thumb {
   transform: scale(1.1);
 }
 
+/* Vertical monochrome EQ slider (native range input via standard writing-mode) */
+input[type="range"].g6-eq-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  writing-mode: vertical-lr;
+  direction: rtl;
+  width: 1.375rem;
+  height: 8.5rem;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].g6-eq-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+input[type="range"].g6-eq-slider::-webkit-slider-runnable-track {
+  width: 0.25rem;
+  border-radius: 999px;
+  background: linear-gradient(
+    to top,
+    var(--bg-selection) 0%,
+    var(--bg-selection) var(--eq-fill-start, 50%),
+    var(--ink) var(--eq-fill-start, 50%),
+    var(--ink) var(--eq-fill-end, 50%),
+    var(--bg-selection) var(--eq-fill-end, 50%),
+    var(--bg-selection) 100%
+  );
+}
+
+input[type="range"].g6-eq-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 0.8125rem;
+  height: 0.8125rem;
+  margin-left: -0.28125rem;
+  border-radius: 999px;
+  background: var(--ink);
+  border: 2px solid var(--bg-panel);
+  box-shadow: 0 0 0 1px var(--border-control);
+  transition: transform var(--dur-micro) var(--ease-apple-press);
+}
+
+input[type="range"].g6-eq-slider:active::-webkit-slider-thumb {
+  transform: scale(1.1);
+}
+
+input[type="range"].g6-eq-slider:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
 /* Resizable split panel & optional cursor-tracking ink edge glow */
 .split-panel-shell {
   position: relative;
@@ -311,7 +367,8 @@ input[type="range"].g6-slider:active::-webkit-slider-thumb {
   .pressable,
   .animate-surface-enter,
   .split-edge-glow-beam,
-  input[type="range"].g6-slider::-webkit-slider-thumb {
+  input[type="range"].g6-slider::-webkit-slider-thumb,
+  input[type="range"].g6-eq-slider::-webkit-slider-thumb {
     animation: none !important;
     transition: none !important;
     transform: none !important;
