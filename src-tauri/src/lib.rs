@@ -2,15 +2,19 @@
 
 pub mod commands;
 pub mod g6_hid;
+pub mod profiles;
 pub mod protocol;
 pub mod state;
 pub mod tray;
 pub mod win_audio;
 
 use crate::commands::{
-    get_app_state, initial_persisted_state, play_channel_test, refresh_state, set_audio_format,
-    set_channel_layout, set_dac_filter, set_destroy_on_close, set_direct_mode, set_mute,
-    set_output, set_spdif_mode, set_volume, BackendState,
+    apply_profile, delete_profile, get_app_state, import_sb_command_items,
+    initial_persisted_state, initial_profile_store, play_channel_test, refresh_state,
+    reset_eq_flat, save_custom_profile, scan_sb_command_imports, set_audio_format, set_bass_xover,
+    set_channel_layout, set_dac_filter, set_destroy_on_close, set_direct_mode, set_eq_band,
+    set_eq_enabled, set_eq_preamp, set_mute, set_output, set_sbx_effect, set_sbx_master,
+    set_scout_mode, set_smart_volume_mode, set_spdif_mode, set_volume, BackendState,
 };
 use crate::g6_hid::G6WorkerHandle;
 use crate::state::AppStateSnapshot;
@@ -25,10 +29,13 @@ pub fn run() {
     let app = tauri::Builder::default()
         .setup(|app| {
             let (state_path, persisted) = initial_persisted_state();
+            let (profiles_path, profile_store) = initial_profile_store();
             let snapshot = Arc::new(Mutex::new(AppStateSnapshot {
                 audio: read_audio_snapshot().unwrap_or_default(),
                 output_memory: persisted,
                 sb_command_running: is_sb_command_running(),
+                profiles: profile_store.profiles.clone(),
+                active_profile_id: profile_store.active_profile_id.clone(),
                 ..Default::default()
             }));
 
@@ -49,6 +56,9 @@ pub fn run() {
                     hid,
                     snapshot,
                     state_path,
+                    profiles_path,
+                    profiles: Arc::new(Mutex::new(profile_store)),
+                    pending_direct_profile: Arc::new(Mutex::new(None)),
                     audio_write_lock: Arc::new(Mutex::new(())),
                     volume_seq: AtomicU64::new(0),
                 });
@@ -92,6 +102,20 @@ pub fn run() {
             set_channel_layout,
             play_channel_test,
             set_destroy_on_close,
+            set_sbx_master,
+            set_scout_mode,
+            set_sbx_effect,
+            set_smart_volume_mode,
+            set_bass_xover,
+            set_eq_enabled,
+            set_eq_preamp,
+            set_eq_band,
+            reset_eq_flat,
+            apply_profile,
+            save_custom_profile,
+            delete_profile,
+            scan_sb_command_imports,
+            import_sb_command_items,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build G6 Renovation Tauri application");

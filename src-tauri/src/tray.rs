@@ -11,6 +11,9 @@ pub const MENU_OPEN: &str = "tray_open";
 pub const MENU_HP: &str = "tray_hp";
 pub const MENU_SPEAKERS: &str = "tray_speakers";
 pub const MENU_DIRECT: &str = "tray_direct";
+pub const MENU_PROFILE_MUSIC: &str = "tray_profile_music";
+pub const MENU_PROFILE_GAMING: &str = "tray_profile_gaming";
+pub const MENU_PROFILE_MOVIE: &str = "tray_profile_movie";
 pub const MENU_QUIT: &str = "tray_quit";
 
 /// Show existing `"main"` window or recreate WebView2 window after destroy-on-close.
@@ -39,6 +42,10 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
     let spk_item = MenuItem::with_id(app, MENU_SPEAKERS, "Speakers", true, None::<&str>)?;
     let direct_item = MenuItem::with_id(app, MENU_DIRECT, "Toggle Direct Mode", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
+    let p_music = MenuItem::with_id(app, MENU_PROFILE_MUSIC, "Profile · Music", true, None::<&str>)?;
+    let p_gaming = MenuItem::with_id(app, MENU_PROFILE_GAMING, "Profile · Gaming", true, None::<&str>)?;
+    let p_movie = MenuItem::with_id(app, MENU_PROFILE_MOVIE, "Profile · Movie", true, None::<&str>)?;
+    let sep3 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, "Quit", true, None::<&str>)?;
 
     let menu = Menu::with_items(
@@ -50,6 +57,10 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
             &spk_item,
             &direct_item,
             &sep2,
+            &p_music,
+            &p_gaming,
+            &p_movie,
+            &sep3,
             &quit_item,
         ],
     )?;
@@ -80,6 +91,18 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                 tauri::async_runtime::spawn_blocking(move || {
                     let next = !st.snapshot().hid.direct_mode;
                     let _ = st.set_direct_mode_inner(&app_handle, next);
+                });
+            }
+            MENU_PROFILE_MUSIC | MENU_PROFILE_GAMING | MENU_PROFILE_MOVIE => {
+                let profile_id = match event.id().as_ref() {
+                    MENU_PROFILE_MUSIC => "music",
+                    MENU_PROFILE_GAMING => "gaming",
+                    _ => "movie",
+                };
+                let app_handle = app.clone();
+                let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = st.apply_profile_inner(&app_handle, profile_id);
                 });
             }
             MENU_QUIT => {

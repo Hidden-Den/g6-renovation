@@ -1,7 +1,11 @@
 //! Tauri IPC commands and shared backend orchestration.
 
 use crate::g6_hid::{G6Command, G6WorkerHandle, HidConnectionState, HidError, HidSnapshot};
-use crate::protocol::{DacFilter, OutputTarget, SpdifOutMode};
+use crate::profiles::{
+    default_profiles_path, discover_sb_command_dir, scan_sb_command_dir, ProfileStore,
+    SbImportCandidate, SbImportScanResult, SoundProfile,
+};
+use crate::protocol::{DacFilter, OutputTarget, SbxEffect, SmartVolumeMode, SpdifOutMode};
 use crate::state::{default_state_path, AppStateSnapshot, OutputVolumeMemory, PersistedState};
 use crate::win_audio::{
     is_sb_command_running, play_channel_test_tone, read_audio_snapshot, set_format_and_channels,
@@ -113,8 +117,31 @@ pub struct BackendState {
     pub hid: G6WorkerHandle,
     pub snapshot: Arc<Mutex<AppStateSnapshot>>,
     pub state_path: PathBuf,
+    pub profiles_path: PathBuf,
+    pub profiles: Arc<Mutex<ProfileStore>>,
+    pub pending_direct_profile: Arc<Mutex<Option<SoundProfile>>>,
     pub audio_write_lock: Arc<Mutex<()>>,
     pub volume_seq: AtomicU64,
+}
+
+/// Silently store a selected profile behind an active Direct Mode bypass without disabling Direct Mode.
+pub fn apply_profile_behind_direct_mode(
+    state: &mut AppStateSnapshot,
+    store: &mut ProfileStore,
+    profile_id: &str,
+) -> Result<SoundProfile, String> {
+    let profile = store
+        .find(profile_id)
+        .cloned()
+        .ok_or_else(|| "Profile not found".to_string())?;
+    store.active_profile_id = Some(profile.id.clone());
+    state.active_profile_id = store.active_profile_id.clone();
+    state.profiles = store.profiles.clone();
+    state.hid.sbx_active = profile.sbx_master;
+    state.hid.scout_active = profile.scout_mode;
+    state.hid.dsp.sbx = profile.sbx.clone();
+    state.hid.dsp.eq = profile.eq.clone();
+    Ok(profile)
 }
 
 impl BackendState {
@@ -256,7 +283,20 @@ impl BackendState {
         app: &AppHandle,
         enabled: bool,
     ) -> Result<AppStateSnapshot, CommandError> {
-        let hid_snap = self.hid.send(G6Command::SetDirectMode(enabled))?;
+        let mut hid_snap = self.hid.send(G6Command::SetDirectMode(enabled))?;
+        if !enabled {
+            let pending = self.pending_direct_profile.lock().unwrap().take();
+            if let Some(prof) = pending {
+                if let Ok(applied) = self.hid.send(G6Command::ApplyDspProfile {
+                    sbx_master: prof.sbx_master,
+                    scout_mode: prof.scout_mode,
+                    sbx: prof.sbx,
+                    eq: prof.eq,
+                }) {
+                    hid_snap = applied;
+                }
+            }
+        }
         let audio = read_audio_snapshot().unwrap_or_else(|_| self.snapshot.lock().unwrap().audio.clone());
         let snap = {
             let mut guard = self.snapshot.lock().unwrap();
@@ -268,12 +308,96 @@ impl BackendState {
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)
     }
+
+    pub fn apply_profile_inner(
+        &self,
+        app: &AppHandle,
+        profile_id: &str,
+    ) -> Result<AppStateSnapshot, CommandError> {
+        let (is_direct, is_connected) = {
+            let guard = self.snapshot.lock().unwrap();
+            (
+                guard.hid.direct_mode,
+                guard.hid.connection == HidConnectionState::Connected,
+            )
+        };
+
+        if is_direct || !is_connected {
+            let snap = {
+                let mut store = self.profiles.lock().unwrap();
+                let mut guard = self.snapshot.lock().unwrap();
+                let prof = apply_profile_behind_direct_mode(&mut guard, &mut store, profile_id)
+                    .map_err(|msg| CommandError {
+                        code: "ERR_PROFILE_NOT_FOUND".into(),
+                        message: msg,
+                    })?;
+                let _ = store.save(&self.profiles_path);
+                if is_direct {
+                    *self.pending_direct_profile.lock().unwrap() = Some(prof);
+                }
+                guard.clone()
+            };
+            let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+            return Ok(snap);
+        }
+
+        let prof = {
+            let store = self.profiles.lock().unwrap();
+            store.find(profile_id).cloned().ok_or_else(|| CommandError {
+                code: "ERR_PROFILE_NOT_FOUND".into(),
+                message: "Profile not found".into(),
+            })?
+        };
+
+        let hid_snap = self.hid.send(G6Command::ApplyDspProfile {
+            sbx_master: prof.sbx_master,
+            scout_mode: prof.scout_mode,
+            sbx: prof.sbx,
+            eq: prof.eq,
+        })?;
+
+        *self.pending_direct_profile.lock().unwrap() = None;
+        let snap = {
+            let mut store = self.profiles.lock().unwrap();
+            store.active_profile_id = Some(prof.id);
+            let _ = store.save(&self.profiles_path);
+            let mut guard = self.snapshot.lock().unwrap();
+            guard.hid = hid_snap;
+            guard.profiles = store.profiles.clone();
+            guard.active_profile_id = store.active_profile_id.clone();
+            guard.clone()
+        };
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    }
+
+    fn apply_manual_dsp_update(&self, app: &AppHandle, hid_snap: HidSnapshot) -> AppStateSnapshot {
+        let snap = {
+            let mut store = self.profiles.lock().unwrap();
+            if store.active_profile_id.is_some() {
+                store.active_profile_id = None;
+                let _ = store.save(&self.profiles_path);
+            }
+            let mut guard = self.snapshot.lock().unwrap();
+            guard.hid = hid_snap;
+            guard.active_profile_id = None;
+            guard.clone()
+        };
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        snap
+    }
 }
 
 pub fn initial_persisted_state() -> (PathBuf, PersistedState) {
     let path = default_state_path();
     let prefs = PersistedState::load_or_default(&path);
     (path, prefs)
+}
+
+pub fn initial_profile_store() -> (PathBuf, ProfileStore) {
+    let path = default_profiles_path();
+    let store = ProfileStore::load_or_default(&path);
+    (path, store)
 }
 
 #[tauri::command]
@@ -554,6 +678,289 @@ pub async fn set_destroy_on_close(
     Ok(snap)
 }
 
+#[tauri::command]
+pub async fn set_sbx_master(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    enabled: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let hid = st.hid.send(G6Command::SetSbxMaster(enabled))?;
+        Ok(st.apply_manual_dsp_update(&app, hid))
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_scout_mode(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    enabled: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let hid = st.hid.send(G6Command::SetScoutMode(enabled))?;
+        Ok(st.apply_manual_dsp_update(&app, hid))
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_sbx_effect(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    effect: SbxEffect,
+    enabled: Option<bool>,
+    level: Option<u8>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut hid = st.snapshot().hid;
+        if let Some(en) = enabled {
+            hid = st.hid.send(G6Command::SetSbxEffectEnabled(effect, en))?;
+        }
+        if let Some(lvl) = level {
+            hid = st.hid.send(G6Command::SetSbxEffectLevel(effect, lvl))?;
+        }
+        Ok(st.apply_manual_dsp_update(&app, hid))
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_smart_volume_mode(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    mode: SmartVolumeMode,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let hid = st.hid.send(G6Command::SetSmartVolumeMode(mode))?;
+        Ok(st.apply_manual_dsp_update(&app, hid))
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_bass_xover(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    hz: u16,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let hid = st.hid.send(G6Command::SetBassXover(hz))?;
+        Ok(st.apply_manual_dsp_update(&app, hid))
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_eq_enabled(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    enabled: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let hid = st.hid.send(G6Command::SetEqEnabled(enabled))?;
+        Ok(st.apply_manual_dsp_update(&app, hid))
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_eq_preamp(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    db: f32,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let hid = st.hid.send(G6Command::SetEqPreamp(db))?;
+        Ok(st.apply_manual_dsp_update(&app, hid))
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_eq_band(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    band_index: usize,
+    db: f32,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let hid = st.hid.send(G6Command::SetEqBand(band_index, db))?;
+        Ok(st.apply_manual_dsp_update(&app, hid))
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn reset_eq_flat(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let hid = st.hid.send(G6Command::ResetEqFlat)?;
+        Ok(st.apply_manual_dsp_update(&app, hid))
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn apply_profile(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    profile_id: String,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || st.apply_profile_inner(&app, &profile_id))
+        .await
+        .map_err(|e| CommandError {
+            code: "ERR_TASK_JOIN".into(),
+            message: e.to_string(),
+        })?
+}
+
+#[tauri::command]
+pub async fn save_custom_profile(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    name: String,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let hid = state.snapshot.lock().unwrap().hid.clone();
+        let mut store = state.profiles.lock().unwrap();
+        store
+            .save_custom(&name, hid.sbx_active, hid.scout_active, hid.dsp.sbx, hid.dsp.eq)
+            .map_err(|msg| CommandError {
+                code: "ERR_PROFILE_SAVE".into(),
+                message: msg,
+            })?;
+        store.save(&state.profiles_path).map_err(|msg| CommandError {
+            code: "ERR_PROFILE_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        guard.profiles = store.profiles.clone();
+        guard.active_profile_id = store.active_profile_id.clone();
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn delete_profile(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    profile_id: String,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let mut store = state.profiles.lock().unwrap();
+        store.delete_custom(&profile_id).map_err(|msg| CommandError {
+            code: "ERR_PROFILE_DELETE".into(),
+            message: msg,
+        })?;
+        store.save(&state.profiles_path).map_err(|msg| CommandError {
+            code: "ERR_PROFILE_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        guard.profiles = store.profiles.clone();
+        guard.active_profile_id = store.active_profile_id.clone();
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn scan_sb_command_imports(
+    custom_dir: Option<String>,
+) -> Result<SbImportScanResult, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = custom_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(discover_sb_command_dir);
+        match dir {
+            Some(path) if path.is_dir() => Ok(scan_sb_command_dir(&path)),
+            _ => Ok(SbImportScanResult::default()),
+        }
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn import_sb_command_items(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    items: Vec<SbImportCandidate>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let mut store = state.profiles.lock().unwrap();
+        store.import_candidates(&items);
+        store.save(&state.profiles_path).map_err(|msg| CommandError {
+            code: "ERR_PROFILE_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        guard.profiles = store.profiles.clone();
+        guard.active_profile_id = store.active_profile_id.clone();
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +1041,26 @@ mod tests {
         );
         assert_eq!(app.output_memory.speakers.volume, 80);
         assert_eq!(app.audio.volume, 25);
+    }
+
+    #[test]
+    fn test_profile_switch_in_direct_mode_saves_behind_bypass_without_disabling_direct_mode() {
+        let mut store = ProfileStore::default();
+        let mut app = AppStateSnapshot::default();
+        app.hid.direct_mode = true;
+        app.hid.dac_filter = DacFilter::SlowLinear;
+        app.profiles = store.profiles.clone();
+
+        let applied = apply_profile_behind_direct_mode(&mut app, &mut store, "gaming").unwrap();
+        assert_eq!(applied.id, "gaming");
+        assert!(app.hid.direct_mode, "Direct Mode must remain active");
+        assert_eq!(
+            app.hid.dac_filter,
+            DacFilter::SlowLinear,
+            "Profile switch must not touch hardware routing"
+        );
+        assert_eq!(app.active_profile_id.as_deref(), Some("gaming"));
+        assert!(app.hid.dsp.sbx.surround_enabled);
+        assert!(app.hid.dsp.eq.enabled);
     }
 }
