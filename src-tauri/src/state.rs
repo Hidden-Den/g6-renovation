@@ -1,5 +1,6 @@
 //! Application state, per-output volume/mute memory, and `%APPDATA%\G6Renovation\state.json`.
 
+use crate::autoprofiles::AutoProfilesConfig;
 use crate::g6_hid::HidSnapshot;
 use crate::profiles::SoundProfile;
 use crate::protocol::OutputTarget;
@@ -24,12 +25,20 @@ impl OutputVolumeMemory {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
     pub headphones: OutputVolumeMemory,
     pub speakers: OutputVolumeMemory,
     pub destroy_on_close: bool,
+    #[serde(default)]
+    pub balance: i8,
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
 }
 
 impl Default for PersistedState {
@@ -45,6 +54,8 @@ impl Default for PersistedState {
                 muted: false,
             },
             destroy_on_close: true,
+            balance: 0,
+            notifications_enabled: true,
         }
     }
 }
@@ -85,6 +96,7 @@ impl PersistedState {
         let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
         parsed.headphones.volume = parsed.headphones.volume.min(100);
         parsed.speakers.volume = parsed.speakers.volume.min(100);
+        parsed.balance = parsed.balance.clamp(-100, 100);
         parsed
     }
 
@@ -119,6 +131,9 @@ pub struct AppStateSnapshot {
     pub sb_command_running: bool,
     pub profiles: Vec<SoundProfile>,
     pub active_profile_id: Option<String>,
+    pub autoprofiles: AutoProfilesConfig,
+    pub autostart_enabled: bool,
+    pub hotkey_errors: Vec<String>,
 }
 
 #[cfg(test)]

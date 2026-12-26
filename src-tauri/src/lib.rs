@@ -1,26 +1,36 @@
 //! G6 Renovation Tauri v2 backend entry point.
 
+pub mod autoprofiles;
 pub mod commands;
 pub mod g6_hid;
+pub mod hotkeys;
 pub mod profiles;
 pub mod protocol;
 pub mod state;
+pub mod system;
 pub mod tray;
 pub mod win_audio;
 
+use crate::autoprofiles::{AutoMatchMode, AutoProfileEngine, ForegroundUpdate};
 use crate::commands::{
-    apply_profile, delete_profile, get_app_state, import_sb_command_items,
-    initial_persisted_state, initial_profile_store, play_channel_test, refresh_state,
-    reset_eq_flat, save_custom_profile, scan_sb_command_imports, set_audio_format, set_bass_xover,
-    set_channel_layout, set_dac_filter, set_destroy_on_close, set_direct_mode, set_eq_band,
-    set_eq_enabled, set_eq_preamp, set_mute, set_output, set_sbx_effect, set_sbx_master,
-    set_scout_mode, set_smart_volume_mode, set_spdif_mode, set_volume, BackendState,
+    apply_profile, delete_autoprofile_rule, delete_profile, export_logs_bundle, get_app_state,
+    get_diagnostic_report, import_sb_command_items, initial_autoprofiles_config,
+    initial_persisted_state, initial_profile_store, move_autoprofile_rule, open_logs_folder,
+    play_channel_test, refresh_state, reset_eq_flat, save_custom_profile, scan_sb_command_imports,
+    set_audio_format, set_autoprofiles_enabled, set_autostart, set_balance, set_bass_xover,
+    set_channel_layout, set_dac_filter, set_decoder_mode, set_destroy_on_close, set_direct_mode,
+    set_eq_band, set_eq_enabled, set_eq_preamp, set_hotkeys, set_input_level, set_lighting_color,
+    set_lighting_enabled, set_lighting_mode, set_mic_boost, set_mute, set_noise_reduction_level,
+    set_notifications_enabled, set_output, set_sbx_effect, set_sbx_master, set_scout_mode,
+    set_smart_volume_mode, set_spdif_mode, set_voice_switch, set_volume, toggle_mic_mute,
+    upsert_autoprofile_rule, BackendState,
 };
 use crate::g6_hid::G6WorkerHandle;
 use crate::state::AppStateSnapshot;
+use crate::system::{get_autostart_enabled, log_info, SystemEvent, SystemEventPump};
 use crate::tray::setup_tray;
-use crate::win_audio::{is_sb_command_running, read_audio_snapshot};
-use std::collections::HashMap;
+use crate::win_audio::{read_audio_snapshot, running_exe_names};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,12 +41,17 @@ pub fn run() {
         .setup(|app| {
             let (state_path, persisted) = initial_persisted_state();
             let (profiles_path, profile_store) = initial_profile_store();
+            let (autoprofiles_path, autoprofiles_cfg) = initial_autoprofiles_config();
+            let running_init = running_exe_names();
             let snapshot = Arc::new(Mutex::new(AppStateSnapshot {
                 audio: read_audio_snapshot().unwrap_or_default(),
                 output_memory: persisted,
-                sb_command_running: is_sb_command_running(),
+                sb_command_running: running_init.contains("creative.sbcommand.exe"),
                 profiles: profile_store.profiles.clone(),
                 active_profile_id: profile_store.active_profile_id.clone(),
+                autoprofiles: autoprofiles_cfg.clone(),
+                autostart_enabled: get_autostart_enabled(),
+                hotkey_errors: Vec::new(),
                 ..Default::default()
             }));
 
@@ -59,6 +74,11 @@ pub fn run() {
                     state_path,
                     profiles_path,
                     profiles: Arc::new(Mutex::new(profile_store)),
+                    autoprofiles_path,
+                    autoprofiles: Arc::new(Mutex::new(autoprofiles_cfg.clone())),
+                    auto_engine: Arc::new(Mutex::new(AutoProfileEngine::default())),
+                    auto_eval_lock: Mutex::new(()),
+                    system_pump: Mutex::new(None),
                     flushing_pending_profile: AtomicBool::new(false),
                     dsp_param_seq: Mutex::new(HashMap::new()),
                     audio_write_lock: Arc::new(Mutex::new(())),
@@ -67,11 +87,61 @@ pub fn run() {
                 *slot_guard = Some(Arc::clone(&backend));
                 backend
             };
+
+            let app_handle_sys = app.handle().clone();
+            let sys_backend = Arc::clone(&backend);
+            // Single persistent FIFO worker for ForegroundChanged events so rapid Alt-Tab
+            // never evaluates out of order or spawns unbounded threads during USB re-enum.
+            let (fg_tx, fg_rx) = std::sync::mpsc::channel::<Option<String>>();
+            let fg_app = app.handle().clone();
+            let fg_backend = Arc::clone(&backend);
+            let _ = std::thread::Builder::new()
+                .name("g6-auto-fg-worker".into())
+                .spawn(move || {
+                    while let Ok(mut exe) = fg_rx.recv() {
+                        // Coalesce burst Alt-Tab events to the most recent foreground window
+                        while let Ok(newer) = fg_rx.try_recv() {
+                            exe = newer;
+                        }
+                        let has_proc_rules = fg_backend
+                            .autoprofiles
+                            .lock()
+                            .unwrap()
+                            .rules
+                            .iter()
+                            .any(|r| r.enabled && r.match_mode == AutoMatchMode::RunningProcess);
+                        let running = if has_proc_rules {
+                            running_exe_names()
+                        } else {
+                            HashSet::new()
+                        };
+                        fg_backend.evaluate_autoprofiles(
+                            &fg_app,
+                            ForegroundUpdate::Changed(exe.as_deref()),
+                            &running,
+                        );
+                    }
+                });
+            let (pump, hotkey_errors) =
+                SystemEventPump::start(autoprofiles_cfg.hotkeys, move |event| match event {
+                    SystemEvent::ForegroundChanged(exe) => {
+                        let _ = fg_tx.send(exe);
+                    }
+                    SystemEvent::HotkeyPressed(action) => {
+                        sys_backend.handle_hotkey(&app_handle_sys, action);
+                    }
+                });
+            *backend.system_pump.lock().unwrap() = Some(Arc::new(pump));
+            if !hotkey_errors.is_empty() {
+                backend.snapshot.lock().unwrap().hotkey_errors = hotkey_errors;
+            }
+            log_info("G6 Renovation started");
             app.manage(Arc::clone(&backend));
 
             setup_tray(app)?;
 
-            // Lightweight background monitor (every 3s) for Windows volume wheel changes & Creative.SBCommand.exe
+            // Lightweight background monitor (every 3s) for Windows volume wheel,
+            // Creative.SBCommand.exe conflict detection, and RunningProcess auto-profile rules.
             let poll_app = app.handle().clone();
             let poll_backend = Arc::clone(&backend);
             std::thread::Builder::new()
@@ -79,6 +149,22 @@ pub fn run() {
                 .spawn(move || loop {
                     std::thread::sleep(Duration::from_secs(3));
                     let prev = poll_backend.snapshot();
+                    let need_proc_eval = poll_backend
+                        .autoprofiles
+                        .lock()
+                        .unwrap()
+                        .rules
+                        .iter()
+                        .any(|r| r.enabled && r.match_mode == AutoMatchMode::RunningProcess)
+                        || poll_backend.auto_engine.lock().unwrap().active_rule_id.is_some();
+                    if need_proc_eval {
+                        let running = running_exe_names();
+                        poll_backend.evaluate_autoprofiles(
+                            &poll_app,
+                            ForegroundUpdate::Unchanged,
+                            &running,
+                        );
+                    }
                     if !poll_backend.refresh_audio_and_conflicts(false) {
                         continue;
                     }
@@ -118,21 +204,50 @@ pub fn run() {
             delete_profile,
             scan_sb_command_imports,
             import_sb_command_items,
+            set_balance,
+            set_input_level,
+            toggle_mic_mute,
+            set_voice_switch,
+            set_noise_reduction_level,
+            set_mic_boost,
+            set_decoder_mode,
+            set_lighting_enabled,
+            set_lighting_color,
+            set_lighting_mode,
+            set_autoprofiles_enabled,
+            upsert_autoprofile_rule,
+            delete_autoprofile_rule,
+            move_autoprofile_rule,
+            set_hotkeys,
+            set_autostart,
+            set_notifications_enabled,
+            open_logs_folder,
+            get_diagnostic_report,
+            export_logs_bundle,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build G6 Renovation Tauri application");
 
     app.run(|app_handle, event| {
-        if let RunEvent::ExitRequested { api, code, .. } = event {
-            // Destroy-on-close: when the last window closes (code is None), keep the Rust
-            // process + tray + HID worker running (~20-30 MB RAM) without WebView2.
-            if code.is_none() {
-                if let Some(backend) = app_handle.try_state::<Arc<BackendState>>() {
-                    if backend.destroy_on_close_enabled() {
-                        api.prevent_exit();
+        match event {
+            RunEvent::ExitRequested { api, code, .. } => {
+                // Destroy-on-close: when the last window closes (code is None), keep the Rust
+                // process + tray + HID worker running (~20-30 MB RAM) without WebView2.
+                if code.is_none() {
+                    if let Some(backend) = app_handle.try_state::<Arc<BackendState>>() {
+                        if backend.destroy_on_close_enabled() {
+                            api.prevent_exit();
+                        }
                     }
                 }
             }
+            RunEvent::Exit => {
+                if let Some(backend) = app_handle.try_state::<Arc<BackendState>>() {
+                    // Drop the Win32 event pump cleanly to unhook SetWinEventHook & unregister hotkeys.
+                    let _ = backend.system_pump.lock().unwrap().take();
+                }
+            }
+            _ => {}
         }
     });
 }

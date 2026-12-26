@@ -9,6 +9,70 @@ export type DacFilter =
 
 export type SpdifOutMode = "off" | "direct" | "stereo_mix";
 
+export type DecoderMode = "full" | "normal" | "night";
+
+export type LightingMode = "off" | "static" | "pulsate" | "cycle";
+
+export interface RgbColor {
+  r: number;
+  g: number;
+  b: number;
+}
+
+export interface LightingState {
+  enabled: boolean;
+  mode: LightingMode;
+  color: RgbColor;
+}
+
+export type MicSwitch = "echo_cancellation" | "noise_reduction" | "smart_volume";
+
+export interface VoiceState {
+  noiseReductionEnabled: boolean;
+  noiseReductionLevel: number;
+  smartVolumeEnabled: boolean;
+  aecEnabled: boolean;
+  micBoostDb: number;
+  voiceClarityActive: boolean;
+}
+
+export type InputKind = "external_mic" | "line_in" | "spdif_in" | "mic_monitoring";
+
+export type EndpointStatus = "active" | "disabled" | "unplugged" | "unavailable";
+
+export interface InputEndpointSnapshot {
+  kind: InputKind;
+  status: EndpointStatus;
+  endpointName: string | null;
+  volume: number;
+  muted: boolean;
+}
+
+export type AutoMatchMode = "foreground_window" | "running_process";
+
+export interface AutoProfileRule {
+  id: string;
+  name: string;
+  exeName: string;
+  enabled: boolean;
+  matchMode: AutoMatchMode;
+  profileId: string | null;
+  output: OutputTarget | null;
+  directMode: boolean | null;
+}
+
+export interface HotkeyBindings {
+  toggleOutput: string;
+  toggleDirect: string;
+  toggleMicMute: string;
+}
+
+export interface AutoProfilesConfig {
+  enabled: boolean;
+  rules: AutoProfileRule[];
+  hotkeys: HotkeyBindings;
+}
+
 export type HidConnectionState = "connected" | "reconnecting" | "disconnected";
 
 export type AudioFormatPreset = "pcm32_384" | "pcm24_96" | "pcm24_48";
@@ -91,6 +155,9 @@ export interface HidSnapshot {
   sbxActive: boolean;
   scoutActive: boolean;
   dsp: DspSnapshot;
+  decoderMode: DecoderMode;
+  lighting: LightingState;
+  voice: VoiceState;
 }
 
 export interface AudioSnapshot {
@@ -98,11 +165,15 @@ export interface AudioSnapshot {
   endpointName: string | null;
   volume: number;
   muted: boolean;
+  balance: number;
   format: AudioFormatPreset;
   channelLayout: ChannelLayout;
   sampleRate: number;
   bitsPerSample: number;
   channels: number;
+  inputs: InputEndpointSnapshot[];
+  micMuted: boolean;
+  micControlAvailable: boolean;
 }
 
 export interface OutputVolumeMemory {
@@ -114,6 +185,8 @@ export interface PersistedState {
   headphones: OutputVolumeMemory;
   speakers: OutputVolumeMemory;
   destroyOnClose: boolean;
+  balance: number;
+  notificationsEnabled: boolean;
 }
 
 export interface AppStateSnapshot {
@@ -123,6 +196,9 @@ export interface AppStateSnapshot {
   sbCommandRunning: boolean;
   profiles: SoundProfile[];
   activeProfileId: string | null;
+  autoprofiles: AutoProfilesConfig;
+  autostartEnabled: boolean;
+  hotkeyErrors: string[];
 }
 
 export interface CommandError {

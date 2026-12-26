@@ -1,15 +1,20 @@
 //! Dedicated G6 MI_04 HID worker with bidirectional listener and USB re-enumeration recovery.
 
 use crate::protocol::{
-    all_playback_dsp_read_ids, build_dac_filter_packets, build_dac_filter_read,
+    all_playback_dsp_read_ids, all_recording_dsp_read_ids, build_dac_filter_packets,
+    build_dac_filter_read, build_decoder_mode_packets, build_decoder_mode_read,
     build_device_flags_read, build_direct_mode_packet, build_dsp_read, build_dsp_write,
-    build_firmware_read, build_global_mode_packets, build_global_mode_read, build_output_packets,
-    build_output_read, build_spdif_direct_packet, clamp_bass_xover, clamp_eq_gain_db,
-    decode_device_flags, level_from_wire, parse_input_events, DacFilter, DspSnapshot, EqState,
-    InputEvent, OutputTarget, SbxEffect, SbxState, SmartVolumeMode, SpdifOutMode,
-    BASS_XOVER_ID, DSP_FAMILY_PLAYBACK, EQ_BAND_COUNT, EQ_FIRST_BAND_ID, EQ_LAST_BAND_ID,
-    EQ_PREAMP_ID, EQ_TOGGLE_ID, G6_CONTROL_INTERFACE, G6_PID, G6_VID, GLOBAL_MODE_SBX,
-    GLOBAL_MODE_SCOUT, HID_REPORT_LEN, SMART_VOL_MODE_ID,
+    build_firmware_read, build_global_mode_packets, build_global_mode_read,
+    build_lighting_color_packets, build_lighting_enabled_packets, build_lighting_reads,
+    build_mic_boost_packets, build_mic_boost_read, build_output_packets, build_output_read,
+    build_spdif_direct_packet, clamp_bass_xover, clamp_eq_gain_db, decode_device_flags,
+    level_from_wire, parse_input_events, DacFilter, DecoderMode, DspSnapshot, EqState,
+    InputEvent, LightingMode, LightingState, MicSwitch, OutputTarget, RgbColor, SbxEffect,
+    SbxState, SmartVolumeMode, SpdifOutMode, VoiceState, BASS_XOVER_ID, DECODER_MODE_ID,
+    DSP_FAMILY_DECODER, DSP_FAMILY_PLAYBACK, DSP_FAMILY_RECORDING, EQ_BAND_COUNT, EQ_FIRST_BAND_ID,
+    EQ_LAST_BAND_ID, EQ_PREAMP_ID, EQ_TOGGLE_ID, G6_CONTROL_INTERFACE, G6_PID, G6_VID,
+    GLOBAL_MODE_SBX, GLOBAL_MODE_SCOUT, HID_REPORT_LEN, MIC_AEC_ID, MIC_NR_LEVEL_ID,
+    MIC_NR_TOGGLE_ID, MIC_SMART_VOL_ID, SMART_VOL_MODE_ID,
 };
 use hidapi::{HidApi, HidDevice};
 use serde::{Deserialize, Serialize};
@@ -36,6 +41,8 @@ pub enum HidError {
     Transport(String),
     #[error("S/PDIF Stereo Mix is not supported over MI_04 HID")]
     UnsupportedSpdifStereoMix,
+    #[error("Lighting Pulsate and Cycle modes are not supported natively over MI_04 HID")]
+    UnsupportedLightingMode,
     #[error("G6 worker thread stopped")]
     WorkerClosed,
     #[error("Timed out waiting for G6 HID reply")]
@@ -83,6 +90,9 @@ pub struct HidSnapshot {
     pub sbx_active: bool,
     pub scout_active: bool,
     pub dsp: DspSnapshot,
+    pub decoder_mode: DecoderMode,
+    pub lighting: LightingState,
+    pub voice: VoiceState,
 }
 
 pub trait G6HidDevice: Send {
@@ -152,7 +162,59 @@ impl HidOpener for RealHidOpener {
 }
 
 fn apply_dsp_value(snapshot: &mut HidSnapshot, family: u8, id: u8, val: f32) -> bool {
-    if family != DSP_FAMILY_PLAYBACK || !val.is_finite() {
+    if !val.is_finite() {
+        return false;
+    }
+
+    if family == DSP_FAMILY_DECODER {
+        if id == DECODER_MODE_ID {
+            if let Some(mode) = DecoderMode::from_wire(val) {
+                if snapshot.decoder_mode != mode {
+                    snapshot.decoder_mode = mode;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    if family == DSP_FAMILY_RECORDING {
+        let voice = &mut snapshot.voice;
+        match id {
+            MIC_AEC_ID => {
+                let next = val >= 0.5;
+                if voice.aec_enabled != next {
+                    voice.aec_enabled = next;
+                    return true;
+                }
+            }
+            MIC_NR_TOGGLE_ID => {
+                let next = val >= 0.5;
+                if voice.noise_reduction_enabled != next {
+                    voice.noise_reduction_enabled = next;
+                    return true;
+                }
+            }
+            MIC_NR_LEVEL_ID => {
+                let next = level_from_wire(val);
+                if voice.noise_reduction_level != next {
+                    voice.noise_reduction_level = next;
+                    return true;
+                }
+            }
+            MIC_SMART_VOL_ID => {
+                let next = val >= 0.5;
+                if voice.smart_volume_enabled != next {
+                    voice.smart_volume_enabled = next;
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        return false;
+    }
+
+    if family != DSP_FAMILY_PLAYBACK {
         return false;
     }
 
@@ -332,6 +394,36 @@ pub fn apply_input_events(snapshot: &mut HidSnapshot, events: &[InputEvent]) -> 
                     changed = true;
                 }
             }
+            InputEvent::VoiceClarityToggled(v) => {
+                if snapshot.voice.voice_clarity_active != *v {
+                    snapshot.voice.voice_clarity_active = *v;
+                    changed = true;
+                }
+            }
+            InputEvent::LightingEnabled(v) => {
+                let next_mode = if *v {
+                    LightingMode::Static
+                } else {
+                    LightingMode::Off
+                };
+                if snapshot.lighting.enabled != *v || snapshot.lighting.mode != next_mode {
+                    snapshot.lighting.enabled = *v;
+                    snapshot.lighting.mode = next_mode;
+                    changed = true;
+                }
+            }
+            InputEvent::LightingColor(color) => {
+                if snapshot.lighting.color != *color {
+                    snapshot.lighting.color = *color;
+                    changed = true;
+                }
+            }
+            InputEvent::MicBoostDb(db) => {
+                if snapshot.voice.mic_boost_db != *db {
+                    snapshot.voice.mic_boost_db = *db;
+                    changed = true;
+                }
+            }
             InputEvent::DspValues(vals) => {
                 for &(family, id, val) in vals {
                     if apply_dsp_value(snapshot, family, id, val) {
@@ -382,13 +474,14 @@ where
     Ok(())
 }
 
-fn send_dsp_write(
+fn send_dsp_write_for_family(
     dev: &dyn G6HidDevice,
+    family: u8,
     id: u8,
     value: f32,
     snapshot: &mut HidSnapshot,
 ) -> Result<(), HidError> {
-    let pkt = build_dsp_write(DSP_FAMILY_PLAYBACK, id, value);
+    let pkt = build_dsp_write(family, id, value);
     send_and_wait(
         dev,
         &pkt,
@@ -399,11 +492,79 @@ fn send_dsp_write(
                 || matches!(
                     ev,
                     InputEvent::DspValues(vals)
-                        if vals.iter().any(|&(f, p, _)| f == DSP_FAMILY_PLAYBACK && p == id)
+                        if vals.iter().any(|&(f, p, _)| f == family && p == id)
                 )
         },
         false,
     )
+}
+
+fn send_dsp_write(
+    dev: &dyn G6HidDevice,
+    id: u8,
+    value: f32,
+    snapshot: &mut HidSnapshot,
+) -> Result<(), HidError> {
+    send_dsp_write_for_family(dev, DSP_FAMILY_PLAYBACK, id, value, snapshot)
+}
+
+pub fn query_device_extras(dev: &dyn G6HidDevice, snapshot: &mut HidSnapshot) -> Result<(), HidError> {
+    for id in all_recording_dsp_read_ids() {
+        let pkt = build_dsp_read(DSP_FAMILY_RECORDING, id);
+        send_and_wait(
+            dev,
+            &pkt,
+            snapshot,
+            180,
+            |ev| {
+                matches!(
+                    ev,
+                    InputEvent::DspValues(vals)
+                        if vals.iter().any(|&(f, p, _)| f == DSP_FAMILY_RECORDING && p == id)
+                )
+            },
+            false,
+        )?;
+    }
+    send_and_wait(
+        dev,
+        &build_decoder_mode_read(),
+        snapshot,
+        200,
+        |ev| {
+            matches!(
+                ev,
+                InputEvent::DspValues(vals)
+                    if vals.iter().any(|&(f, p, _)| f == DSP_FAMILY_DECODER && p == DECODER_MODE_ID)
+            )
+        },
+        false,
+    )?;
+    send_and_wait(
+        dev,
+        &build_mic_boost_read(),
+        snapshot,
+        200,
+        |ev| matches!(ev, InputEvent::MicBoostDb(_)),
+        false,
+    )?;
+    for (i, pkt) in build_lighting_reads().into_iter().enumerate() {
+        send_and_wait(
+            dev,
+            &pkt,
+            snapshot,
+            200,
+            |ev| {
+                if i == 0 {
+                    matches!(ev, InputEvent::LightingEnabled(_))
+                } else {
+                    matches!(ev, InputEvent::LightingColor(_))
+                }
+            },
+            false,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn query_dsp_state(dev: &dyn G6HidDevice, snapshot: &mut HidSnapshot) -> Result<(), HidError> {
@@ -476,6 +637,7 @@ pub fn query_baseline(dev: &dyn G6HidDevice, snapshot: &mut HidSnapshot) -> Resu
         false,
     )?;
     let _ = query_dsp_state(dev, snapshot);
+    let _ = query_device_extras(dev, snapshot);
     Ok(())
 }
 
@@ -552,6 +714,7 @@ where
             false,
         );
         let _ = query_dsp_state(reopened.as_ref(), &mut probe_snap);
+        let _ = query_device_extras(reopened.as_ref(), &mut probe_snap);
         *snapshot = probe_snap;
         snapshot.connection = HidConnectionState::Connected;
         *current_dev = Some(reopened);
@@ -585,6 +748,13 @@ pub enum G6Command {
         sbx: SbxState,
         eq: EqState,
     },
+    SetVoiceSwitch(MicSwitch, bool),
+    SetNoiseReductionLevel(u8),
+    SetMicBoostDb(u8),
+    SetDecoderMode(DecoderMode),
+    SetLightingEnabled(bool),
+    SetLightingColor(RgbColor),
+    SetLightingMode(LightingMode),
 }
 
 struct WorkerRequest {
@@ -1016,6 +1186,139 @@ where
             on_change(snapshot.clone(), false);
             Ok(snapshot.clone())
         }
+        G6Command::SetVoiceSwitch(sw, enabled) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            send_dsp_write_for_family(
+                active.as_ref(),
+                DSP_FAMILY_RECORDING,
+                sw.dsp_id(),
+                if enabled { 1.0 } else { 0.0 },
+                snapshot,
+            )?;
+            match sw {
+                MicSwitch::EchoCancellation => snapshot.voice.aec_enabled = enabled,
+                MicSwitch::NoiseReduction => snapshot.voice.noise_reduction_enabled = enabled,
+                MicSwitch::SmartVolume => snapshot.voice.smart_volume_enabled = enabled,
+            }
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetNoiseReductionLevel(level) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let clamped = level.min(100);
+            send_dsp_write_for_family(
+                active.as_ref(),
+                DSP_FAMILY_RECORDING,
+                MIC_NR_LEVEL_ID,
+                f32::from(clamped) / 100.0,
+                snapshot,
+            )?;
+            snapshot.voice.noise_reduction_level = clamped;
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetMicBoostDb(db) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let pkts = build_mic_boost_packets(db)
+                .map_err(|e| HidError::InvalidParameter(e.to_string()))?;
+            active.write_report(&pkts[0])?;
+            let _ = send_and_wait(
+                active.as_ref(),
+                &pkts[1],
+                snapshot,
+                400,
+                |ev| matches!(ev, InputEvent::MicBoostDb(_)),
+                false,
+            );
+            snapshot.voice.mic_boost_db = db;
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetDecoderMode(mode) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let pkts = build_decoder_mode_packets(mode);
+            active.write_report(&pkts[0])?;
+            let _ = send_and_wait(
+                active.as_ref(),
+                &pkts[1],
+                snapshot,
+                400,
+                |ev| {
+                    matches!(
+                        ev,
+                        InputEvent::DspValues(vals)
+                            if vals.iter().any(|&(f, p, _)| f == DSP_FAMILY_DECODER && p == DECODER_MODE_ID)
+                    )
+                },
+                false,
+            );
+            snapshot.decoder_mode = mode;
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetLightingEnabled(enabled) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let pkts = build_lighting_enabled_packets(enabled);
+            active.write_report(&pkts[0])?;
+            let _ = send_and_wait(
+                active.as_ref(),
+                &pkts[1],
+                snapshot,
+                400,
+                |ev| matches!(ev, InputEvent::LightingEnabled(_)),
+                false,
+            );
+            snapshot.lighting.enabled = enabled;
+            snapshot.lighting.mode = if enabled {
+                LightingMode::Static
+            } else {
+                LightingMode::Off
+            };
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetLightingColor(color) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let pkts = build_lighting_color_packets(color);
+            for pkt in &pkts[..3] {
+                active.write_report(pkt)?;
+            }
+            let _ = send_and_wait(
+                active.as_ref(),
+                &pkts[3],
+                snapshot,
+                400,
+                |ev| matches!(ev, InputEvent::LightingColor(_)),
+                false,
+            );
+            snapshot.lighting.enabled = true;
+            snapshot.lighting.mode = LightingMode::Static;
+            snapshot.lighting.color = color;
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetLightingMode(mode) => match mode {
+            LightingMode::Off => handle_command(
+                opener,
+                dev,
+                snapshot,
+                G6Command::SetLightingEnabled(false),
+                on_change,
+            ),
+            LightingMode::Static => {
+                let color = snapshot.lighting.color;
+                handle_command(
+                    opener,
+                    dev,
+                    snapshot,
+                    G6Command::SetLightingColor(color),
+                    on_change,
+                )
+            }
+            LightingMode::Pulsate | LightingMode::Cycle => {
+                Err(HidError::UnsupportedLightingMode)
+            }
+        },
     }
 }
 
@@ -1418,5 +1721,69 @@ mod tests {
             .rposition(|p| p[2] == 0x26 && p[5] == GLOBAL_MODE_SCOUT && p[7] == 0x01)
             .expect("must re-enable Scout after writing DSP");
         assert!(scout_off < first_dsp && first_dsp < scout_on);
+    }
+
+    #[test]
+    fn test_apply_input_events_handles_crystal_voice_decoder_lighting_and_mic_boost() {
+        let mut snap = HidSnapshot {
+            connection: HidConnectionState::Connected,
+            ..Default::default()
+        };
+        let evs = vec![
+            InputEvent::VoiceClarityToggled(true),
+            InputEvent::DspValues(vec![
+                (DSP_FAMILY_RECORDING, MIC_NR_TOGGLE_ID, 1.0),
+                (DSP_FAMILY_RECORDING, MIC_NR_LEVEL_ID, 0.65),
+                (DSP_FAMILY_RECORDING, MIC_SMART_VOL_ID, 1.0),
+                (DSP_FAMILY_RECORDING, MIC_AEC_ID, 1.0),
+                (DSP_FAMILY_DECODER, DECODER_MODE_ID, 3.0),
+            ]),
+            InputEvent::MicBoostDb(20),
+            InputEvent::LightingEnabled(true),
+            InputEvent::LightingColor(RgbColor {
+                r: 0x00,
+                g: 0xFF,
+                b: 0x88,
+            }),
+        ];
+        assert!(apply_input_events(&mut snap, &evs));
+        assert!(snap.voice.voice_clarity_active);
+        assert!(snap.voice.noise_reduction_enabled);
+        assert_eq!(snap.voice.noise_reduction_level, 65);
+        assert!(snap.voice.smart_volume_enabled);
+        assert!(snap.voice.aec_enabled);
+        assert_eq!(snap.voice.mic_boost_db, 20);
+        assert_eq!(snap.decoder_mode, DecoderMode::Night);
+        assert!(snap.lighting.enabled);
+        assert_eq!(snap.lighting.mode, LightingMode::Static);
+        assert_eq!(
+            snap.lighting.color,
+            RgbColor {
+                r: 0x00,
+                g: 0xFF,
+                b: 0x88
+            }
+        );
+    }
+
+    #[test]
+    fn test_set_lighting_mode_rejects_pulsate_and_cycle() {
+        let mut opener = MockOpener {
+            attempts: 0,
+            outcomes: VecDeque::new(),
+        };
+        let mut dev: Option<Box<dyn G6HidDevice>> = None;
+        let mut snap = HidSnapshot::default();
+        for mode in [LightingMode::Pulsate, LightingMode::Cycle] {
+            let err = handle_command(
+                &mut opener,
+                &mut dev,
+                &mut snap,
+                G6Command::SetLightingMode(mode),
+                &|_, _| {},
+            )
+            .unwrap_err();
+            assert!(matches!(err, HidError::UnsupportedLightingMode));
+        }
     }
 }

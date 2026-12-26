@@ -1,3 +1,5 @@
+import { useEffect, useRef, useState } from "react";
+import { Check, Copy, Download, FolderOpen } from "lucide-react";
 import type { I18nKey, Locale } from "../i18n";
 import type { ThemeMode } from "../lib/theme";
 import { ZOOM_MAX, ZOOM_MIN } from "../lib/zoom";
@@ -14,6 +16,13 @@ interface SettingsViewProps {
   onZoomReset: () => void;
   destroyOnClose: boolean;
   onSetDestroyOnClose: (enabled: boolean) => void;
+  autostartEnabled: boolean;
+  onSetAutostart: (enabled: boolean) => void;
+  notificationsEnabled: boolean;
+  onSetNotificationsEnabled: (enabled: boolean) => void;
+  onOpenLogs: () => void;
+  onCopyReport: () => Promise<boolean>;
+  onExportLogs: () => Promise<string | null>;
 }
 
 const THEMES: { id: ThemeMode; labelKey: I18nKey }[] = [
@@ -34,8 +43,46 @@ export function SettingsView({
   onZoomReset,
   destroyOnClose,
   onSetDestroyOnClose,
+  autostartEnabled,
+  onSetAutostart,
+  notificationsEnabled,
+  onSetNotificationsEnabled,
+  onOpenLogs,
+  onCopyReport,
+  onExportLogs,
 }: SettingsViewProps) {
   const zoomPct = Math.round(zoom * 100);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "ok" | "fail">("idle");
+  const [exportPath, setExportPath] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const lastCopyMsgRef = useRef<string>("");
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const handleCopy = async () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    const ok = await onCopyReport();
+    setCopyStatus(ok ? "ok" : "fail");
+    copyTimerRef.current = window.setTimeout(() => setCopyStatus("idle"), 2000);
+  };
+
+  let copyMessage = "";
+  if (copyStatus === "ok") {
+    const base = t("settings.copied");
+    copyMessage = base === lastCopyMsgRef.current ? `${base}\u00A0` : base;
+  } else if (copyStatus === "fail") {
+    copyMessage = t("settings.copyFailed");
+  }
+  if (copyMessage) lastCopyMsgRef.current = copyMessage;
+
+  const handleExport = async () => {
+    const path = await onExportLogs();
+    if (path) setExportPath(path);
+  };
 
   return (
     <section aria-labelledby="settings-heading" className="flex flex-col gap-4">
@@ -161,7 +208,7 @@ export function SettingsView({
         </div>
 
         {/* Destroy-on-close tray toggle */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
           <div className="min-w-0">
             <label
               htmlFor="settings-destroy-on-close"
@@ -193,6 +240,141 @@ export function SettingsView({
             />
           </button>
         </div>
+
+        {/* Autostart with Windows (HKCU\...\Run) */}
+        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
+          <div className="min-w-0">
+            <label
+              htmlFor="settings-autostart"
+              className="text-[0.8125rem] font-medium text-ink cursor-pointer"
+            >
+              {t("settings.autostart")}
+            </label>
+            <div className="text-[0.6875rem] text-ink-muted mt-0.5">
+              {t("settings.autostartDesc")}
+            </div>
+          </div>
+          <button
+            id="settings-autostart"
+            type="button"
+            role="switch"
+            aria-checked={autostartEnabled}
+            onClick={() => onSetAutostart(!autostartEnabled)}
+            className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer transition-colors duration-150 ${
+              autostartEnabled ? "bg-ink border-ink" : "bg-transparent border-control"
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              className={`block w-3.5 h-3.5 rounded-full transition-transform duration-150 ${
+                autostartEnabled
+                  ? "translate-x-[1rem] bg-panel"
+                  : "translate-x-[0.125rem] bg-ink-muted"
+              }`}
+            />
+          </button>
+        </div>
+
+        {/* Native Windows Toast Notifications */}
+        <div className="flex flex-wrap items-center justify-between gap-3 py-3">
+          <div className="min-w-0">
+            <label
+              htmlFor="settings-notifications"
+              className="text-[0.8125rem] font-medium text-ink cursor-pointer"
+            >
+              {t("settings.notifications")}
+            </label>
+            <div className="text-[0.6875rem] text-ink-muted mt-0.5">
+              {t("settings.notificationsDesc")}
+            </div>
+          </div>
+          <button
+            id="settings-notifications"
+            type="button"
+            role="switch"
+            aria-checked={notificationsEnabled}
+            onClick={() => onSetNotificationsEnabled(!notificationsEnabled)}
+            className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer transition-colors duration-150 ${
+              notificationsEnabled ? "bg-ink border-ink" : "bg-transparent border-control"
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              className={`block w-3.5 h-3.5 rounded-full transition-transform duration-150 ${
+                notificationsEnabled
+                  ? "translate-x-[1rem] bg-panel"
+                  : "translate-x-[0.125rem] bg-ink-muted"
+              }`}
+            />
+          </button>
+        </div>
+      </div>
+
+      {/* Diagnostics */}
+      <div className="bg-paper border border-hairline rounded-[10px] px-4 py-3 flex flex-col gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[0.8125rem] font-medium text-ink">
+                {t("settings.diagnostics")}
+              </span>
+              <span
+                role="status"
+                className={`text-[0.6875rem] font-medium text-[var(--status-success-text)] transition-opacity duration-150 ${
+                  copyStatus === "ok"
+                    ? "opacity-100"
+                    : copyStatus === "fail"
+                      ? "opacity-100 text-[var(--status-error)]"
+                      : "opacity-0 pointer-events-none"
+                }`}
+              >
+                {copyMessage}
+              </span>
+            </div>
+            <div className="text-[0.6875rem] text-ink-muted mt-0.5">
+              {t("settings.diagnosticsDesc")}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={onOpenLogs}
+              className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer pressable shrink-0"
+            >
+              <FolderOpen className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+              <span>{t("settings.openLogs")}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleCopy()}
+              className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer pressable shrink-0"
+            >
+              {copyStatus === "ok" ? (
+                <Check className="w-3.5 h-3.5 shrink-0 text-[var(--status-success)]" strokeWidth={2} />
+              ) : (
+                <Copy className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+              )}
+              <span>{t("settings.copyReport")}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleExport()}
+              className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer pressable shrink-0"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+              <span>{t("settings.exportLogs")}</span>
+            </button>
+          </div>
+        </div>
+
+        {exportPath && (
+          <div className="text-[0.6875rem] text-ink-muted font-mono truncate">
+            {`${t("settings.exported")}: ${exportPath}`}
+          </div>
+        )}
       </div>
     </section>
   );
