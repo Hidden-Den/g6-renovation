@@ -125,15 +125,13 @@ export function MixerView({
       </div>
 
       {/* Card 1: L/R Balance & Capture / Monitoring Inputs (NO playback master volume duplicate) */}
-      <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
+      <div className="@container bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
         {/* L / R Balance */}
-        <div className="flex flex-wrap items-center gap-3 py-3 border-b border-subtle">
-          <div className="min-w-[10rem] flex-1 max-w-[13rem]">
-            <label htmlFor="mixer-balance" className="text-[0.8125rem] font-medium text-ink">
-              {t("mixer.balance")}
-            </label>
-          </div>
-          <div className="flex-1 min-w-[10rem] relative flex items-center">
+        <div className="grid grid-cols-[1fr_auto] @[30rem]:grid-cols-[minmax(9rem,12rem)_1fr_auto] items-center gap-x-3 gap-y-1.5 py-3 border-b border-subtle">
+          <label htmlFor="mixer-balance" className="text-[0.8125rem] font-medium text-ink min-w-0 truncate">
+            {t("mixer.balance")}
+          </label>
+          <div className="col-span-2 row-start-2 @[30rem]:col-span-1 @[30rem]:row-start-1 @[30rem]:col-start-2 relative flex items-center min-w-0">
             <span
               aria-hidden="true"
               className="pointer-events-none absolute left-1/2 -translate-x-1/2 w-px h-3 bg-control"
@@ -167,8 +165,8 @@ export function MixerView({
               className="g6-slider g6-slider-center w-full"
             />
           </div>
-          <div className="flex items-center gap-2 shrink-0 justify-end min-w-[6.5rem]">
-            <span className="text-[0.75rem] text-ink-soft tabular-nums">
+          <div className="col-start-2 row-start-1 @[30rem]:col-start-3 flex items-center gap-2 shrink-0 justify-end">
+            <span className="text-[0.75rem] text-ink-soft tabular-nums min-w-[2.5rem] text-right">
               {formatBalance(balanceDraft)}
             </span>
             {balanceDraft !== 0 && (

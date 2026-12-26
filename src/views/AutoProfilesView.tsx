@@ -174,14 +174,16 @@ export function AutoProfilesView({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onAddRule}
-            className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md bg-ink text-panel text-[0.75rem] font-medium cursor-pointer shrink-0 pressable"
-          >
-            <Plus className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
-            <span>{t("auto.addRule")}</span>
-          </button>
+          {autoprofiles.rules.length > 0 && (
+            <button
+              type="button"
+              onClick={onAddRule}
+              className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md bg-ink text-panel text-[0.75rem] font-medium cursor-pointer shrink-0 pressable"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
+              <span>{t("auto.addRule")}</span>
+            </button>
+          )}
         </div>
       </div>
 

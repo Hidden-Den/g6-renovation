@@ -314,49 +314,55 @@ export function SettingsView({
       <div className="bg-paper border border-hairline rounded-[10px] px-4 py-3 flex flex-col gap-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
-            <div className="text-[0.8125rem] font-medium text-ink">{t("settings.diagnostics")}</div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[0.8125rem] font-medium text-ink">
+                {t("settings.diagnostics")}
+              </span>
+              <span
+                role="status"
+                className={`text-[0.6875rem] font-medium text-[var(--status-success-text)] transition-opacity duration-150 ${
+                  copyStatus === "ok"
+                    ? "opacity-100"
+                    : copyStatus === "fail"
+                      ? "opacity-100 text-[var(--status-error)]"
+                      : "opacity-0 pointer-events-none"
+                }`}
+              >
+                {copyMessage}
+              </span>
+            </div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
               {t("settings.diagnosticsDesc")}
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={onOpenLogs}
-              className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer pressable"
+              className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer pressable shrink-0"
             >
               <FolderOpen className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
               <span>{t("settings.openLogs")}</span>
             </button>
 
-            <span className="inline-flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => void handleCopy()}
-                className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer pressable"
-              >
-                {copyStatus === "ok" ? (
-                  <Check className="w-3.5 h-3.5 shrink-0 text-[var(--status-success)]" strokeWidth={2} />
-                ) : (
-                  <Copy className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                )}
-                <span>{t("settings.copyReport")}</span>
-              </button>
-              <span
-                role="status"
-                className={`text-[0.6875rem] text-ink-muted transition-opacity duration-150 ${
-                  copyStatus !== "idle" ? "opacity-100" : "opacity-0 pointer-events-none"
-                }`}
-              >
-                {copyMessage}
-              </span>
-            </span>
+            <button
+              type="button"
+              onClick={() => void handleCopy()}
+              className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer pressable shrink-0"
+            >
+              {copyStatus === "ok" ? (
+                <Check className="w-3.5 h-3.5 shrink-0 text-[var(--status-success)]" strokeWidth={2} />
+              ) : (
+                <Copy className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+              )}
+              <span>{t("settings.copyReport")}</span>
+            </button>
 
             <button
               type="button"
               onClick={() => void handleExport()}
-              className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer pressable"
+              className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer pressable shrink-0"
             >
               <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
               <span>{t("settings.exportLogs")}</span>
