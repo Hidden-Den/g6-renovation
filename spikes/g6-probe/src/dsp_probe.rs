@@ -40,28 +40,51 @@ fn send_read(
     Ok(events)
 }
 
-fn read_dsp_f32(dev: &dyn G6HidDevice, family: u8, id: u8) -> Result<Option<f32>, TransportError> {
-    let evs = send_read(dev, &build_dsp_read(family, id))?;
-    for ev in evs {
-        if let crate::protocol::InputEvent::DspValues(vals) = ev {
-            for (fam, param, val) in vals {
-                if fam == family && param == id {
-                    return Ok(Some(val));
+fn send_wait_matching<T, F>(
+    dev: &dyn G6HidDevice,
+    pkt: &[u8; HID_REPORT_LEN],
+    mut matcher: F,
+) -> Result<Option<T>, TransportError>
+where
+    F: FnMut(&crate::protocol::InputEvent) -> Option<T>,
+{
+    dev.write_report(pkt)?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(400) {
+        match dev.read_report(100)? {
+            Some(buf) => {
+                for ev in parse_input_events(&buf) {
+                    if let Some(found) = matcher(&ev) {
+                        return Ok(Some(found));
+                    }
                 }
             }
+            None => break,
         }
     }
     Ok(None)
 }
 
-fn read_sbx_master(dev: &dyn G6HidDevice) -> Result<Option<bool>, TransportError> {
-    let evs = send_read(dev, &build_global_mode_read())?;
-    for ev in evs {
-        if let crate::protocol::InputEvent::SbxModeToggled(on) = ev {
-            return Ok(Some(on));
+fn read_dsp_f32(dev: &dyn G6HidDevice, family: u8, id: u8) -> Result<Option<f32>, TransportError> {
+    send_wait_matching(dev, &build_dsp_read(family, id), |ev| {
+        if let crate::protocol::InputEvent::DspValues(vals) = ev {
+            for &(fam, param, val) in vals {
+                if fam == family && param == id {
+                    return Some(val);
+                }
+            }
         }
-    }
-    Ok(None)
+        None
+    })
+}
+
+fn read_sbx_master(dev: &dyn G6HidDevice) -> Result<Option<bool>, TransportError> {
+    send_wait_matching(dev, &build_global_mode_read(), |ev| {
+        if let crate::protocol::InputEvent::SbxModeToggled(on) = *ev {
+            return Some(on);
+        }
+        None
+    })
 }
 
 /// Probe whether G6 firmware keeps SBX (master + Crystalizer) and 10-band EQ active simultaneously.
@@ -194,6 +217,40 @@ mod tests {
         fn read_report(&self, _timeout_ms: i32) -> Result<Option<Vec<u8>>, TransportError> {
             Ok(None)
         }
+    }
+
+    #[test]
+    fn test_read_dsp_skips_stale_and_unsolicited_packets() {
+        use std::collections::VecDeque;
+
+        struct QueueHid {
+            replies: RefCell<VecDeque<Vec<u8>>>,
+        }
+
+        impl G6HidDevice for QueueHid {
+            fn write_report(&self, _data: &[u8; HID_REPORT_LEN]) -> Result<(), TransportError> {
+                Ok(())
+            }
+
+            fn read_report(&self, _timeout_ms: i32) -> Result<Option<Vec<u8>>, TransportError> {
+                Ok(self.replies.borrow_mut().pop_front())
+            }
+        }
+
+        let dev = QueueHid {
+            replies: RefCell::new(VecDeque::from([
+                vec![0x5A, 0x02, 0x0A, 0x12],
+                vec![0x5A, 0x6E, 0x02, 0x01],
+                vec![
+                    0x5A, 0x11, 0x08, 0x01, 0x00, 0x96, 0x04, 0x00, 0x00, 0x00, 0x00,
+                ],
+                vec![
+                    0x5A, 0x11, 0x08, 0x01, 0x00, 0x96, 0x09, 0x00, 0x00, 0x80, 0x3F,
+                ],
+            ])),
+        };
+
+        assert_eq!(read_dsp_f32(&dev, DSP_FAMILY_PLAYBACK, EQ_TOGGLE_ID).unwrap(), Some(1.0));
     }
 
     #[test]

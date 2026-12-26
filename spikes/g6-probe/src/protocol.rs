@@ -58,6 +58,8 @@ pub enum ProtocolError {
     PercentOutOfRange(u8),
     #[error("invalid mic boost {0} dB (expected 0, 10, 20, or 30)")]
     InvalidMicBoost(u8),
+    #[error("invalid RGB hex {0:?} (expected 6 ASCII hex digits, e.g. 00FF88)")]
+    InvalidRgbHex(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,12 +255,12 @@ pub fn build_spdif_packets(mode: SpdifOutMode) -> Vec<[u8; HID_REPORT_LEN]> {
     }
 }
 
-// verified = false: pending Task 3 live check
+// verified = true (2026-12-26, fw 2.1.250903.1324)
 pub fn build_global_mode_read() -> [u8; HID_REPORT_LEN] {
     build_report(FAMILY_GLOBAL_MODE, &[0x03, 0x08, 0xFF, 0xFF])
 }
 
-// verified = false: pending Task 3 live check
+// verified = true (2026-12-26, fw 2.1.250903.1324)
 pub fn build_global_mode_packets(mode: u8, enabled: bool) -> Vec<[u8; HID_REPORT_LEN]> {
     vec![
         build_report(
@@ -269,12 +271,12 @@ pub fn build_global_mode_packets(mode: u8, enabled: bool) -> Vec<[u8; HID_REPORT
     ]
 }
 
-// verified = false: pending Task 3 live check
+// verified = true (2026-12-26, fw 2.1.250903.1324)
 pub fn build_dsp_read(dsp_family: u8, id: u8) -> [u8; HID_REPORT_LEN] {
     build_report(FAMILY_DSP_READ, &[0x03, 0x01, dsp_family, id])
 }
 
-// verified = false: pending Task 3 live check
+// verified = true (2026-12-26, fw 2.1.250903.1324)
 pub fn build_dsp_write(dsp_family: u8, id: u8, value: f32) -> [u8; HID_REPORT_LEN] {
     let bytes = value.to_le_bytes();
     build_report(
@@ -285,12 +287,12 @@ pub fn build_dsp_write(dsp_family: u8, id: u8, value: f32) -> [u8; HID_REPORT_LE
     )
 }
 
-// verified = false: pending Task 3 live check
+// verified = true (2026-12-26, fw 2.1.250903.1324)
 pub fn build_dsp_write_and_read(dsp_family: u8, id: u8, value: f32) -> Vec<[u8; HID_REPORT_LEN]> {
     vec![build_dsp_write(dsp_family, id, value), build_dsp_read(dsp_family, id)]
 }
 
-// verified = false: pending Task 3 live check
+// verified = true (2026-12-26, fw 2.1.250903.1324)
 pub fn build_decoder_mode_packets(mode: DecoderMode) -> Vec<[u8; HID_REPORT_LEN]> {
     let val = match mode {
         DecoderMode::Full => 1.0,
@@ -300,7 +302,7 @@ pub fn build_decoder_mode_packets(mode: DecoderMode) -> Vec<[u8; HID_REPORT_LEN]
     build_dsp_write_and_read(DSP_FAMILY_DECODER, DECODER_MODE_ID, val)
 }
 
-// verified = false: pending Task 3 live check
+// verified = true (2026-12-26, fw 2.1.250903.1324)
 pub fn build_lighting_reads() -> Vec<[u8; HID_REPORT_LEN]> {
     vec![
         build_report(FAMILY_LIGHTING, &[0x01, 0x07]),
@@ -308,7 +310,7 @@ pub fn build_lighting_reads() -> Vec<[u8; HID_REPORT_LEN]> {
     ]
 }
 
-// verified = false: pending Task 3 live check
+// verified = true (2026-12-26, fw 2.1.250903.1324)
 pub fn build_lighting_enabled_packets(enabled: bool) -> Vec<[u8; HID_REPORT_LEN]> {
     vec![
         build_report(FAMILY_LIGHTING, &[0x02, 0x06, u8::from(enabled)]),
@@ -316,7 +318,7 @@ pub fn build_lighting_enabled_packets(enabled: bool) -> Vec<[u8; HID_REPORT_LEN]
     ]
 }
 
-// verified = false: pending Task 3 live check (note: wire order is A B G R)
+// verified = true (2026-12-26, fw 2.1.250903.1324; note: wire order is A B G R)
 pub fn build_lighting_color_packets(r: u8, g: u8, b: u8) -> Vec<[u8; HID_REPORT_LEN]> {
     vec![
         build_report(FAMILY_LIGHTING, &[0x02, 0x06, 0x01]),
@@ -329,12 +331,12 @@ pub fn build_lighting_color_packets(r: u8, g: u8, b: u8) -> Vec<[u8; HID_REPORT_
     ]
 }
 
-// verified = false: pending Task 3 live check
+// verified = true (2026-12-26, fw 2.1.250903.1324)
 pub fn build_mic_boost_read() -> [u8; HID_REPORT_LEN] {
     build_report(FAMILY_MIC_BOOST, &[0x02, 0x01, 0x00])
 }
 
-// verified = false: pending Task 3 live check
+// verified = true (2026-12-26, fw 2.1.250903.1324)
 pub fn build_mic_boost_packets(db: u8) -> Result<Vec<[u8; HID_REPORT_LEN]>, ProtocolError> {
     if !matches!(db, 0 | 10 | 20 | 30) {
         return Err(ProtocolError::InvalidMicBoost(db));
@@ -497,9 +499,32 @@ pub fn format_hex(bytes: &[u8]) -> String {
         .join(" ")
 }
 
+pub fn parse_rgb_hex(input: &str) -> Result<(u8, u8, u8), ProtocolError> {
+    let trimmed = input.trim_start_matches('#');
+    if !trimmed.is_ascii() || trimmed.len() != 6 {
+        return Err(ProtocolError::InvalidRgbHex(input.to_string()));
+    }
+    let r = u8::from_str_radix(&trimmed[0..2], 16)
+        .map_err(|_| ProtocolError::InvalidRgbHex(input.to_string()))?;
+    let g = u8::from_str_radix(&trimmed[2..4], 16)
+        .map_err(|_| ProtocolError::InvalidRgbHex(input.to_string()))?;
+    let b = u8::from_str_radix(&trimmed[4..6], 16)
+        .map_err(|_| ProtocolError::InvalidRgbHex(input.to_string()))?;
+    Ok((r, g, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_rgb_hex_rejects_non_ascii_without_panicking() {
+        assert_eq!(parse_rgb_hex("#00FF88").unwrap(), (0x00, 0xFF, 0x88));
+        assert_eq!(parse_rgb_hex("FFFFFF").unwrap(), (0xFF, 0xFF, 0xFF));
+        assert!(parse_rgb_hex("€123").is_err());
+        assert!(parse_rgb_hex("GGGGGG").is_err());
+        assert!(parse_rgb_hex("123").is_err());
+    }
 
     #[test]
     fn test_parse_input_report_handles_short_and_unknown_frames() {

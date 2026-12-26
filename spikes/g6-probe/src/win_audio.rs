@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::ffi::c_void;
 use std::ptr;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{E_ACCESSDENIED, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eCapture, eRender, EDataFlow, IAudioClient, IAudioRenderClient, IMMDevice,
@@ -20,6 +20,14 @@ use windows::Win32::System::Com::{
 use windows_core::{interface, GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR};
 
 const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+    GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const WAVE_FORMAT_PCM_TAG: u16 = 0x0001;
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
+const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x026e516e_b814_414b_83cd_856d6fef4822),
+    pid: 2,
+};
 
 #[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
 unsafe trait IPolicyConfig: IUnknown {
@@ -177,17 +185,34 @@ unsafe fn enumerate_flow(
         CoTaskMemFree(Some(id_pwstr.0 as *const c_void));
 
         let friendly_name = match dev.OpenPropertyStore(STGM_READ) {
-            Ok(store) => match store.GetValue(&PKEY_Device_FriendlyName) {
-                Ok(prop) => match PropVariantToStringAlloc(&prop) {
-                    Ok(pw) => {
-                        let s = pw.to_string().unwrap_or_default();
-                        CoTaskMemFree(Some(pw.0 as *const c_void));
-                        s
+            Ok(store) => {
+                let read_prop = |key: &PROPERTYKEY| -> String {
+                    match store.GetValue(key) {
+                        Ok(prop) => match PropVariantToStringAlloc(&prop) {
+                            Ok(pw) => {
+                                let s = pw.to_string().unwrap_or_default();
+                                CoTaskMemFree(Some(pw.0 as *const c_void));
+                                s
+                            }
+                            Err(_) => String::new(),
+                        },
+                        Err(_) => String::new(),
                     }
-                    Err(_) => String::new(),
-                },
-                Err(_) => String::new(),
-            },
+                };
+                let name = read_prop(&PKEY_Device_FriendlyName);
+                let iface = read_prop(&PKEY_DEVICE_INTERFACE_FRIENDLY_NAME);
+                if !iface.is_empty()
+                    && !name.to_ascii_lowercase().contains(&iface.to_ascii_lowercase())
+                {
+                    if name.is_empty() {
+                        iface
+                    } else {
+                        format!("{name} [{iface}]")
+                    }
+                } else {
+                    name
+                }
+            }
             Err(_) => String::new(),
         };
 
@@ -409,6 +434,26 @@ unsafe fn play_lr_test_tone(device: &IMMDevice) -> Result<(), String> {
     let channels = usize::from(mix.nChannels);
     let block_align = usize::from(mix.nBlockAlign);
     let bits = mix.wBitsPerSample;
+    let format_tag = mix.wFormatTag;
+    let sub_format = if format_tag == WAVE_FORMAT_EXTENSIBLE as u16
+        && usize::from(mix.cbSize) >= 22
+    {
+        let ext = &*(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+        Some(ext.SubFormat)
+    } else {
+        None
+    };
+    let encoding = detect_sample_encoding(format_tag, bits, sub_format);
+    if sample_rate == 0 || channels == 0 || block_align == 0 {
+        CoTaskMemFree(Some(mix_ptr as *const c_void));
+        return Err("Invalid mix format (zero sample_rate, channels, or block_align)".to_string());
+    }
+    if encoding == SampleEncoding::Unsupported {
+        CoTaskMemFree(Some(mix_ptr as *const c_void));
+        return Err(format!(
+            "Unsupported mix format for test tone (tag=0x{format_tag:04X}, bits={bits})"
+        ));
+    }
 
     // 500 ms shared-mode buffer
     let hns_buffer = 5_000_000i64;
@@ -428,15 +473,23 @@ unsafe fn play_lr_test_tone(device: &IMMDevice) -> Result<(), String> {
         .map_err(|e| format!("GetService(IAudioRenderClient) failed: {e}"))?;
 
     let frames_per_ch = ((sample_rate as f64) * 0.2) as usize; // 200 ms per channel
+    if frames_per_ch == 0 {
+        return Err("Sample rate too low for 200 ms test tone".to_string());
+    }
     let total_frames = frames_per_ch * 2;
     let amplitude = 0.05f32;
     let mut frame_idx = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
 
     client
         .Start()
         .map_err(|e| format!("IAudioClient::Start failed: {e}"))?;
 
     while frame_idx < total_frames {
+        if std::time::Instant::now() >= deadline {
+            let _ = client.Stop();
+            return Err("Timed out waiting for WASAPI render buffer".to_string());
+        }
         let padding = client.GetCurrentPadding().unwrap_or(0) as usize;
         let available = buf_frames.saturating_sub(padding);
         if available == 0 {
@@ -450,6 +503,7 @@ unsafe fn play_lr_test_tone(device: &IMMDevice) -> Result<(), String> {
         let slice = std::slice::from_raw_parts_mut(ptr, to_write * block_align);
         slice.fill(0);
 
+        let bytes_per_sample = usize::from(bits / 8);
         for i in 0..to_write {
             let f = frame_idx + i;
             let (target_ch, freq) = if f < frames_per_ch {
@@ -459,14 +513,9 @@ unsafe fn play_lr_test_tone(device: &IMMDevice) -> Result<(), String> {
             };
             let t = (f % frames_per_ch) as f64 / sample_rate as f64;
             let sample = (t * freq * std::f64::consts::TAU).sin() as f32 * amplitude;
-            let frame_off = i * block_align;
-            if bits == 32 && block_align >= channels * 4 {
-                let off = frame_off + target_ch * 4;
-                slice[off..off + 4].copy_from_slice(&sample.to_le_bytes());
-            } else if bits == 16 && block_align >= channels * 2 {
-                let s16 = (sample * i16::MAX as f32) as i16;
-                let off = frame_off + target_ch * 2;
-                slice[off..off + 2].copy_from_slice(&s16.to_le_bytes());
+            let off = i * block_align + target_ch * bytes_per_sample;
+            if let Some(dest) = slice.get_mut(off..off + bytes_per_sample) {
+                let _ = write_tone_sample(dest, encoding, sample);
             }
         }
         render
@@ -480,9 +529,103 @@ unsafe fn play_lr_test_tone(device: &IMMDevice) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleEncoding {
+    Float32,
+    Pcm32,
+    Pcm16,
+    Unsupported,
+}
+
+pub fn detect_sample_encoding(
+    format_tag: u16,
+    bits_per_sample: u16,
+    sub_format: Option<GUID>,
+) -> SampleEncoding {
+    match (format_tag, bits_per_sample, sub_format) {
+        (WAVE_FORMAT_IEEE_FLOAT_TAG, 32, _) => SampleEncoding::Float32,
+        (WAVE_FORMAT_PCM_TAG, 32, _) => SampleEncoding::Pcm32,
+        (WAVE_FORMAT_PCM_TAG, 16, _) => SampleEncoding::Pcm16,
+        (tag, 32, Some(sub))
+            if tag == WAVE_FORMAT_EXTENSIBLE as u16 && sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT =>
+        {
+            SampleEncoding::Float32
+        }
+        (tag, 32, Some(sub))
+            if tag == WAVE_FORMAT_EXTENSIBLE as u16 && sub == KSDATAFORMAT_SUBTYPE_PCM =>
+        {
+            SampleEncoding::Pcm32
+        }
+        (tag, 16, Some(sub))
+            if tag == WAVE_FORMAT_EXTENSIBLE as u16 && sub == KSDATAFORMAT_SUBTYPE_PCM =>
+        {
+            SampleEncoding::Pcm16
+        }
+        _ => SampleEncoding::Unsupported,
+    }
+}
+
+pub fn write_tone_sample(buf: &mut [u8], encoding: SampleEncoding, sample: f32) -> bool {
+    let clamped = sample.clamp(-1.0, 1.0);
+    match encoding {
+        SampleEncoding::Float32 if buf.len() >= 4 => {
+            buf[..4].copy_from_slice(&clamped.to_le_bytes());
+            true
+        }
+        SampleEncoding::Pcm32 if buf.len() >= 4 => {
+            let v = (clamped * i32::MAX as f32) as i32;
+            buf[..4].copy_from_slice(&v.to_le_bytes());
+            true
+        }
+        SampleEncoding::Pcm16 if buf.len() >= 2 => {
+            let v = (clamped * i16::MAX as f32) as i16;
+            buf[..2].copy_from_slice(&v.to_le_bytes());
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_detect_sample_encoding_distinguishes_float_and_pcm() {
+        let ieee_float_guid = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+        assert_eq!(detect_sample_encoding(0x0003, 32, None), SampleEncoding::Float32);
+        assert_eq!(detect_sample_encoding(0x0001, 32, None), SampleEncoding::Pcm32);
+        assert_eq!(detect_sample_encoding(0x0001, 16, None), SampleEncoding::Pcm16);
+        assert_eq!(
+            detect_sample_encoding(WAVE_FORMAT_EXTENSIBLE as u16, 32, Some(ieee_float_guid)),
+            SampleEncoding::Float32
+        );
+        assert_eq!(
+            detect_sample_encoding(WAVE_FORMAT_EXTENSIBLE as u16, 32, Some(KSDATAFORMAT_SUBTYPE_PCM)),
+            SampleEncoding::Pcm32
+        );
+        assert_eq!(
+            detect_sample_encoding(WAVE_FORMAT_EXTENSIBLE as u16, 24, Some(KSDATAFORMAT_SUBTYPE_PCM)),
+            SampleEncoding::Unsupported
+        );
+    }
+
+    #[test]
+    fn test_write_tone_sample_handles_pcm32_and_float32() {
+        let mut f_buf = [0u8; 4];
+        assert!(write_tone_sample(&mut f_buf, SampleEncoding::Float32, 0.5));
+        assert_eq!(f32::from_le_bytes(f_buf), 0.5);
+
+        let mut p32_buf = [0u8; 4];
+        assert!(write_tone_sample(&mut p32_buf, SampleEncoding::Pcm32, 1.0));
+        assert_eq!(i32::from_le_bytes(p32_buf), i32::MAX);
+
+        let mut p16_buf = [0u8; 2];
+        assert!(write_tone_sample(&mut p16_buf, SampleEncoding::Pcm16, -1.0));
+        assert_eq!(i16::from_le_bytes(p16_buf), -i16::MAX);
+
+        assert!(!write_tone_sample(&mut [0u8; 4], SampleEncoding::Unsupported, 0.5));
+    }
 
     #[test]
     fn test_match_g6_endpoint_by_hw_id_or_name_locale_independent() {

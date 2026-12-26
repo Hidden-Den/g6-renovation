@@ -8,9 +8,10 @@ use g6_probe::protocol::{
     build_firmware_read, build_global_mode_packets, build_global_mode_read,
     build_lighting_color_packets, build_lighting_enabled_packets, build_lighting_reads,
     build_mic_boost_packets, build_mic_boost_read, build_output_packets, build_output_read,
-    build_spdif_packets, format_hex, parse_input_events, parse_input_report, DacFilter,
-    DecoderMode, InputEvent, MicSwitch, OutputTarget, SpdifOutMode, DSP_FAMILY_RECORDING,
-    FLAG_DIRECT_MODE, FLAG_SPDIF_OUT_DIRECT, GLOBAL_MODE_SCOUT, HID_REPORT_LEN,
+    build_spdif_packets, format_hex, parse_input_events, parse_input_report, parse_rgb_hex,
+    DacFilter, DecoderMode, InputEvent, MicSwitch, OutputTarget, SpdifOutMode,
+    DSP_FAMILY_RECORDING, FLAG_DIRECT_MODE, FLAG_SPDIF_OUT_DIRECT, GLOBAL_MODE_SCOUT,
+    HID_REPORT_LEN,
 };
 use std::process::Command;
 use std::thread;
@@ -359,14 +360,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 LightingArg::Static => {
-                    let hex = rgb.as_deref().unwrap_or("FFFFFF");
-                    let hex = hex.trim_start_matches('#');
-                    if hex.len() != 6 {
-                        return Err("RGB must be 6 hex digits (RRGGBB)".into());
-                    }
-                    let r = u8::from_str_radix(&hex[0..2], 16)?;
-                    let g = u8::from_str_radix(&hex[2..4], 16)?;
-                    let b = u8::from_str_radix(&hex[4..6], 16)?;
+                    let (r, g, b) = parse_rgb_hex(rgb.as_deref().unwrap_or("FFFFFF"))?;
                     for pkt in build_lighting_color_packets(r, g, b) {
                         let _ = send_and_collect(&dev, &pkt, 600)?;
                     }
