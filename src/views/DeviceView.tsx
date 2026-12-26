@@ -1,5 +1,6 @@
+import { useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import type { AppStateSnapshot } from "../api/types";
+import type { AppStateSnapshot, DecoderMode, RgbColor } from "../api/types";
 import type { I18nKey } from "../i18n";
 
 interface DeviceViewProps {
@@ -7,10 +8,41 @@ interface DeviceViewProps {
   state: AppStateSnapshot;
   busy: boolean;
   onRefresh: () => void;
+  onSetDecoderMode: (mode: DecoderMode) => void;
+  onSetLightingEnabled: (enabled: boolean) => void;
+  onSetLightingColor: (hex: string) => void;
 }
 
-export function DeviceView({ t, state, busy, onRefresh }: DeviceViewProps) {
+const DECODER_MODES: { id: DecoderMode; labelKey: I18nKey }[] = [
+  { id: "full", labelKey: "device.decoder.full" },
+  { id: "normal", labelKey: "device.decoder.normal" },
+  { id: "night", labelKey: "device.decoder.night" },
+];
+
+const COLOR_SWATCHES = ["#FFFFFF", "#00FF88", "#38BDF8", "#F59E0B", "#EF4444"];
+
+function rgbToHex(c: RgbColor): string {
+  const h = (n: number) => n.toString(16).padStart(2, "0").toUpperCase();
+  return `#${h(c.r)}${h(c.g)}${h(c.b)}`;
+}
+
+export function DeviceView({
+  t,
+  state,
+  busy,
+  onRefresh,
+  onSetDecoderMode,
+  onSetLightingEnabled,
+  onSetLightingColor,
+}: DeviceViewProps) {
   const { hid, audio } = state;
+  const hidUnavailable = hid.connection !== "connected" || busy;
+  const currentHex = rgbToHex(hid.lighting.color);
+  const [hexDraft, setHexDraft] = useState(currentHex);
+
+  useEffect(() => {
+    setHexDraft(currentHex);
+  }, [currentHex]);
 
   const rows: { label: string; value: string }[] = [
     { label: t("device.model"), value: "Sound BlasterX G6" },
@@ -31,6 +63,15 @@ export function DeviceView({ t, state, busy, onRefresh }: DeviceViewProps) {
       value: audio.endpointName ?? t("device.unknown"),
     },
   ];
+
+  const commitHex = (raw: string) => {
+    const clean = raw.trim().replace(/^#/, "");
+    if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+      const normalized = `#${clean.toUpperCase()}`;
+      setHexDraft(normalized);
+      onSetLightingColor(normalized);
+    }
+  };
 
   return (
     <section aria-labelledby="device-heading" className="flex flex-col gap-4">
@@ -53,7 +94,171 @@ export function DeviceView({ t, state, busy, onRefresh }: DeviceViewProps) {
         </button>
       </div>
 
+      {/* Hardware Controls: Dolby Decoder & X-Logo Lighting */}
+      <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
+        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
+          <div className="min-w-0">
+            <div className="text-[0.8125rem] font-medium text-ink">{t("device.decoder")}</div>
+            <div className="text-[0.6875rem] text-ink-muted mt-0.5">{t("device.decoderDesc")}</div>
+          </div>
+          <div
+            role="group"
+            aria-label={t("device.decoder")}
+            className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+          >
+            {DECODER_MODES.map((m) => {
+              const active = hid.decoderMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  disabled={hidUnavailable}
+                  aria-pressed={active}
+                  onClick={() => onSetDecoderMode(m.id)}
+                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
+                    active ? "bg-ink text-panel" : "bg-transparent text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  {t(m.labelKey)}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-3 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <label
+                htmlFor="device-lighting-switch"
+                className="text-[0.8125rem] font-medium text-ink cursor-pointer"
+              >
+                {t("device.lighting")}
+              </label>
+              <div className="text-[0.6875rem] text-ink-muted mt-0.5">
+                {t("device.lightingDesc")}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div
+                role="group"
+                aria-label={t("device.lighting")}
+                className="inline-flex p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+              >
+                <button
+                  type="button"
+                  disabled={hidUnavailable}
+                  aria-pressed={hid.lighting.enabled}
+                  onClick={() => onSetLightingEnabled(true)}
+                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 pressable ${
+                    hid.lighting.enabled
+                      ? "bg-ink text-panel"
+                      : "bg-transparent text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  {t("device.lighting.static")}
+                </button>
+                <button
+                  type="button"
+                  disabled
+                  aria-disabled="true"
+                  title={t("device.lightingUnsupported")}
+                  className="min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap bg-transparent text-ink-faint cursor-not-allowed"
+                >
+                  {t("device.lighting.pulsate")}
+                </button>
+                <button
+                  type="button"
+                  disabled
+                  aria-disabled="true"
+                  title={t("device.lightingUnsupported")}
+                  className="min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap bg-transparent text-ink-faint cursor-not-allowed"
+                >
+                  {t("device.lighting.cycle")}
+                </button>
+              </div>
+
+              <button
+                id="device-lighting-switch"
+                type="button"
+                role="switch"
+                aria-checked={hid.lighting.enabled}
+                disabled={hidUnavailable}
+                onClick={() => onSetLightingEnabled(!hid.lighting.enabled)}
+                className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-150 ${
+                  hid.lighting.enabled ? "bg-ink border-ink" : "bg-transparent border-control"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`block w-3.5 h-3.5 rounded-full transition-transform duration-150 ${
+                    hid.lighting.enabled
+                      ? "translate-x-[1rem] bg-panel"
+                      : "translate-x-[0.125rem] bg-ink-muted"
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+
+          <div
+            className={`flex flex-wrap items-center justify-between gap-3 transition-opacity ${
+              !hid.lighting.enabled ? "opacity-50" : ""
+            }`}
+          >
+            <span className="text-[0.75rem] text-ink-muted">{t("device.lightingColor")}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              {COLOR_SWATCHES.map((swatch) => {
+                const selected = currentHex.toUpperCase() === swatch;
+                return (
+                  <button
+                    key={swatch}
+                    type="button"
+                    disabled={hidUnavailable}
+                    aria-label={swatch}
+                    aria-pressed={selected}
+                    onClick={() => onSetLightingColor(swatch)}
+                    style={{ backgroundColor: swatch }}
+                    className={`w-5 h-5 rounded-full border cursor-pointer disabled:opacity-45 pressable ${
+                      selected ? "ring-2 ring-ink ring-offset-2 ring-offset-paper border-ink" : "border-control"
+                    }`}
+                  />
+                );
+              })}
+
+              <input
+                type="color"
+                value={currentHex.toLowerCase()}
+                disabled={hidUnavailable}
+                aria-label={t("device.lightingColor")}
+                onChange={(e) => commitHex(e.target.value)}
+                className="w-7 h-7 p-0 rounded border border-control bg-transparent cursor-pointer disabled:opacity-45"
+              />
+
+              <input
+                type="text"
+                value={hexDraft}
+                disabled={hidUnavailable}
+                aria-label="RGB Hex"
+                maxLength={7}
+                onChange={(e) => setHexDraft(e.target.value.toUpperCase())}
+                onBlur={() => commitHex(hexDraft)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") commitHex(hexDraft);
+                }}
+                className="w-[5.25rem] min-h-7 px-2 rounded-md border border-control bg-panel text-[0.75rem] font-mono text-ink tabular-nums"
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Info & Diagnostics */}
       <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1">
+        <div className="py-2.5 border-b border-subtle">
+          <h2 className="text-[0.875rem] font-semibold text-ink m-0">{t("device.infoTitle")}</h2>
+        </div>
         {rows.map((row, i) => (
           <div
             key={row.label}
@@ -67,16 +272,6 @@ export function DeviceView({ t, state, busy, onRefresh }: DeviceViewProps) {
             </span>
           </div>
         ))}
-      </div>
-
-      <div className="bg-paper border border-hairline rounded-[10px] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0">
-          <div className="text-[0.8125rem] font-medium text-ink">{t("device.m3NoteTitle")}</div>
-          <div className="text-[0.6875rem] text-ink-muted mt-0.5">{t("device.m3NoteDesc")}</div>
-        </div>
-        <span className="px-2 py-0.5 text-[0.6875rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
-          {t("common.badgeM3")}
-        </span>
       </div>
     </section>
   );

@@ -3,9 +3,15 @@ import { listen } from "@tauri-apps/api/event";
 import type {
   AppStateSnapshot,
   AudioFormatPreset,
+  AutoProfileRule,
   ChannelLayout,
   CommandError,
   DacFilter,
+  DecoderMode,
+  HotkeyBindings,
+  InputKind,
+  LightingMode,
+  MicSwitch,
   OutputTarget,
   SbImportCandidate,
   SbImportScanResult,
@@ -253,6 +259,8 @@ export class MockG6Backend {
     const directMode = params.get("direct") === "1";
     const scoutMode = params.get("scout") === "1";
     const disconnected = params.get("disconnected") === "1";
+    const inactiveInputs = params.get("inactive_inputs") === "1";
+    const emptyRules = params.get("empty_rules") === "1";
 
     const gaming = structuredClone(DEFAULT_BUILTIN_PROFILES[1]);
 
@@ -271,26 +279,119 @@ export class MockG6Backend {
           sbx: gaming.sbx,
           eq: gaming.eq,
         },
+        decoderMode: "full",
+        lighting: {
+          enabled: true,
+          mode: "static",
+          color: { r: 0x00, g: 0xFF, b: 0x88 },
+        },
+        voice: {
+          noiseReductionEnabled: true,
+          noiseReductionLevel: 60,
+          smartVolumeEnabled: false,
+          aecEnabled: false,
+          micBoostDb: 20,
+          voiceClarityActive: true,
+        },
       },
       audio: {
         endpointFound: !disconnected,
         endpointName: disconnected ? null : "Sound BlasterX G6",
         volume: 68,
         muted: false,
+        balance: 0,
         format: "pcm32_384",
         channelLayout: "stereo",
         sampleRate: 384000,
         bitsPerSample: 32,
         channels: 2,
+        inputs: [
+          {
+            kind: "external_mic",
+            status: inactiveInputs ? "disabled" : "active",
+            endpointName: inactiveInputs ? "Внешний микрофон (G6)" : "External Mic (Sound BlasterX G6)",
+            volume: 82,
+            muted: false,
+          },
+          {
+            kind: "line_in",
+            status: inactiveInputs ? "unplugged" : "active",
+            endpointName: "Line-In (Sound BlasterX G6)",
+            volume: 50,
+            muted: false,
+          },
+          {
+            kind: "spdif_in",
+            status: inactiveInputs ? "disabled" : "active",
+            endpointName: "S/PDIF-In (Sound BlasterX G6)",
+            volume: 60,
+            muted: false,
+          },
+          {
+            kind: "mic_monitoring",
+            status: "unavailable",
+            endpointName: null,
+            volume: 0,
+            muted: false,
+          },
+        ],
+        micMuted: false,
+        micControlAvailable: !disconnected,
       },
       outputMemory: {
         headphones: { volume: 68, muted: false },
         speakers: { volume: 42, muted: false },
         destroyOnClose: true,
+        balance: 0,
+        notificationsEnabled: true,
       },
       sbCommandRunning: sbConflict,
       profiles: structuredClone(DEFAULT_BUILTIN_PROFILES),
       activeProfileId: "gaming",
+      autoprofiles: {
+        enabled: true,
+        rules: emptyRules
+          ? []
+          : [
+              {
+                id: "rule-cs2",
+                name: "CS2",
+                exeName: "cs2.exe",
+                enabled: true,
+                matchMode: "foreground_window",
+                profileId: "gaming",
+                output: "headphones",
+                directMode: false,
+              },
+              {
+                id: "rule-spotify",
+                name: "Spotify",
+                exeName: "spotify.exe",
+                enabled: true,
+                matchMode: "foreground_window",
+                profileId: null,
+                output: "headphones",
+                directMode: true,
+              },
+              {
+                id: "rule-vlc",
+                name: "VLC",
+                exeName: "vlc.exe",
+                enabled: true,
+                matchMode: "running_process",
+                profileId: "movie",
+                output: "speakers",
+                directMode: null,
+              },
+            ],
+        hotkeys: {
+          toggleOutput: "Ctrl+Alt+O",
+          toggleDirect: "Ctrl+Alt+D",
+          toggleMicMute: "Ctrl+Alt+M",
+        },
+      },
+      autostartEnabled: true,
+      hotkeyErrors: [],
       ...initial,
     };
   }
@@ -564,6 +665,164 @@ export class MockG6Backend {
     }
     return this.emit();
   }
+
+  async setBalance(balance: number): Promise<AppStateSnapshot> {
+    const clamped = Math.max(-100, Math.min(100, Math.round(balance)));
+    this.state.audio.balance = clamped;
+    this.state.outputMemory.balance = clamped;
+    return this.emit();
+  }
+
+  async setInputLevel(
+    kind: InputKind,
+    volume?: number,
+    muted?: boolean
+  ): Promise<AppStateSnapshot> {
+    const slot = this.state.audio.inputs.find((i) => i.kind === kind);
+    if (slot && slot.status === "active") {
+      if (volume !== undefined) slot.volume = Math.max(0, Math.min(100, Math.round(volume)));
+      if (muted !== undefined) slot.muted = muted;
+      if (kind === "external_mic" && muted !== undefined) {
+        this.state.audio.micMuted = muted;
+      }
+    }
+    return this.emit();
+  }
+
+  async toggleMicMute(): Promise<AppStateSnapshot> {
+    this.state.audio.micMuted = !this.state.audio.micMuted;
+    return this.emit();
+  }
+
+  async setVoiceSwitch(sw: MicSwitch, enabled: boolean): Promise<AppStateSnapshot> {
+    if (sw === "noise_reduction") this.state.hid.voice.noiseReductionEnabled = enabled;
+    else if (sw === "smart_volume") this.state.hid.voice.smartVolumeEnabled = enabled;
+    else if (sw === "echo_cancellation") this.state.hid.voice.aecEnabled = enabled;
+    return this.emit();
+  }
+
+  async setNoiseReductionLevel(level: number): Promise<AppStateSnapshot> {
+    this.state.hid.voice.noiseReductionLevel = Math.max(0, Math.min(100, Math.round(level)));
+    return this.emit();
+  }
+
+  async setMicBoost(db: number): Promise<AppStateSnapshot> {
+    if (![0, 10, 20, 30].includes(db)) {
+      throw { code: "ERR_INVALID_PARAM", message: "Invalid mic boost step" } satisfies CommandError;
+    }
+    this.state.hid.voice.micBoostDb = db;
+    return this.emit();
+  }
+
+  async setDecoderMode(mode: DecoderMode): Promise<AppStateSnapshot> {
+    this.state.hid.decoderMode = mode;
+    return this.emit();
+  }
+
+  async setLightingEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    this.state.hid.lighting.enabled = enabled;
+    this.state.hid.lighting.mode = enabled ? "static" : "off";
+    return this.emit();
+  }
+
+  async setLightingColor(hex: string): Promise<AppStateSnapshot> {
+    const clean = hex.trim().replace(/^#/, "");
+    if (!/^[0-9a-fA-F]{6}$/.test(clean)) {
+      throw { code: "ERR_INVALID_COLOR", message: "Invalid RGB hex" } satisfies CommandError;
+    }
+    this.state.hid.lighting.enabled = true;
+    this.state.hid.lighting.mode = "static";
+    this.state.hid.lighting.color = {
+      r: parseInt(clean.slice(0, 2), 16),
+      g: parseInt(clean.slice(2, 4), 16),
+      b: parseInt(clean.slice(4, 6), 16),
+    };
+    return this.emit();
+  }
+
+  async setLightingMode(mode: LightingMode): Promise<AppStateSnapshot> {
+    if (mode === "pulsate" || mode === "cycle") {
+      throw {
+        code: "ERR_LIGHTING_UNSUPPORTED",
+        message: "Pulsate and Cycle modes are not supported over MI_04 HID",
+      } satisfies CommandError;
+    }
+    return this.setLightingEnabled(mode === "static");
+  }
+
+  async setAutoprofilesEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    this.state.autoprofiles.enabled = enabled;
+    return this.emit();
+  }
+
+  async upsertAutoprofileRule(rule: AutoProfileRule): Promise<AppStateSnapshot> {
+    const normExe = rule.exeName.trim().replace(/^"|"$/g, "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
+    if (!normExe) {
+      throw { code: "ERR_RULE_INVALID", message: "Executable name cannot be empty" } satisfies CommandError;
+    }
+    const exeName = normExe.endsWith(".exe") ? normExe : `${normExe}.exe`;
+    const normalized: AutoProfileRule = {
+      ...rule,
+      id: rule.id || `rule-${Date.now()}`,
+      name: rule.name.trim() || exeName.replace(/\.exe$/i, ""),
+      exeName,
+    };
+    const idx = this.state.autoprofiles.rules.findIndex((r) => r.id === normalized.id);
+    if (idx >= 0) this.state.autoprofiles.rules[idx] = normalized;
+    else this.state.autoprofiles.rules.push(normalized);
+    return this.emit();
+  }
+
+  async deleteAutoprofileRule(ruleId: string): Promise<AppStateSnapshot> {
+    this.state.autoprofiles.rules = this.state.autoprofiles.rules.filter((r) => r.id !== ruleId);
+    return this.emit();
+  }
+
+  async moveAutoprofileRule(ruleId: string, delta: number): Promise<AppStateSnapshot> {
+    const rules = this.state.autoprofiles.rules;
+    const idx = rules.findIndex((r) => r.id === ruleId);
+    if (idx < 0) return this.emit();
+    const target = Math.max(0, Math.min(rules.length - 1, idx + delta));
+    if (target !== idx) {
+      const [item] = rules.splice(idx, 1);
+      rules.splice(target, 0, item);
+    }
+    return this.emit();
+  }
+
+  async setHotkeys(bindings: HotkeyBindings): Promise<AppStateSnapshot> {
+    this.state.autoprofiles.hotkeys = { ...bindings };
+    this.state.hotkeyErrors = [];
+    return this.emit();
+  }
+
+  async setAutostart(enabled: boolean): Promise<AppStateSnapshot> {
+    this.state.autostartEnabled = enabled;
+    return this.emit();
+  }
+
+  async setNotificationsEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    this.state.outputMemory.notificationsEnabled = enabled;
+    return this.emit();
+  }
+
+  async openLogsFolder(): Promise<void> {}
+
+  async getDiagnosticReport(): Promise<string> {
+    return [
+      "G6 Renovation Diagnostic Report",
+      `firmware: ${this.state.hid.firmware ?? "unknown"}`,
+      `output: ${this.state.hid.output}`,
+      `direct_mode: ${this.state.hid.directMode}`,
+      `decoder_mode: ${this.state.hid.decoderMode}`,
+      `balance: ${this.state.audio.balance}`,
+      `autoprofile_rules: ${this.state.autoprofiles.rules.length}`,
+    ].join("\n");
+  }
+
+  async exportLogsBundle(): Promise<string> {
+    return "C:\\Users\\user\\Downloads\\g6-renovation-logs-preview.txt";
+  }
 }
 
 const mockBackend = new MockG6Backend();
@@ -685,6 +944,100 @@ export const g6Api = {
     return isTauriRuntime()
       ? invoke("import_sb_command_items", { items })
       : mockBackend.importSbCommandItems(items);
+  },
+  async setBalance(balance: number): Promise<AppStateSnapshot> {
+    return isTauriRuntime() ? invoke("set_balance", { balance }) : mockBackend.setBalance(balance);
+  },
+  async setInputLevel(
+    kind: InputKind,
+    volume?: number,
+    muted?: boolean
+  ): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_input_level", { kind, volume: volume ?? null, muted: muted ?? null })
+      : mockBackend.setInputLevel(kind, volume, muted);
+  },
+  async toggleMicMute(): Promise<AppStateSnapshot> {
+    return isTauriRuntime() ? invoke("toggle_mic_mute") : mockBackend.toggleMicMute();
+  },
+  async setVoiceSwitch(sw: MicSwitch, enabled: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_voice_switch", { sw, enabled })
+      : mockBackend.setVoiceSwitch(sw, enabled);
+  },
+  async setNoiseReductionLevel(level: number): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_noise_reduction_level", { level })
+      : mockBackend.setNoiseReductionLevel(level);
+  },
+  async setMicBoost(db: number): Promise<AppStateSnapshot> {
+    return isTauriRuntime() ? invoke("set_mic_boost", { db }) : mockBackend.setMicBoost(db);
+  },
+  async setDecoderMode(mode: DecoderMode): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_decoder_mode", { mode })
+      : mockBackend.setDecoderMode(mode);
+  },
+  async setLightingEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_lighting_enabled", { enabled })
+      : mockBackend.setLightingEnabled(enabled);
+  },
+  async setLightingColor(hex: string): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_lighting_color", { hex })
+      : mockBackend.setLightingColor(hex);
+  },
+  async setLightingMode(mode: LightingMode): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_lighting_mode", { mode })
+      : mockBackend.setLightingMode(mode);
+  },
+  async setAutoprofilesEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_autoprofiles_enabled", { enabled })
+      : mockBackend.setAutoprofilesEnabled(enabled);
+  },
+  async upsertAutoprofileRule(rule: AutoProfileRule): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("upsert_autoprofile_rule", { rule })
+      : mockBackend.upsertAutoprofileRule(rule);
+  },
+  async deleteAutoprofileRule(ruleId: string): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("delete_autoprofile_rule", { ruleId })
+      : mockBackend.deleteAutoprofileRule(ruleId);
+  },
+  async moveAutoprofileRule(ruleId: string, delta: number): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("move_autoprofile_rule", { ruleId, delta })
+      : mockBackend.moveAutoprofileRule(ruleId, delta);
+  },
+  async setHotkeys(bindings: HotkeyBindings): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_hotkeys", { bindings })
+      : mockBackend.setHotkeys(bindings);
+  },
+  async setAutostart(enabled: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_autostart", { enabled })
+      : mockBackend.setAutostart(enabled);
+  },
+  async setNotificationsEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_notifications_enabled", { enabled })
+      : mockBackend.setNotificationsEnabled(enabled);
+  },
+  async openLogsFolder(): Promise<void> {
+    return isTauriRuntime() ? invoke("open_logs_folder") : mockBackend.openLogsFolder();
+  },
+  async getDiagnosticReport(): Promise<string> {
+    return isTauriRuntime()
+      ? invoke("get_diagnostic_report")
+      : mockBackend.getDiagnosticReport();
+  },
+  async exportLogsBundle(): Promise<string> {
+    return isTauriRuntime() ? invoke("export_logs_bundle") : mockBackend.exportLogsBundle();
   },
   async subscribe(onChange: (snap: AppStateSnapshot) => void): Promise<() => void> {
     if (isTauriRuntime()) {

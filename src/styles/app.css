@@ -245,6 +245,18 @@ input[type="range"].g6-slider:active::-webkit-slider-thumb {
   transform: scale(1.1);
 }
 
+input[type="range"].g6-slider-center::-webkit-slider-runnable-track {
+  background: linear-gradient(
+    to right,
+    var(--bg-selection) 0%,
+    var(--bg-selection) var(--slider-start, 50%),
+    var(--ink) var(--slider-start, 50%),
+    var(--ink) var(--slider-end, 50%),
+    var(--bg-selection) var(--slider-end, 50%),
+    var(--bg-selection) 100%
+  );
+}
+
 /* Vertical monochrome EQ slider (native range input via standard writing-mode) */
 input[type="range"].g6-eq-slider {
   -webkit-appearance: none;

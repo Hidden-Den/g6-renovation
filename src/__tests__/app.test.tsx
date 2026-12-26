@@ -184,6 +184,20 @@ describe("M2 Sound & EQ, Scout Mode, Direct Mode bypass, and SB Command Importer
             bands: [1, 0.5, 0, 0, 0, 0.5, 1, 2, 1, 0.5],
           },
         },
+        decoderMode: "full",
+        lighting: {
+          enabled: true,
+          mode: "static",
+          color: { r: 0, g: 255, b: 136 },
+        },
+        voice: {
+          noiseReductionEnabled: true,
+          noiseReductionLevel: 50,
+          smartVolumeEnabled: false,
+          aecEnabled: false,
+          micBoostDb: 10,
+          voiceClarityActive: true,
+        },
       },
     });
 
@@ -218,5 +232,90 @@ describe("M2 Sound & EQ, Scout Mode, Direct Mode bypass, and SB Command Importer
     const afterImport = await mock.importSbCommandItems([musicItem!]);
     const imported = afterImport.profiles.find((p) => p.name.includes("· Импорт"));
     expect(imported).toBeDefined();
+  });
+});
+
+describe("M3 Mixer/Voice, Device, Auto-Profiles, and Settings", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("renders Mixer & Voice without duplicating playback master volume and exposes CrystalVoice + Mic Boost", async () => {
+    window.history.replaceState({}, "", "/?tab=mixer");
+    render(<App />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: /Микшер и голос|Mixer & Voice/ })
+    ).toBeInTheDocument();
+
+    // Only ONE playback master volume slider exists (in the sidebar dock)
+    expect(screen.getAllByRole("slider", { name: /^Громкость$|^Volume$/ })).toHaveLength(1);
+    expect(screen.getByRole("slider", { name: /Баланс Л \/ П|L \/ R Balance/ })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: /Шумоподавление|Noise Reduction/ })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: /Smart Volume/ })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: /Эхоподавление|Acoustic Echo Cancellation/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "30 dB" })).toBeInTheDocument();
+  });
+
+  it("shows honest inactive status badges for disabled capture inputs without crashing", async () => {
+    window.history.replaceState({}, "", "/?tab=mixer&inactive_inputs=1");
+    render(<App />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: /Микшер и голос|Mixer & Voice/ })
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Недоступен|Unavailable/)).toBeInTheDocument();
+  });
+
+  it("renders DeviceView with Dolby modes, X-logo RGB lighting, and disabled Pulsate/Cycle", async () => {
+    window.history.replaceState({}, "", "/?tab=device");
+    render(<App />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: /Устройство|Device/ })
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Full" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Normal" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Night" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Статика|Static/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Пульсация|Pulsate/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Цикл|Cycle/ })).toBeDisabled();
+    expect(screen.getByLabelText("RGB Hex")).toHaveValue("#00FF88");
+  });
+
+  it("renders Auto-Profiles rules, opens rule modal, adds rule, and displays hotkeys", async () => {
+    window.history.replaceState({}, "", "/?tab=auto");
+    render(<App />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: /Автопрофили|Auto-Profiles/ })
+    ).toBeInTheDocument();
+    expect(screen.getByText("Ctrl+Alt+O")).toBeInTheDocument();
+    expect(screen.getByText("Ctrl+Alt+D")).toBeInTheDocument();
+    expect(screen.getByText("Ctrl+Alt+M")).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole("button", { name: /Добавить правило|Add rule/ })[0]);
+    const dialog = screen.getByRole("dialog");
+    const exeInput = within(dialog).getByPlaceholderText("cs2.exe");
+    fireEvent.change(exeInput, { target: { value: "discord.exe" } });
+    fireEvent.change(within(dialog).getByLabelText(/Выход|Output/), {
+      target: { value: "headphones" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Сохранить|Save/ }));
+
+    expect(await screen.findByText("discord.exe")).toBeInTheDocument();
+  });
+
+  it("renders Settings additions: autostart, notifications, and diagnostics actions", async () => {
+    window.history.replaceState({}, "", "/?tab=settings");
+    render(<App />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: /Настройки|Settings/ })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("switch", { name: /Запуск с Windows|Launch with Windows/ })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("switch", { name: /Системные уведомления|System notifications/ })
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Открыть логи|Open logs/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Копировать отчёт|Copy report/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Экспорт логов|Export logs/ })).toBeInTheDocument();
   });
 });

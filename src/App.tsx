@@ -3,9 +3,14 @@ import { DEFAULT_BUILTIN_PROFILES, g6Api, normalizeCommandError } from "./api/g6
 import type {
   AppStateSnapshot,
   AudioFormatPreset,
+  AutoProfileRule,
   ChannelLayout,
   CommandError,
   DacFilter,
+  DecoderMode,
+  HotkeyBindings,
+  InputKind,
+  MicSwitch,
   NavTab,
   OutputTarget,
   SbImportCandidate,
@@ -14,6 +19,7 @@ import type {
   SmartVolumeMode,
   SpdifOutMode,
 } from "./api/types";
+import { AutoRuleDialog } from "./components/AutoRuleDialog";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { ConflictBanner } from "./components/ConflictBanner";
 import { ErrorToast } from "./components/ErrorToast";
@@ -28,9 +34,10 @@ import {
   ZOOM_STEP_BUTTON,
   ZOOM_STEP_WHEEL,
 } from "./lib/zoom";
+import { AutoProfilesView } from "./views/AutoProfilesView";
 import { DeviceView } from "./views/DeviceView";
+import { MixerView } from "./views/MixerView";
 import { OutputView } from "./views/OutputView";
-import { PlaceholderView } from "./views/PlaceholderView";
 import { SettingsView } from "./views/SettingsView";
 import { SoundView } from "./views/SoundView";
 
@@ -106,31 +113,74 @@ const INITIAL_STATE: AppStateSnapshot = {
         bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
       },
     },
+    decoderMode: "normal",
+    lighting: {
+      enabled: false,
+      mode: "off",
+      color: { r: 255, g: 255, b: 255 },
+    },
+    voice: {
+      noiseReductionEnabled: false,
+      noiseReductionLevel: 0,
+      smartVolumeEnabled: false,
+      aecEnabled: false,
+      micBoostDb: 0,
+      voiceClarityActive: false,
+    },
   },
   audio: {
     endpointFound: false,
     endpointName: null,
     volume: 50,
     muted: false,
+    balance: 0,
     format: "pcm24_48",
     channelLayout: "stereo",
     sampleRate: 48000,
     bitsPerSample: 24,
     channels: 2,
+    inputs: [
+      { kind: "external_mic", status: "unavailable", endpointName: null, volume: 0, muted: false },
+      { kind: "line_in", status: "unavailable", endpointName: null, volume: 0, muted: false },
+      { kind: "spdif_in", status: "unavailable", endpointName: null, volume: 0, muted: false },
+      { kind: "mic_monitoring", status: "unavailable", endpointName: null, volume: 0, muted: false },
+    ],
+    micMuted: false,
+    micControlAvailable: false,
   },
   outputMemory: {
     headphones: { volume: 30, muted: false },
     speakers: { volume: 40, muted: false },
     destroyOnClose: true,
+    balance: 0,
+    notificationsEnabled: true,
   },
   sbCommandRunning: false,
   profiles: DEFAULT_BUILTIN_PROFILES,
   activeProfileId: null,
+  autoprofiles: {
+    enabled: true,
+    rules: [],
+    hotkeys: {
+      toggleOutput: "Ctrl+Alt+O",
+      toggleDirect: "Ctrl+Alt+D",
+      toggleMicMute: "Ctrl+Alt+M",
+    },
+  },
+  autostartEnabled: false,
+  hotkeyErrors: [],
 };
 
 function readInitialImportOpen(): boolean {
   if (typeof window !== "undefined") {
     return new URLSearchParams(window.location.search).get("import") === "1";
+  }
+  return false;
+}
+
+function readInitialRuleModalOpen(): boolean {
+  if (typeof window !== "undefined") {
+    return new URLSearchParams(window.location.search).get("rule_modal") === "1";
   }
   return false;
 }
@@ -153,6 +203,8 @@ export function App() {
   const [importLoading, setImportLoading] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importScan, setImportScan] = useState<SbImportScanResult | null>(null);
+  const [ruleDialogOpen, setRuleDialogOpen] = useState<boolean>(readInitialRuleModalOpen);
+  const [editingRule, setEditingRule] = useState<AutoProfileRule | null>(null);
 
   // Resizable sidebar + cursor-tracking edge glow
   const [sidebarWidth, setSidebarWidth] = useState<number>(readInitialSidebarWidth);
@@ -345,6 +397,134 @@ export function App() {
     (enabled: boolean) => void runAction(() => g6Api.setDestroyOnClose(enabled)),
     [runAction]
   );
+
+  const handleSetBalance = useCallback((balance: number) => {
+    void g6Api
+      .setBalance(balance)
+      .then((next) => setState(next))
+      .catch((err) => setErrorToast(normalizeCommandError(err)));
+  }, []);
+
+  const handleSetInputLevel = useCallback(
+    (kind: InputKind, volume?: number, muted?: boolean) => {
+      void g6Api
+        .setInputLevel(kind, volume, muted)
+        .then((next) => setState(next))
+        .catch((err) => setErrorToast(normalizeCommandError(err)));
+    },
+    []
+  );
+
+  const handleToggleMicMute = useCallback(() => {
+    void g6Api
+      .toggleMicMute()
+      .then((next) => setState(next))
+      .catch((err) => setErrorToast(normalizeCommandError(err)));
+  }, []);
+
+  const handleSetVoiceSwitch = useCallback(
+    (sw: MicSwitch, enabled: boolean) => void runAction(() => g6Api.setVoiceSwitch(sw, enabled)),
+    [runAction]
+  );
+
+  const handleSetNoiseReductionLevel = useCallback((level: number) => {
+    void g6Api
+      .setNoiseReductionLevel(level)
+      .then((next) => setState(next))
+      .catch((err) => setErrorToast(normalizeCommandError(err)));
+  }, []);
+
+  const handleSetMicBoost = useCallback(
+    (db: number) => void runAction(() => g6Api.setMicBoost(db)),
+    [runAction]
+  );
+
+  const handleSetDecoderMode = useCallback(
+    (mode: DecoderMode) => void runAction(() => g6Api.setDecoderMode(mode)),
+    [runAction]
+  );
+
+  const handleSetLightingEnabled = useCallback(
+    (enabled: boolean) => void runAction(() => g6Api.setLightingEnabled(enabled)),
+    [runAction]
+  );
+
+  const handleSetLightingColor = useCallback(
+    (hex: string) => void runAction(() => g6Api.setLightingColor(hex)),
+    [runAction]
+  );
+
+  const handleSetAutoprofilesEnabled = useCallback(
+    (enabled: boolean) => void runAction(() => g6Api.setAutoprofilesEnabled(enabled)),
+    [runAction]
+  );
+
+  const handleUpsertRule = useCallback(
+    (rule: AutoProfileRule) => void runAction(() => g6Api.upsertAutoprofileRule(rule)),
+    [runAction]
+  );
+
+  const handleDeleteRule = useCallback(
+    (ruleId: string) => void runAction(() => g6Api.deleteAutoprofileRule(ruleId)),
+    [runAction]
+  );
+
+  const handleMoveRule = useCallback(
+    (ruleId: string, delta: number) => void runAction(() => g6Api.moveAutoprofileRule(ruleId, delta)),
+    [runAction]
+  );
+
+  const handleSetHotkeys = useCallback(
+    (bindings: HotkeyBindings) => void runAction(() => g6Api.setHotkeys(bindings)),
+    [runAction]
+  );
+
+  const handleSetAutostart = useCallback(
+    (enabled: boolean) => void runAction(() => g6Api.setAutostart(enabled)),
+    [runAction]
+  );
+
+  const handleSetNotificationsEnabled = useCallback(
+    (enabled: boolean) => void runAction(() => g6Api.setNotificationsEnabled(enabled)),
+    [runAction]
+  );
+
+  const handleOpenLogs = useCallback(() => {
+    void g6Api.openLogsFolder().catch((err) => setErrorToast(normalizeCommandError(err)));
+  }, []);
+
+  const handleCopyReport = useCallback(async (): Promise<boolean> => {
+    try {
+      const text = await g6Api.getDiagnosticReport();
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+      const prevFocus = document.activeElement as HTMLElement | null;
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.cssText = "position:fixed;top:0;opacity:0";
+      document.body.append(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      area.remove();
+      prevFocus?.focus?.({ preventScroll: true });
+      return ok;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const handleExportLogs = useCallback(async (): Promise<string | null> => {
+    try {
+      const saved = await g6Api.exportLogsBundle();
+      return saved;
+    } catch (err) {
+      setErrorToast(normalizeCommandError(err));
+      return null;
+    }
+  }, []);
 
   const handleRefresh = useCallback(() => {
     setBannerDismissed(false);
@@ -656,28 +836,48 @@ export function App() {
               )}
 
               {activeTab === "mixer" && (
-                <PlaceholderView
+                <MixerView
                   t={t}
-                  titleKey="mixer.title"
-                  subtitleKey="mixer.subtitle"
-                  cardTitleKey="mixer.comingSoonTitle"
-                  cardDescKey="mixer.comingSoonDesc"
-                  badgeKey="common.badgeM3"
+                  state={state}
+                  busy={busy}
+                  onSetBalance={handleSetBalance}
+                  onSetInputLevel={handleSetInputLevel}
+                  onToggleMicMute={handleToggleMicMute}
+                  onSetVoiceSwitch={handleSetVoiceSwitch}
+                  onSetNoiseReductionLevel={handleSetNoiseReductionLevel}
+                  onSetMicBoost={handleSetMicBoost}
                 />
               )}
 
               {activeTab === "device" && (
-                <DeviceView t={t} state={state} busy={busy} onRefresh={handleRefresh} />
+                <DeviceView
+                  t={t}
+                  state={state}
+                  busy={busy}
+                  onRefresh={handleRefresh}
+                  onSetDecoderMode={handleSetDecoderMode}
+                  onSetLightingEnabled={handleSetLightingEnabled}
+                  onSetLightingColor={handleSetLightingColor}
+                />
               )}
 
               {activeTab === "auto" && (
-                <PlaceholderView
+                <AutoProfilesView
                   t={t}
-                  titleKey="auto.title"
-                  subtitleKey="auto.subtitle"
-                  cardTitleKey="auto.comingSoonTitle"
-                  cardDescKey="auto.comingSoonDesc"
-                  badgeKey="common.badgeM3"
+                  state={state}
+                  onSetEnabled={handleSetAutoprofilesEnabled}
+                  onAddRule={() => {
+                    setEditingRule(null);
+                    setRuleDialogOpen(true);
+                  }}
+                  onEditRule={(rule) => {
+                    setEditingRule(rule);
+                    setRuleDialogOpen(true);
+                  }}
+                  onToggleRule={(rule, enabled) => handleUpsertRule({ ...rule, enabled })}
+                  onDeleteRule={handleDeleteRule}
+                  onMoveRule={handleMoveRule}
+                  onSetHotkeys={handleSetHotkeys}
                 />
               )}
 
@@ -694,6 +894,13 @@ export function App() {
                   onZoomReset={() => updateZoom(1.0)}
                   destroyOnClose={state.outputMemory.destroyOnClose}
                   onSetDestroyOnClose={handleSetDestroyOnClose}
+                  autostartEnabled={state.autostartEnabled}
+                  onSetAutostart={handleSetAutostart}
+                  notificationsEnabled={state.outputMemory.notificationsEnabled}
+                  onSetNotificationsEnabled={handleSetNotificationsEnabled}
+                  onOpenLogs={handleOpenLogs}
+                  onCopyReport={handleCopyReport}
+                  onExportLogs={handleExportLogs}
                 />
               )}
             </div>
@@ -766,6 +973,18 @@ export function App() {
         onScan={handleScanImports}
         onImport={handleImportItems}
         onClose={() => setImportOpen(false)}
+      />
+
+      <AutoRuleDialog
+        t={t}
+        open={ruleDialogOpen}
+        initialRule={editingRule}
+        profiles={state.profiles}
+        onSave={handleUpsertRule}
+        onClose={() => {
+          setRuleDialogOpen(false);
+          setEditingRule(null);
+        }}
       />
     </div>
   );
