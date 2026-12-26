@@ -16,6 +16,7 @@ use crate::g6_hid::G6WorkerHandle;
 use crate::state::AppStateSnapshot;
 use crate::tray::setup_tray;
 use crate::win_audio::{is_sb_command_running, read_audio_snapshot};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, RunEvent};
@@ -45,6 +46,8 @@ pub fn run() {
                 hid,
                 snapshot,
                 state_path,
+                audio_write_lock: Mutex::new(()),
+                volume_seq: AtomicU64::new(0),
             });
             *backend_slot.lock().unwrap() = Some(Arc::clone(&backend));
             app.manage(Arc::clone(&backend));

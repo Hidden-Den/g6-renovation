@@ -61,6 +61,14 @@ jobs:
       - name: Prepare local cargo cache and dist placeholder
         shell: pwsh
         run: |
+          $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+          if (Test-Path $cargoBin) {
+            Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
+          }
+          $rustupHome = Join-Path $env:USERPROFILE ".rustup"
+          if ((Test-Path $rustupHome) -and -not $env:RUSTUP_HOME) {
+            Add-Content -Path $env:GITHUB_ENV -Value "RUSTUP_HOME=$rustupHome"
+          }
           New-Item -ItemType Directory -Force -Path $env:CARGO_HOME | Out-Null
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Set-Content -Path dist\index.html -Value "<!doctype html><html><body></body></html>"

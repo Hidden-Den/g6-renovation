@@ -200,7 +200,9 @@ export function OutputView({
               type="button"
               disabled={hidUnavailable}
               aria-pressed={hid.spdifMode === "off"}
-              onClick={() => onSetSpdifMode("off")}
+              onClick={() => {
+                if (hid.spdifMode !== "off") onSetSpdifMode("off");
+              }}
               className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
                 hid.spdifMode === "off"
                   ? "bg-ink text-panel"
@@ -213,7 +215,9 @@ export function OutputView({
               type="button"
               disabled={spdifDirectDisabled}
               aria-pressed={hid.spdifMode === "direct"}
-              onClick={() => onSetSpdifMode("direct")}
+              onClick={() => {
+                if (hid.spdifMode !== "direct") onSetSpdifMode("direct");
+              }}
               className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
                 hid.spdifMode === "direct"
                   ? "bg-ink text-panel"

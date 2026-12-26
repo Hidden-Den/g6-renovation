@@ -335,6 +335,31 @@ mod platform {
         }
     }
 
+    pub(super) fn build_float32_mix_extensible(
+        channels: u16,
+        sample_rate: u32,
+        channel_mask: u32,
+    ) -> WAVEFORMATEXTENSIBLE {
+        let container_bits = 32u16;
+        let block_align = channels * (container_bits / 8);
+        WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+                nChannels: channels,
+                nSamplesPerSec: sample_rate,
+                nAvgBytesPerSec: sample_rate * u32::from(block_align),
+                nBlockAlign: block_align,
+                wBitsPerSample: container_bits,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: 32,
+            },
+            dwChannelMask: channel_mask,
+            SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        }
+    }
+
     pub fn read_audio_snapshot() -> Result<AudioSnapshot, AudioError> {
         let _com = ComGuard::init()?;
         unsafe {
@@ -410,9 +435,12 @@ mod platform {
             let dev_id = HSTRING::from(cand.id.as_str());
             let (sample_rate, container_bits, valid_bits) = format.params();
             let (channels, mask) = layout.params();
-            let ext = build_pcm_extensible(channels, sample_rate, container_bits, valid_bits, mask);
-            let ptr = &ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
-            let hr = policy.set_device_format(PCWSTR(dev_id.as_ptr()), ptr, ptr);
+            let endpoint_ext =
+                build_pcm_extensible(channels, sample_rate, container_bits, valid_bits, mask);
+            let mix_ext = build_float32_mix_extensible(channels, sample_rate, mask);
+            let endpoint_ptr = &endpoint_ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
+            let mix_ptr = &mix_ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
+            let hr = policy.set_device_format(PCWSTR(dev_id.as_ptr()), endpoint_ptr, mix_ptr);
             if hr.is_ok() {
                 return Ok(());
             }
@@ -636,5 +664,25 @@ mod tests {
         assert!(matches!(TestToneGuard::acquire(), Err(AudioError::TestToneBusy)));
         drop(g1);
         assert!(TestToneGuard::acquire().is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_float32_mix_extensible_uses_ieee_float_32bit() {
+        let mix = platform::build_float32_mix_extensible(6, 96_000, 0x3F);
+        let format = mix.Format;
+        let bits = format.wBitsPerSample;
+        let ch = format.nChannels;
+        let rate = format.nSamplesPerSec;
+        let mask = mix.dwChannelMask;
+        let sub = unsafe { std::ptr::addr_of!(mix.SubFormat).read_unaligned() };
+        assert_eq!(bits, 32);
+        assert_eq!(ch, 6);
+        assert_eq!(rate, 96_000);
+        assert_eq!(mask, 0x3F);
+        assert_eq!(
+            sub,
+            windows_core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71)
+        );
     }
 }

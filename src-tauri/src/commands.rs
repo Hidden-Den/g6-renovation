@@ -1,6 +1,6 @@
 //! Tauri IPC commands and shared backend orchestration.
 
-use crate::g6_hid::{G6Command, G6WorkerHandle, HidError, HidSnapshot};
+use crate::g6_hid::{G6Command, G6WorkerHandle, HidConnectionState, HidError, HidSnapshot};
 use crate::protocol::{DacFilter, OutputTarget, SpdifOutMode};
 use crate::state::{default_state_path, AppStateSnapshot, OutputVolumeMemory, PersistedState};
 use crate::win_audio::{
@@ -9,6 +9,7 @@ use crate::win_audio::{
 };
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 
@@ -27,6 +28,7 @@ impl From<HidError> for CommandError {
             HidError::ControlInterfaceNotFound => "ERR_HID_NOT_FOUND",
             HidError::UnsupportedSpdifStereoMix => "ERR_SPDIF_UNSUPPORTED",
             HidError::ReenumerationTimeout => "ERR_USB_REENUM",
+            HidError::ResponseTimeout => "ERR_HID_TIMEOUT",
             HidError::WorkerClosed => "ERR_HID_WORKER",
             HidError::Transport(_) => "ERR_HID_IO",
         };
@@ -62,10 +64,54 @@ pub fn should_apply_volume_before_switch(
     target.muted || (!current.muted && target.volume < current.volume)
 }
 
+/// Outcome of applying an incoming HID snapshot onto application state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalOutputAction {
+    None,
+    ApplyRemembered(OutputVolumeMemory),
+}
+
+/// Apply an incoming `HidSnapshot` to `AppStateSnapshot`:
+/// - On initial connect (`prev != Connected` -> `Connected`), sync live audio into the confirmed output's memory.
+/// - On an external output switch (`prev == Connected` && `prev_output != new_output`), save the live audio
+///   into `prev_output`'s memory and return the remembered volume/mute for `new_output` to apply.
+pub fn reconcile_hid_update(
+    state: &mut AppStateSnapshot,
+    next_hid: HidSnapshot,
+) -> ExternalOutputAction {
+    let prev_conn = state.hid.connection;
+    let prev_output = state.hid.output;
+    state.hid = next_hid;
+
+    if state.hid.connection != HidConnectionState::Connected || !state.audio.endpoint_found {
+        return ExternalOutputAction::None;
+    }
+
+    let live = OutputVolumeMemory::clamped(state.audio.volume, state.audio.muted);
+    if prev_conn != HidConnectionState::Connected {
+        state.output_memory.set_output_memory(state.hid.output, live);
+        return ExternalOutputAction::None;
+    }
+
+    if prev_output != state.hid.output {
+        let target_mem =
+            state
+                .output_memory
+                .switch_output_memory(prev_output, state.hid.output, live.volume, live.muted);
+        state.audio.volume = target_mem.volume;
+        state.audio.muted = target_mem.muted;
+        return ExternalOutputAction::ApplyRemembered(target_mem);
+    }
+
+    ExternalOutputAction::None
+}
+
 pub struct BackendState {
     pub hid: G6WorkerHandle,
     pub snapshot: Arc<Mutex<AppStateSnapshot>>,
     pub state_path: PathBuf,
+    pub audio_write_lock: Mutex<()>,
+    pub volume_seq: AtomicU64,
 }
 
 impl BackendState {
@@ -79,16 +125,22 @@ impl BackendState {
     }
 
     pub fn update_hid_snapshot(&self, hid: HidSnapshot, app: &AppHandle) {
-        let mut guard = self.snapshot.lock().unwrap();
-        let prev_output = guard.hid.output;
-        guard.hid = hid;
-        // If output changed externally (hardware switch / baseline read), sync active memory
-        if prev_output != guard.hid.output && guard.audio.endpoint_found {
-            let active = guard.hid.output;
-            let live = OutputVolumeMemory::clamped(guard.audio.volume, guard.audio.muted);
-            guard.output_memory.set_output_memory(active, live);
+        let action = {
+            let mut guard = self.snapshot.lock().unwrap();
+            let act = reconcile_hid_update(&mut guard, hid);
+            if matches!(act, ExternalOutputAction::ApplyRemembered(_)) {
+                let _ = guard.output_memory.save(&self.state_path);
+            }
+            act
+        };
+        if let ExternalOutputAction::ApplyRemembered(mem) = action {
+            // Apply target output's remembered volume on a blocking thread so the HID listener never blocks on COM.
+            let _ = std::thread::Builder::new()
+                .name("g6-ext-vol".into())
+                .spawn(move || {
+                    let _ = set_volume_and_mute(Some(mem.volume), Some(mem.muted));
+                });
         }
-        drop(guard);
         self.emit_state(app);
     }
 
@@ -98,7 +150,8 @@ impl BackendState {
         let mut guard = self.snapshot.lock().unwrap();
         guard.audio = audio.clone();
         guard.sb_command_running = sb_running;
-        if audio.endpoint_found {
+        // Only record output memory once HID is confirmed connected so default output never gets polluted.
+        if audio.endpoint_found && guard.hid.connection == HidConnectionState::Connected {
             let active_out = guard.hid.output;
             guard.output_memory.set_output_memory(
                 active_out,
@@ -116,33 +169,42 @@ impl BackendState {
         app: &AppHandle,
         target: OutputTarget,
     ) -> Result<AppStateSnapshot, CommandError> {
-        let (prev_output, current_live, next_mem) = {
-            let mut guard = self.snapshot.lock().unwrap();
+        let _audio_guard = self.audio_write_lock.lock().unwrap();
+        let (prev_output, current_live, next_mem, endpoint_found) = {
+            let guard = self.snapshot.lock().unwrap();
+            if guard.hid.connection != HidConnectionState::Connected {
+                return Err(CommandError::from(HidError::ControlInterfaceNotFound));
+            }
             let prev = guard.hid.output;
             let live_audio = read_audio_snapshot().unwrap_or_else(|_| guard.audio.clone());
             let live = OutputVolumeMemory::clamped(live_audio.volume, live_audio.muted);
             let next = if prev == target {
-                guard.output_memory.set_output_memory(target, live);
                 live
             } else {
-                guard
-                    .output_memory
-                    .switch_output_memory(prev, target, live.volume, live.muted)
+                guard.output_memory.get_output_memory(target)
             };
-            let _ = guard.output_memory.save(&self.state_path);
-            (prev, live, next)
+            (prev, live, next, live_audio.endpoint_found)
         };
 
-        let apply_before = prev_output != target
+        let apply_before = endpoint_found
+            && prev_output != target
             && should_apply_volume_before_switch(current_live, next_mem);
 
         if apply_before {
             let _ = set_volume_and_mute(Some(next_mem.volume), Some(next_mem.muted));
         }
 
-        let hid_snap = self.hid.send(G6Command::SetOutput(target))?;
+        let hid_snap = match self.hid.send(G6Command::SetOutput(target)) {
+            Ok(snap) => snap,
+            Err(err) => {
+                if apply_before {
+                    let _ = set_volume_and_mute(Some(current_live.volume), Some(current_live.muted));
+                }
+                return Err(CommandError::from(err));
+            }
+        };
 
-        if prev_output != target && !apply_before {
+        if endpoint_found && prev_output != target && !apply_before {
             let _ = set_volume_and_mute(Some(next_mem.volume), Some(next_mem.muted));
         }
 
@@ -157,6 +219,17 @@ impl BackendState {
             guard.hid = hid_snap;
             guard.audio = audio;
             guard.sb_command_running = is_sb_command_running();
+            if prev_output != target {
+                guard.output_memory.switch_output_memory(
+                    prev_output,
+                    target,
+                    current_live.volume,
+                    current_live.muted,
+                );
+            } else {
+                guard.output_memory.set_output_memory(target, current_live);
+            }
+            let _ = guard.output_memory.save(&self.state_path);
             guard.clone()
         };
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -266,18 +339,26 @@ pub async fn set_volume(
     volume: u8,
 ) -> Result<AppStateSnapshot, CommandError> {
     let clamped = volume.min(100);
+    let seq = state.volume_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        let _audio_guard = st.audio_write_lock.lock().unwrap();
+        // Skip superseded slider writes so rapid drags never revert to a stale value
+        if st.volume_seq.load(Ordering::SeqCst) != seq {
+            return Ok(st.snapshot());
+        }
         set_volume_and_mute(Some(clamped), None)?;
         let snap = {
             let mut guard = st.snapshot.lock().unwrap();
             guard.audio.volume = clamped;
-            let active = guard.hid.output;
-            let muted = guard.audio.muted;
-            guard
-                .output_memory
-                .set_output_memory(active, OutputVolumeMemory::clamped(clamped, muted));
-            let _ = guard.output_memory.save(&st.state_path);
+            if guard.hid.connection == HidConnectionState::Connected {
+                let active = guard.hid.output;
+                let muted = guard.audio.muted;
+                guard
+                    .output_memory
+                    .set_output_memory(active, OutputVolumeMemory::clamped(clamped, muted));
+                let _ = guard.output_memory.save(&st.state_path);
+            }
             guard.clone()
         };
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -298,16 +379,19 @@ pub async fn set_mute(
 ) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        let _audio_guard = st.audio_write_lock.lock().unwrap();
         set_volume_and_mute(None, Some(muted))?;
         let snap = {
             let mut guard = st.snapshot.lock().unwrap();
             guard.audio.muted = muted;
-            let active = guard.hid.output;
-            let vol = guard.audio.volume;
-            guard
-                .output_memory
-                .set_output_memory(active, OutputVolumeMemory::clamped(vol, muted));
-            let _ = guard.output_memory.save(&st.state_path);
+            if guard.hid.connection == HidConnectionState::Connected {
+                let active = guard.hid.output;
+                let vol = guard.audio.volume;
+                guard
+                    .output_memory
+                    .set_output_memory(active, OutputVolumeMemory::clamped(vol, muted));
+                let _ = guard.output_memory.save(&st.state_path);
+            }
             guard.clone()
         };
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -476,5 +560,46 @@ mod tests {
         assert_eq!(e1.code, "ERR_SPDIF_UNSUPPORTED");
         let e2 = CommandError::from(AudioError::ElevationRequired);
         assert_eq!(e2.code, "ERR_AUDIO_UAC");
+    }
+
+    #[test]
+    fn test_reconcile_hid_update_distinguishes_initial_connect_from_external_switch() {
+        let mut app = AppStateSnapshot::default();
+        app.audio.endpoint_found = true;
+        app.audio.volume = 80;
+        app.output_memory.headphones = OutputVolumeMemory { volume: 25, muted: false };
+        app.output_memory.speakers = OutputVolumeMemory { volume: 40, muted: false };
+
+        // 1. Initial connect reports Speakers -> records 80 into Speakers, leaves Headphones at 25
+        let act1 = reconcile_hid_update(
+            &mut app,
+            HidSnapshot {
+                connection: HidConnectionState::Connected,
+                output: OutputTarget::Speakers,
+                ..Default::default()
+            },
+        );
+        assert_eq!(act1, ExternalOutputAction::None);
+        assert_eq!(app.output_memory.speakers.volume, 80);
+        assert_eq!(app.output_memory.headphones.volume, 25);
+
+        // 2. External switch to Headphones -> saves 80 in Speakers, returns remembered 25 for Headphones
+        let act2 = reconcile_hid_update(
+            &mut app,
+            HidSnapshot {
+                connection: HidConnectionState::Connected,
+                output: OutputTarget::Headphones,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            act2,
+            ExternalOutputAction::ApplyRemembered(OutputVolumeMemory {
+                volume: 25,
+                muted: false
+            })
+        );
+        assert_eq!(app.output_memory.speakers.volume, 80);
+        assert_eq!(app.audio.volume, 25);
     }
 }

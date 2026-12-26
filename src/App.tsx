@@ -120,6 +120,7 @@ export function App() {
   const splitShellRef = useRef<HTMLDivElement>(null);
   const dragStartRef = useRef<{ x: number; w: number } | null>(null);
   const zoomToastTimerRef = useRef<number | null>(null);
+  const volumeSeqRef = useRef(0);
 
   const t = useCallback((key: I18nKey) => translate(locale, key), [locale]);
 
@@ -253,9 +254,14 @@ export function App() {
   );
 
   const handleSetVolume = useCallback((volume: number) => {
+    const seq = ++volumeSeqRef.current;
     void g6Api
       .setVolume(volume)
-      .then((next) => setState(next))
+      .then((next) => {
+        if (seq === volumeSeqRef.current) {
+          setState(next);
+        }
+      })
       .catch((err) => setErrorToast(normalizeCommandError(err)));
   }, []);
 

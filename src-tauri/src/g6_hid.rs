@@ -34,6 +34,8 @@ pub enum HidError {
     UnsupportedSpdifStereoMix,
     #[error("G6 worker thread stopped")]
     WorkerClosed,
+    #[error("Timed out waiting for G6 HID reply")]
+    ResponseTimeout,
     #[error("G6 did not reconnect after USB re-enumeration")]
     ReenumerationTimeout,
 }
@@ -185,58 +187,99 @@ pub fn apply_input_events(snapshot: &mut HidSnapshot, events: &[InputEvent]) -> 
     changed
 }
 
-fn send_and_apply(
+fn send_and_wait<P>(
     dev: &dyn G6HidDevice,
     report: &[u8; HID_REPORT_LEN],
     snapshot: &mut HidSnapshot,
     timeout_ms: u64,
-) -> Result<(), HidError> {
+    expected: P,
+    require_match: bool,
+) -> Result<(), HidError>
+where
+    P: Fn(&InputEvent) -> bool,
+{
     dev.write_report(report)?;
     let start = Instant::now();
-    let mut got_reply = false;
+    let mut matched = false;
     while start.elapsed() < Duration::from_millis(timeout_ms) {
         match dev.read_report(120)? {
             Some(buf) => {
                 let evs = parse_input_events(&buf);
-                let ack_only = evs.len() == 1 && matches!(evs[0], InputEvent::Ack);
                 apply_input_events(snapshot, &evs);
-                got_reply = true;
-                if !ack_only {
+                if evs.iter().any(&expected) {
+                    matched = true;
                     break;
                 }
             }
-            None if got_reply => break,
             None => {}
         }
+    }
+    if require_match && !matched {
+        return Err(HidError::ResponseTimeout);
     }
     Ok(())
 }
 
 pub fn query_baseline(dev: &dyn G6HidDevice, snapshot: &mut HidSnapshot) -> Result<(), HidError> {
     snapshot.serial = dev.serial_string();
-    let queries = [
-        build_firmware_read(),
-        build_output_read(),
-        build_device_flags_read(),
-        build_dac_filter_read(),
-        build_global_mode_read(),
-    ];
-    for pkt in &queries {
-        send_and_apply(dev, pkt, snapshot, 500)?;
-    }
+    send_and_wait(
+        dev,
+        &build_firmware_read(),
+        snapshot,
+        500,
+        |ev| matches!(ev, InputEvent::Firmware(_)),
+        false,
+    )?;
+    send_and_wait(
+        dev,
+        &build_output_read(),
+        snapshot,
+        500,
+        |ev| matches!(ev, InputEvent::OutputChanged(_)),
+        true,
+    )?;
+    send_and_wait(
+        dev,
+        &build_device_flags_read(),
+        snapshot,
+        500,
+        |ev| matches!(ev, InputEvent::DeviceFlags(_)),
+        true,
+    )?;
+    send_and_wait(
+        dev,
+        &build_dac_filter_read(),
+        snapshot,
+        500,
+        |ev| matches!(ev, InputEvent::DacFilterChanged(_)),
+        false,
+    )?;
+    send_and_wait(
+        dev,
+        &build_global_mode_read(),
+        snapshot,
+        500,
+        |ev| matches!(ev, InputEvent::SbxModeToggled(_)),
+        false,
+    )?;
     Ok(())
 }
 
 /// Write a `0x39` flag packet (`Direct Mode` or `S/PDIF Out Direct`), handle the expected ~600 ms
-/// USB re-enumeration by dropping the handle and re-opening `MI_04`, and confirm via `5a 39 01 01`.
-pub fn write_flag_with_reenum(
+/// USB re-enumeration by dropping the handle and re-opening `MI_04`, and confirm via `5a 39 01 01`
+/// that the hardware reflects the requested flag state.
+pub fn write_flag_with_reenum<C>(
     opener: &mut dyn HidOpener,
     current_dev: &mut Option<Box<dyn G6HidDevice>>,
     pkt: &[u8; HID_REPORT_LEN],
     snapshot: &mut HidSnapshot,
     retry_delay: Duration,
     max_attempts: usize,
-) -> Result<(), HidError> {
+    confirm_flag: C,
+) -> Result<(), HidError>
+where
+    C: Fn(&HidSnapshot) -> bool,
+{
     let dev = current_dev
         .as_ref()
         .ok_or(HidError::ControlInterfaceNotFound)?;
@@ -251,14 +294,45 @@ pub fn write_flag_with_reenum(
         if !retry_delay.is_zero() {
             thread::sleep(retry_delay);
         }
-        if let Ok(reopened) = opener.open() {
-            send_and_apply(reopened.as_ref(), &build_device_flags_read(), snapshot, 700)?;
-            let _ = send_and_apply(reopened.as_ref(), &build_output_read(), snapshot, 400);
-            let _ = send_and_apply(reopened.as_ref(), &build_dac_filter_read(), snapshot, 400);
-            snapshot.connection = HidConnectionState::Connected;
-            *current_dev = Some(reopened);
-            return Ok(());
+        let Ok(reopened) = opener.open() else {
+            continue;
+        };
+        let mut probe_snap = snapshot.clone();
+        if send_and_wait(
+            reopened.as_ref(),
+            &build_device_flags_read(),
+            &mut probe_snap,
+            700,
+            |ev| matches!(ev, InputEvent::DeviceFlags(_)),
+            true,
+        )
+        .is_err()
+        {
+            continue;
         }
+        if !confirm_flag(&probe_snap) {
+            continue;
+        }
+        let _ = send_and_wait(
+            reopened.as_ref(),
+            &build_output_read(),
+            &mut probe_snap,
+            400,
+            |ev| matches!(ev, InputEvent::OutputChanged(_)),
+            false,
+        );
+        let _ = send_and_wait(
+            reopened.as_ref(),
+            &build_dac_filter_read(),
+            &mut probe_snap,
+            400,
+            |ev| matches!(ev, InputEvent::DacFilterChanged(_)),
+            false,
+        );
+        *snapshot = probe_snap;
+        snapshot.connection = HidConnectionState::Connected;
+        *current_dev = Some(reopened);
+        return Ok(());
     }
     snapshot.connection = HidConnectionState::Disconnected;
     Err(HidError::ReenumerationTimeout)
@@ -415,13 +489,26 @@ where
         }
         G6Command::SetOutput(target) => {
             let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
-            for pkt in build_output_packets(target) {
-                send_and_apply(active.as_ref(), &pkt, snapshot, 600)?;
-            }
+            let pkts = build_output_packets(target);
+            active.write_report(&pkts[0])?;
+            send_and_wait(
+                active.as_ref(),
+                &pkts[1],
+                snapshot,
+                900,
+                |ev| matches!(ev, InputEvent::OutputChanged(out) if *out == target),
+                true,
+            )?;
             on_change(snapshot.clone());
             Ok(snapshot.clone())
         }
         G6Command::SetDirectMode(enabled) => {
+            if dev.is_none() {
+                return Err(HidError::ControlInterfaceNotFound);
+            }
+            if snapshot.direct_mode == enabled {
+                return Ok(snapshot.clone());
+            }
             snapshot.connection = HidConnectionState::Reconnecting;
             on_change(snapshot.clone());
             let pkt = build_direct_mode_packet(enabled);
@@ -432,21 +519,38 @@ where
                 snapshot,
                 Duration::from_millis(600),
                 10,
+                |snap| snap.direct_mode == enabled,
             );
             on_change(snapshot.clone());
             res.map(|()| snapshot.clone())
         }
         G6Command::SetDacFilter(filter) => {
             let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
-            for pkt in build_dac_filter_packets(filter) {
-                send_and_apply(active.as_ref(), &pkt, snapshot, 600)?;
+            if snapshot.dac_filter == filter {
+                return Ok(snapshot.clone());
             }
+            let pkts = build_dac_filter_packets(filter);
+            active.write_report(&pkts[0])?;
+            send_and_wait(
+                active.as_ref(),
+                &pkts[1],
+                snapshot,
+                700,
+                |ev| matches!(ev, InputEvent::DacFilterChanged(f) if *f == filter),
+                true,
+            )?;
             on_change(snapshot.clone());
             Ok(snapshot.clone())
         }
         G6Command::SetSpdifMode(mode) => {
             if mode == SpdifOutMode::StereoMix {
                 return Err(HidError::UnsupportedSpdifStereoMix);
+            }
+            if dev.is_none() {
+                return Err(HidError::ControlInterfaceNotFound);
+            }
+            if snapshot.spdif_mode == mode {
+                return Ok(snapshot.clone());
             }
             snapshot.connection = HidConnectionState::Reconnecting;
             on_change(snapshot.clone());
@@ -458,6 +562,7 @@ where
                 snapshot,
                 Duration::from_millis(600),
                 10,
+                |snap| snap.spdif_mode == mode,
             );
             on_change(snapshot.clone());
             res.map(|()| snapshot.clone())
@@ -473,7 +578,7 @@ mod tests {
 
     struct MockDevice {
         fail_write: bool,
-        reads: Mutex<VecDeque<Vec<u8>>>,
+        reads: Mutex<VecDeque<Result<Option<Vec<u8>>, HidError>>>,
     }
 
     impl G6HidDevice for MockDevice {
@@ -486,26 +591,25 @@ mod tests {
         }
 
         fn read_report(&self, _timeout_ms: i32) -> Result<Option<Vec<u8>>, HidError> {
-            Ok(self.reads.lock().unwrap().pop_front())
+            self.reads
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(None))
         }
     }
 
     struct MockOpener {
         attempts: usize,
-        fail_until: usize,
-        reopened_reads: Vec<Vec<u8>>,
+        outcomes: VecDeque<Result<Box<dyn G6HidDevice>, HidError>>,
     }
 
     impl HidOpener for MockOpener {
         fn open(&mut self) -> Result<Box<dyn G6HidDevice>, HidError> {
             self.attempts += 1;
-            if self.attempts <= self.fail_until {
-                return Err(HidError::ControlInterfaceNotFound);
-            }
-            Ok(Box::new(MockDevice {
-                fail_write: false,
-                reads: Mutex::new(self.reopened_reads.clone().into()),
-            }))
+            self.outcomes
+                .pop_front()
+                .unwrap_or(Err(HidError::ControlInterfaceNotFound))
         }
     }
 
@@ -536,19 +640,41 @@ mod tests {
     }
 
     #[test]
-    fn test_direct_mode_recovers_after_usb_reenumeration() {
+    fn test_direct_mode_retries_transient_read_error_and_verifies_flag() {
         let mut current: Option<Box<dyn G6HidDevice>> = Some(Box::new(MockDevice {
-            fail_write: true, // simulates immediate USB drop on 0x39 write
+            fail_write: true,
             reads: Mutex::new(VecDeque::new()),
         }));
+        // Attempt 1: device not found yet
+        // Attempt 2: opens dying handle -> transient read error
+        // Attempt 3: opens device with stale flags (DirectMode=false)
+        // Attempt 4: opens re-enumerated device with DirectMode=true
+        let dying = Box::new(MockDevice {
+            fail_write: false,
+            reads: Mutex::new(VecDeque::from([Err(HidError::Transport("gone".into()))])),
+        });
+        let stale = Box::new(MockDevice {
+            fail_write: false,
+            reads: Mutex::new(VecDeque::from([Ok(Some(vec![
+                0x5A, 0x39, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00,
+            ]))])),
+        });
+        let ready = Box::new(MockDevice {
+            fail_write: false,
+            reads: Mutex::new(VecDeque::from([
+                Ok(Some(vec![0x5A, 0x39, 0x05, 0x01, 0x20, 0x00, 0x00, 0x00])),
+                Ok(Some(vec![0x5A, 0x2C, 0x05, 0x01, 0x04])),
+                Ok(Some(vec![0x5A, 0x6C, 0x03, 0x01, 0x03])),
+            ])),
+        });
         let mut opener = MockOpener {
             attempts: 0,
-            fail_until: 1, // fails attempt 1, succeeds attempt 2
-            reopened_reads: vec![
-                vec![0x5A, 0x39, 0x05, 0x01, 0x20, 0x00, 0x00, 0x00], // DirectMode=true
-                vec![0x5A, 0x2C, 0x05, 0x01, 0x04],                   // Headphones
-                vec![0x5A, 0x6C, 0x03, 0x01, 0x03],                   // NOS filter
-            ],
+            outcomes: VecDeque::from([
+                Err(HidError::ControlInterfaceNotFound),
+                Ok(dying as Box<dyn G6HidDevice>),
+                Ok(stale as Box<dyn G6HidDevice>),
+                Ok(ready as Box<dyn G6HidDevice>),
+            ]),
         };
         let mut snap = HidSnapshot {
             connection: HidConnectionState::Connected,
@@ -562,15 +688,66 @@ mod tests {
             &pkt,
             &mut snap,
             Duration::ZERO,
-            5,
+            6,
+            |s| s.direct_mode,
         )
         .unwrap();
 
-        assert_eq!(opener.attempts, 2);
+        assert_eq!(opener.attempts, 4);
         assert_eq!(snap.connection, HidConnectionState::Connected);
         assert!(snap.direct_mode);
         assert_eq!(snap.output, OutputTarget::Headphones);
         assert_eq!(snap.dac_filter, DacFilter::Nos);
         assert!(current.is_some());
+    }
+
+    #[test]
+    fn test_set_output_waits_past_unsolicited_dsp_frames_for_output_confirmation() {
+        let dev = MockDevice {
+            fail_write: false,
+            reads: Mutex::new(VecDeque::from([
+                // Unsolicited 0x11 DSP profile pushed by G6 on output switch
+                Ok(Some(vec![
+                    0x5A, 0x11, 0x08, 0x01, 0x00, 0x96, 0x07, 0x00, 0x00, 0x80, 0x3F,
+                ])),
+                // Actual 0x2C confirmation
+                Ok(Some(vec![0x5A, 0x2C, 0x05, 0x01, 0x02])),
+            ])),
+        };
+        let mut snap = HidSnapshot {
+            connection: HidConnectionState::Connected,
+            output: OutputTarget::Headphones,
+            ..Default::default()
+        };
+        send_and_wait(
+            &dev,
+            &build_output_read(),
+            &mut snap,
+            500,
+            |ev| matches!(ev, InputEvent::OutputChanged(OutputTarget::Speakers)),
+            true,
+        )
+        .unwrap();
+        assert_eq!(snap.output, OutputTarget::Speakers);
+    }
+
+    #[test]
+    fn test_direct_mode_when_disconnected_does_not_stick_reconnecting() {
+        let mut opener = MockOpener {
+            attempts: 0,
+            outcomes: VecDeque::new(),
+        };
+        let mut dev: Option<Box<dyn G6HidDevice>> = None;
+        let mut snap = HidSnapshot::default();
+        let err = handle_command(
+            &mut opener,
+            &mut dev,
+            &mut snap,
+            G6Command::SetDirectMode(true),
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, HidError::ControlInterfaceNotFound));
+        assert_eq!(snap.connection, HidConnectionState::Disconnected);
     }
 }
