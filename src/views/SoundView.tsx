@@ -560,7 +560,7 @@ export function SoundView({
           data-scout-suspended={scoutConflict ? "true" : "false"}
           className="bg-paper border border-hairline rounded-[10px] p-3.5 flex flex-col gap-3 min-w-0"
         >
-          <div className="flex items-center justify-between gap-2 pb-1 border-b border-subtle">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-subtle">
             <div className="flex items-center gap-2 min-w-0">
               <label
                 htmlFor="eq-master-switch"
@@ -600,88 +600,93 @@ export function SoundView({
           </div>
 
           <div
-            className={`flex-1 flex flex-col justify-between gap-2 transition-opacity duration-150 ${
+            className={`flex-1 flex flex-col justify-center gap-2 transition-opacity duration-150 ${
               !eq.enabled || scoutConflict ? "opacity-45" : ""
             }`}
           >
             <div className="flex items-center justify-between text-[0.625rem] text-ink-muted tabular-nums px-0.5">
               <span>+12 dB</span>
-              <span>0 dB</span>
               <span>−12 dB</span>
             </div>
 
-            <div className="grid grid-cols-11 gap-0.5 items-end min-w-0 py-1">
-              {/* Preamp column */}
-              <div className="flex flex-col items-center gap-1.5 min-w-0 border-r border-subtle pr-0.5">
-                <span className="text-[0.625rem] text-ink-soft tabular-nums leading-none">
-                  {formatDbShort(preampVal)}
-                </span>
-                <input
-                  type="range"
-                  min={-12}
-                  max={12}
-                  step={0.5}
-                  value={preampVal}
-                  disabled={hidUnavailable || directBypass || scoutConflict}
-                  aria-label={t("sound.eqPreamp")}
-                  aria-valuetext={formatDbFull(preampVal)}
-                  onFocus={() => setFocusedEqLabel(`${t("sound.eqPreamp")} · ${formatDbFull(preampVal)}`)}
-                  onChange={(e) => {
-                    const next = Number(e.target.value);
-                    setFocusedEqLabel(`${t("sound.eqPreamp")} · ${formatDbFull(next)}`);
-                    scheduleSlider("eq_preamp", next, () => onSetEqPreamp(next));
-                  }}
-                  onPointerUp={() => commitSlider("eq_preamp")}
-                  onBlur={() => {
-                    commitSlider("eq_preamp");
-                    setFocusedEqLabel(null);
-                  }}
-                  style={eqFillStyle(preampVal)}
-                  className="g6-eq-slider"
-                />
-                <span className="text-[0.625rem] font-medium text-ink-muted tabular-nums leading-none">
-                  {t("sound.eqPreShort")}
-                </span>
-              </div>
+            <div className="relative">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 top-1/2 border-t border-dashed border-hairline"
+              />
+              <div className="relative grid grid-cols-11 gap-0.5 items-end min-w-0 py-1">
+                {/* Preamp column */}
+                <div className="flex flex-col items-center gap-1.5 min-w-0 border-r border-subtle pr-0.5">
+                  <span className="text-[0.625rem] text-ink-soft tabular-nums leading-none">
+                    {formatDbShort(preampVal)}
+                  </span>
+                  <input
+                    type="range"
+                    min={-12}
+                    max={12}
+                    step={0.5}
+                    value={preampVal}
+                    disabled={hidUnavailable || directBypass || scoutConflict}
+                    aria-label={t("sound.eqPreamp")}
+                    aria-valuetext={formatDbFull(preampVal)}
+                    onFocus={() => setFocusedEqLabel(`${t("sound.eqPreamp")} · ${formatDbFull(preampVal)}`)}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setFocusedEqLabel(`${t("sound.eqPreamp")} · ${formatDbFull(next)}`);
+                      scheduleSlider("eq_preamp", next, () => onSetEqPreamp(next));
+                    }}
+                    onPointerUp={() => commitSlider("eq_preamp")}
+                    onBlur={() => {
+                      commitSlider("eq_preamp");
+                      setFocusedEqLabel(null);
+                    }}
+                    style={eqFillStyle(preampVal)}
+                    className="g6-eq-slider"
+                  />
+                  <span className="text-[0.625rem] font-medium text-ink-muted tabular-nums leading-none">
+                    {t("sound.eqPreShort")}
+                  </span>
+                </div>
 
-              {/* 10 Hardware Bands: 31 Hz – 16 kHz */}
-              {EQ_BAND_LABELS.map((band, idx) => {
-                const key = `eq_band_${idx}`;
-                const val = getVal(key, eq.bands[idx] ?? 0);
-                return (
-                  <div key={band.short} className="flex flex-col items-center gap-1.5 min-w-0">
-                    <span className="text-[0.625rem] text-ink-soft tabular-nums leading-none">
-                      {formatDbShort(val)}
-                    </span>
-                    <input
-                      type="range"
-                      min={-12}
-                      max={12}
-                      step={0.5}
-                      value={val}
-                      disabled={hidUnavailable || directBypass || scoutConflict}
-                      aria-label={band.full}
-                      aria-valuetext={formatDbFull(val)}
-                      onFocus={() => setFocusedEqLabel(`${band.full} · ${formatDbFull(val)}`)}
-                      onChange={(e) => {
-                        const next = Number(e.target.value);
-                        setFocusedEqLabel(`${band.full} · ${formatDbFull(next)}`);
-                        scheduleSlider(key, next, () => onSetEqBand(idx, next));
-                      }}
-                      onPointerUp={() => commitSlider(key)}
-                      onBlur={() => {
-                        commitSlider(key);
-                        setFocusedEqLabel(null);
-                      }}
-                      style={eqFillStyle(val)}
-                      className="g6-eq-slider"
-                    />
-                    <span className="text-[0.625rem] text-ink-muted tabular-nums leading-none">
-                      {band.short}
-                    </span>
-                  </div>
-                );
-              })}
+                {/* 10 Hardware Bands: 31 Hz – 16 kHz */}
+                {EQ_BAND_LABELS.map((band, idx) => {
+                  const key = `eq_band_${idx}`;
+                  const val = getVal(key, eq.bands[idx] ?? 0);
+                  return (
+                    <div key={band.short} className="flex flex-col items-center gap-1.5 min-w-0">
+                      <span className="text-[0.625rem] text-ink-soft tabular-nums leading-none">
+                        {formatDbShort(val)}
+                      </span>
+                      <input
+                        type="range"
+                        min={-12}
+                        max={12}
+                        step={0.5}
+                        value={val}
+                        disabled={hidUnavailable || directBypass || scoutConflict}
+                        aria-label={band.full}
+                        aria-valuetext={formatDbFull(val)}
+                        onFocus={() => setFocusedEqLabel(`${band.full} · ${formatDbFull(val)}`)}
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          setFocusedEqLabel(`${band.full} · ${formatDbFull(next)}`);
+                          scheduleSlider(key, next, () => onSetEqBand(idx, next));
+                        }}
+                        onPointerUp={() => commitSlider(key)}
+                        onBlur={() => {
+                          commitSlider(key);
+                          setFocusedEqLabel(null);
+                        }}
+                        style={eqFillStyle(val)}
+                        className="g6-eq-slider"
+                      />
+                      <span className="text-[0.625rem] text-ink-muted tabular-nums leading-none">
+                        {band.short}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
         </div>

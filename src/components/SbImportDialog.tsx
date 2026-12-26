@@ -164,15 +164,15 @@ export function SbImportDialog({
 
           {items.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1.5 flex-1 min-w-[10rem] min-h-8 px-2.5 rounded-md border border-control bg-panel">
-                <Search className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+              <div className="relative flex items-center flex-1 min-w-[10rem]">
+                <Search className="w-3.5 h-3.5 text-ink-muted pointer-events-none absolute left-2.5" />
                 <input
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder={t("import.searchPlaceholder")}
                   aria-label={t("import.searchPlaceholder")}
-                  className="w-full min-w-0 bg-transparent text-[0.75rem] text-ink placeholder:text-ink-muted outline-none"
+                  className="w-full min-w-0 min-h-8 pl-8 pr-2.5 rounded-md border border-control bg-panel text-[0.75rem] text-ink placeholder:text-ink-muted"
                 />
               </div>
 

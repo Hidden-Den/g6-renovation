@@ -252,7 +252,7 @@ input[type="range"].g6-eq-slider {
   writing-mode: vertical-lr;
   direction: rtl;
   width: 1.375rem;
-  height: 8.5rem;
+  height: 12.25rem;
   margin: 0;
   padding: 0;
   background: transparent;
@@ -267,14 +267,15 @@ input[type="range"].g6-eq-slider:disabled {
 input[type="range"].g6-eq-slider::-webkit-slider-runnable-track {
   width: 0.25rem;
   border-radius: 999px;
+  --eq-rail: color-mix(in srgb, var(--border-control) 38%, var(--bg-selection));
   background: linear-gradient(
     to top,
-    var(--bg-selection) 0%,
-    var(--bg-selection) var(--eq-fill-start, 50%),
+    var(--eq-rail) 0%,
+    var(--eq-rail) var(--eq-fill-start, 50%),
     var(--ink) var(--eq-fill-start, 50%),
     var(--ink) var(--eq-fill-end, 50%),
-    var(--bg-selection) var(--eq-fill-end, 50%),
-    var(--bg-selection) 100%
+    var(--eq-rail) var(--eq-fill-end, 50%),
+    var(--eq-rail) 100%
   );
 }
 
