@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>G6 Renovation</title>
+    <script>
+      (function () {
+        try {
+          var theme = localStorage.getItem("g6_theme");
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (theme === "light" || theme === "dark") {
+            document.documentElement.setAttribute("data-theme", theme);
+            if (meta) meta.setAttribute("content", theme);
+          } else {
+            document.documentElement.removeAttribute("data-theme");
+            if (meta) meta.setAttribute("content", "light dark");
+          }
+          var rawZoom = parseFloat(localStorage.getItem("app_ui_zoom") || "1");
+          if (!Number.isNaN(rawZoom)) {
+            var clamped = Math.round(Math.min(2, Math.max(0.7, rawZoom)) * 100) / 100;
+            document.documentElement.style.setProperty("--app-zoom", String(clamped));
+          }
+        } catch (_) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

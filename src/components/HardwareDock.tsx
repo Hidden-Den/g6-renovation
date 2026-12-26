@@ -1,0 +1,220 @@
+import { useEffect, useRef, useState } from "react";
+import { Volume2, VolumeX } from "lucide-react";
+import type { AppStateSnapshot, OutputTarget } from "../api/types";
+import type { I18nKey } from "../i18n";
+
+interface HardwareDockProps {
+  t: (key: I18nKey) => string;
+  state: AppStateSnapshot;
+  busy: boolean;
+  onSetOutput: (target: OutputTarget) => void;
+  onSetDirectMode: (enabled: boolean) => void;
+  onSetVolume: (volume: number) => void;
+  onSetMute: (muted: boolean) => void;
+}
+
+export function HardwareDock({
+  t,
+  state,
+  busy,
+  onSetOutput,
+  onSetDirectMode,
+  onSetVolume,
+  onSetMute,
+}: HardwareDockProps) {
+  const { hid, audio } = state;
+  const [localVol, setLocalVol] = useState(audio.volume);
+  const draggingRef = useRef(false);
+  const throttleRef = useRef<number | null>(null);
+  const pendingVolRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!draggingRef.current) {
+      setLocalVol(audio.volume);
+    }
+  }, [audio.volume]);
+
+  useEffect(() => {
+    return () => {
+      if (throttleRef.current !== null) {
+        window.clearTimeout(throttleRef.current);
+      }
+    };
+  }, []);
+
+  const scheduleVolumeSend = (val: number) => {
+    pendingVolRef.current = val;
+    if (throttleRef.current === null) {
+      throttleRef.current = window.setTimeout(() => {
+        throttleRef.current = null;
+        if (pendingVolRef.current !== null) {
+          const next = pendingVolRef.current;
+          pendingVolRef.current = null;
+          onSetVolume(next);
+        }
+      }, 35);
+    }
+  };
+
+  const handleSliderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const next = Number(e.target.value);
+    setLocalVol(next);
+    if (audio.muted && next > 0) {
+      onSetMute(false);
+    }
+    scheduleVolumeSend(next);
+  };
+
+  const handleSliderCommit = () => {
+    draggingRef.current = false;
+    if (throttleRef.current !== null) {
+      window.clearTimeout(throttleRef.current);
+      throttleRef.current = null;
+    }
+    if (pendingVolRef.current !== null) {
+      const next = pendingVolRef.current;
+      pendingVolRef.current = null;
+      onSetVolume(next);
+    }
+  };
+
+  const hidUnavailable = hid.connection !== "connected" || busy;
+  const audioUnavailable = !audio.endpointFound;
+
+  const statusDotClass =
+    hid.connection === "connected"
+      ? "bg-[var(--status-success)]"
+      : hid.connection === "reconnecting"
+        ? "bg-[var(--status-warn)] animate-pulse"
+        : "bg-ink-faint";
+
+  const statusLabel =
+    hid.connection === "connected"
+      ? t("dock.connected")
+      : hid.connection === "reconnecting"
+        ? t("dock.reconnecting")
+        : t("dock.disconnected");
+
+  return (
+    <section
+      aria-label={t("dock.connected")}
+      className="@container bg-paper border border-hairline rounded-[10px] p-2.5 flex flex-col gap-2.5 shrink-0"
+    >
+      <div className="flex items-center gap-1.5 min-w-0">
+        <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotClass}`} aria-hidden="true" />
+        <span className="text-[0.75rem] font-semibold text-ink truncate">{statusLabel}</span>
+      </div>
+
+      <div
+        role="group"
+        aria-label={t("dock.headphones")}
+        className="grid grid-cols-1 @[12.5rem]:grid-cols-2 p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+      >
+        <button
+          type="button"
+          disabled={hidUnavailable}
+          aria-pressed={hid.output === "headphones"}
+          onClick={() => onSetOutput("headphones")}
+          className={`min-h-7 px-1.5 py-1 rounded-[6px] text-[0.75rem] font-medium truncate cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
+            hid.output === "headphones"
+              ? "bg-ink text-panel"
+              : "bg-transparent text-ink-muted hover:text-ink"
+          }`}
+        >
+          {t("dock.headphones")}
+        </button>
+        <button
+          type="button"
+          disabled={hidUnavailable}
+          aria-pressed={hid.output === "speakers"}
+          onClick={() => onSetOutput("speakers")}
+          className={`min-h-7 px-1.5 py-1 rounded-[6px] text-[0.75rem] font-medium truncate cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
+            hid.output === "speakers"
+              ? "bg-ink text-panel"
+              : "bg-transparent text-ink-muted hover:text-ink"
+          }`}
+        >
+          {t("dock.speakers")}
+        </button>
+      </div>
+
+      <div className="flex items-center justify-between gap-2 min-h-7">
+        <label
+          htmlFor="dock-direct-mode"
+          className="text-[0.75rem] font-medium text-ink-soft truncate cursor-pointer"
+        >
+          {t("dock.directMode")}
+        </label>
+        <button
+          id="dock-direct-mode"
+          type="button"
+          role="switch"
+          aria-checked={hid.directMode}
+          disabled={hidUnavailable}
+          onClick={() => onSetDirectMode(!hid.directMode)}
+          className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-150 ${
+            hid.directMode
+              ? "bg-ink border-ink"
+              : "bg-transparent border-control"
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`block w-3.5 h-3.5 rounded-full transition-transform duration-150 ${
+              hid.directMode
+                ? "translate-x-[1rem] bg-panel"
+                : "translate-x-[0.125rem] bg-ink-muted"
+            }`}
+          />
+        </button>
+      </div>
+
+      <div className="flex items-center gap-2 min-h-7">
+        <button
+          type="button"
+          disabled={audioUnavailable}
+          onClick={() => onSetMute(!audio.muted)}
+          aria-label={audio.muted ? t("dock.unmute") : t("dock.mute")}
+          aria-pressed={audio.muted}
+          className={`w-6 h-6 inline-flex items-center justify-center rounded-md shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed pressable ${
+            audio.muted
+              ? "bg-ink text-panel"
+              : "text-ink-muted hover:text-ink hover:bg-selection"
+          }`}
+        >
+          {audio.muted ? (
+            <VolumeX className="w-3.5 h-3.5" strokeWidth={1.75} />
+          ) : (
+            <Volume2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+          )}
+        </button>
+
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={localVol}
+          disabled={audioUnavailable}
+          aria-label={t("dock.volume")}
+          onPointerDown={() => {
+            draggingRef.current = true;
+          }}
+          onPointerUp={handleSliderCommit}
+          onBlur={handleSliderCommit}
+          onChange={handleSliderChange}
+          style={{ "--slider-pct": `${audio.muted ? 0 : localVol}%` } as React.CSSProperties}
+          className={`g6-slider min-w-0 flex-1 ${audio.muted ? "opacity-60" : ""}`}
+        />
+
+        <span
+          className={`text-[0.75rem] tabular-nums shrink-0 text-right min-w-[2.25rem] ${
+            audio.muted ? "text-ink-faint line-through" : "text-ink-soft"
+          }`}
+        >
+          {`${localVol}%`}
+        </span>
+      </div>
+    </section>
+  );
+}
