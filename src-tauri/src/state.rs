@@ -1,5 +1,6 @@
 //! Application state, per-output volume/mute memory, and `%APPDATA%\G6Renovation\state.json`.
 
+use crate::autoprofiles::AutoProfilesConfig;
 use crate::g6_hid::HidSnapshot;
 use crate::profiles::SoundProfile;
 use crate::protocol::OutputTarget;
@@ -130,6 +131,9 @@ pub struct AppStateSnapshot {
     pub sb_command_running: bool,
     pub profiles: Vec<SoundProfile>,
     pub active_profile_id: Option<String>,
+    pub autoprofiles: AutoProfilesConfig,
+    pub autostart_enabled: bool,
+    pub hotkey_errors: Vec<String>,
 }
 
 #[cfg(test)]

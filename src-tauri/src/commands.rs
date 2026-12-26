@@ -1,18 +1,33 @@
 //! Tauri IPC commands and shared backend orchestration.
 
+use crate::autoprofiles::{
+    default_autoprofiles_path, AutoProfileAction, AutoProfileEngine, AutoProfileRule,
+    AutoProfilesConfig, HotkeyBindings, SavedAudioState,
+};
 use crate::g6_hid::{G6Command, G6WorkerHandle, HidConnectionState, HidError, HidSnapshot};
+use crate::hotkeys::{validate_hotkey_bindings, HotkeyAction};
 use crate::profiles::{
     default_profiles_path, discover_sb_command_dir, scan_sb_command_dir, ProfileStore,
     SbImportCandidate, SbImportScanResult, SoundProfile,
 };
-use crate::protocol::{DacFilter, OutputTarget, SbxEffect, SmartVolumeMode, SpdifOutMode};
+use crate::protocol::{
+    DacFilter, DecoderMode, LightingMode, MicSwitch, OutputTarget, RgbColor, SbxEffect,
+    SmartVolumeMode, SpdifOutMode,
+};
 use crate::state::{default_state_path, AppStateSnapshot, OutputVolumeMemory, PersistedState};
+use crate::system::{
+    export_logs_bundle as write_logs_bundle, format_diagnostic_report, get_autostart_enabled,
+    log_info, log_warn, open_logs_folder as launch_logs_folder, read_recent_logs,
+    set_autostart_enabled, default_log_file_path, SystemEventPump,
+};
 use crate::win_audio::{
-    is_sb_command_running, play_channel_test_tone, read_audio_snapshot, set_format_and_channels,
-    set_volume_and_mute, AudioError, AudioFormatPreset, AudioSnapshot, ChannelLayout,
+    clamp_balance, play_channel_test_tone, read_audio_snapshot, running_exe_names, set_balance as apply_audio_balance,
+    set_format_and_channels, set_input_volume_and_mute, set_volume_and_mute,
+    set_volume_and_mute_balanced, toggle_active_mic_mute, AudioError, AudioFormatPreset,
+    AudioSnapshot, ChannelLayout, InputKind,
 };
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -121,6 +136,10 @@ pub struct BackendState {
     pub state_path: PathBuf,
     pub profiles_path: PathBuf,
     pub profiles: Arc<Mutex<ProfileStore>>,
+    pub autoprofiles_path: PathBuf,
+    pub autoprofiles: Arc<Mutex<AutoProfilesConfig>>,
+    pub auto_engine: Arc<Mutex<AutoProfileEngine>>,
+    pub system_pump: Mutex<Option<Arc<SystemEventPump>>>,
     pub flushing_pending_profile: AtomicBool,
     pub dsp_param_seq: Mutex<HashMap<String, u64>>,
     pub audio_write_lock: Arc<Mutex<()>>,
@@ -259,7 +278,8 @@ impl BackendState {
             g
         };
         let audio = read_audio_snapshot().unwrap_or_default();
-        let sb_running = is_sb_command_running();
+        let running = running_exe_names();
+        let sb_running = running.contains("creative.sbcommand.exe");
         let mut guard = self.snapshot.lock().unwrap();
         guard.audio = audio.clone();
         guard.sb_command_running = sb_running;
@@ -274,8 +294,129 @@ impl BackendState {
         true
     }
 
-    pub fn destroy_on_close_enabled(&self) -> bool {
-        self.snapshot.lock().unwrap().output_memory.destroy_on_close
+    pub fn notify_toast(&self, title: &str, body: &str) {
+        let enabled = self.snapshot.lock().unwrap().output_memory.notifications_enabled;
+        if !enabled {
+            return;
+        }
+        if let Some(pump) = self.system_pump.lock().unwrap().clone() {
+            pump.show_toast(title, body);
+        }
+    }
+
+    pub fn mark_manual_override(&self) {
+        self.auto_engine.lock().unwrap().notify_manual_override();
+    }
+
+    pub fn evaluate_autoprofiles(
+        &self,
+        app: &AppHandle,
+        foreground_exe: Option<&str>,
+        running_exes: &HashSet<String>,
+    ) {
+        let cfg = self.autoprofiles.lock().unwrap().clone();
+        let current_state = {
+            let guard = self.snapshot.lock().unwrap();
+            SavedAudioState {
+                profile_id: guard.active_profile_id.clone(),
+                output: guard.hid.output,
+                direct_mode: guard.hid.direct_mode,
+            }
+        };
+        let action = self
+            .auto_engine
+            .lock()
+            .unwrap()
+            .evaluate(&cfg, foreground_exe, running_exes, current_state);
+
+        match action {
+            AutoProfileAction::None => {}
+            AutoProfileAction::ApplyRule { rule } => {
+                log_info(&format!("auto-profile apply: {} ({})", rule.name, rule.exe_name));
+                if let Some(output) = rule.output {
+                    let _ = self.switch_output_inner_with_source(app, output, false);
+                }
+                if let Some(direct) = rule.direct_mode {
+                    let _ = self.set_direct_mode_inner_with_source(app, direct, false);
+                }
+                if let Some(ref pid) = rule.profile_id {
+                    let _ = self.apply_profile_inner_with_source(app, pid, false);
+                }
+                self.notify_toast("G6 Renovation", &format!("Auto-profile: {}", rule.name));
+            }
+            AutoProfileAction::Restore {
+                state,
+                previous_rule_id,
+            } => {
+                log_info(&format!("auto-profile restore after {previous_rule_id}"));
+                let _ = self.switch_output_inner_with_source(app, state.output, false);
+                let _ = self.set_direct_mode_inner_with_source(app, state.direct_mode, false);
+                if let Some(ref pid) = state.profile_id {
+                    let _ = self.apply_profile_inner_with_source(app, pid, false);
+                }
+                self.notify_toast("G6 Renovation", "Auto-profile restored previous state");
+            }
+        }
+    }
+
+    pub fn handle_hotkey(self: &Arc<Self>, app: &AppHandle, action: HotkeyAction) {
+        let st = Arc::clone(self);
+        let app_handle = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("g6-hotkey-action".into())
+            .spawn(move || match action {
+                HotkeyAction::ToggleOutput => {
+                    let next = match st.snapshot().hid.output {
+                        OutputTarget::Headphones => OutputTarget::Speakers,
+                        OutputTarget::Speakers => OutputTarget::Headphones,
+                    };
+                    match st.switch_output_inner(&app_handle, next) {
+                        Ok(_) => {
+                            let label = match next {
+                                OutputTarget::Headphones => "Headphones",
+                                OutputTarget::Speakers => "Speakers",
+                            };
+                            log_info(&format!("hotkey output -> {label}"));
+                            st.notify_toast("G6 Renovation", &format!("Output: {label}"));
+                        }
+                        Err(e) => {
+                            log_warn(&format!("hotkey output failed: {}", e.message));
+                            st.notify_toast("G6 Renovation", &format!("Output failed: {}", e.code));
+                        }
+                    }
+                }
+                HotkeyAction::ToggleDirect => {
+                    let next = !st.snapshot().hid.direct_mode;
+                    match st.set_direct_mode_inner(&app_handle, next) {
+                        Ok(_) => {
+                            let label = if next { "Direct Mode On" } else { "Direct Mode Off" };
+                            log_info(&format!("hotkey {label}"));
+                            st.notify_toast("G6 Renovation", label);
+                        }
+                        Err(e) => {
+                            log_warn(&format!("hotkey direct failed: {}", e.message));
+                            st.notify_toast("G6 Renovation", &format!("Direct Mode failed: {}", e.code));
+                        }
+                    }
+                }
+                HotkeyAction::ToggleMicMute => match toggle_active_mic_mute() {
+                    Ok((muted, name)) => {
+                        {
+                            let mut guard = st.snapshot.lock().unwrap();
+                            guard.audio.mic_muted = muted;
+                            guard.audio.mic_control_available = true;
+                        }
+                        st.emit_state(&app_handle);
+                        let label = if muted { "Mic muted" } else { "Mic active" };
+                        log_info(&format!("hotkey mic -> {label} ({name})"));
+                        st.notify_toast("G6 Renovation", &format!("{label}: {name}"));
+                    }
+                    Err(e) => {
+                        log_warn(&format!("hotkey mic mute failed: {e}"));
+                        st.notify_toast("G6 Renovation", "No active microphone found");
+                    }
+                },
+            });
     }
 
     pub fn switch_output_inner(
@@ -283,8 +424,20 @@ impl BackendState {
         app: &AppHandle,
         target: OutputTarget,
     ) -> Result<AppStateSnapshot, CommandError> {
+        self.switch_output_inner_with_source(app, target, true)
+    }
+
+    pub fn switch_output_inner_with_source(
+        &self,
+        app: &AppHandle,
+        target: OutputTarget,
+        is_manual: bool,
+    ) -> Result<AppStateSnapshot, CommandError> {
+        if is_manual {
+            self.mark_manual_override();
+        }
         let _audio_guard = self.audio_write_lock.lock().unwrap();
-        let (prev_output, current_live, next_mem, endpoint_found) = {
+        let (prev_output, current_live, next_mem, endpoint_found, balance) = {
             let guard = self.snapshot.lock().unwrap();
             if guard.hid.connection != HidConnectionState::Connected {
                 return Err(CommandError::from(HidError::ControlInterfaceNotFound));
@@ -297,7 +450,7 @@ impl BackendState {
             } else {
                 guard.output_memory.get_output_memory(target)
             };
-            (prev, live, next, live_audio.endpoint_found)
+            (prev, live, next, live_audio.endpoint_found, guard.output_memory.balance)
         };
 
         let apply_before = endpoint_found
@@ -305,21 +458,33 @@ impl BackendState {
             && should_apply_volume_before_switch(current_live, next_mem);
 
         if apply_before {
-            let _ = set_volume_and_mute(Some(next_mem.volume), Some(next_mem.muted));
+            let _ = set_volume_and_mute_balanced(
+                Some(next_mem.volume),
+                Some(next_mem.muted),
+                Some(balance),
+            );
         }
 
         let hid_snap = match self.hid.send(G6Command::SetOutput(target)) {
             Ok(snap) => snap,
             Err(err) => {
                 if apply_before {
-                    let _ = set_volume_and_mute(Some(current_live.volume), Some(current_live.muted));
+                    let _ = set_volume_and_mute_balanced(
+                        Some(current_live.volume),
+                        Some(current_live.muted),
+                        Some(balance),
+                    );
                 }
                 return Err(CommandError::from(err));
             }
         };
 
         if endpoint_found && prev_output != target && !apply_before {
-            let _ = set_volume_and_mute(Some(next_mem.volume), Some(next_mem.muted));
+            let _ = set_volume_and_mute_balanced(
+                Some(next_mem.volume),
+                Some(next_mem.muted),
+                Some(balance),
+            );
         }
 
         let audio = read_audio_snapshot().unwrap_or_else(|_| AudioSnapshot {
@@ -334,7 +499,7 @@ impl BackendState {
             guard.hid = hid_snap;
             overlay_pending_direct_profile(&mut guard, &store);
             guard.audio = audio;
-            guard.sb_command_running = is_sb_command_running();
+            guard.sb_command_running = running_exe_names().contains("creative.sbcommand.exe");
             if prev_output != target {
                 guard.output_memory.switch_output_memory(
                     prev_output,
@@ -352,11 +517,27 @@ impl BackendState {
         Ok(snap)
     }
 
+    pub fn destroy_on_close_enabled(&self) -> bool {
+        self.snapshot.lock().unwrap().output_memory.destroy_on_close
+    }
+
     pub fn set_direct_mode_inner(
         &self,
         app: &AppHandle,
         enabled: bool,
     ) -> Result<AppStateSnapshot, CommandError> {
+        self.set_direct_mode_inner_with_source(app, enabled, true)
+    }
+
+    pub fn set_direct_mode_inner_with_source(
+        &self,
+        app: &AppHandle,
+        enabled: bool,
+        is_manual: bool,
+    ) -> Result<AppStateSnapshot, CommandError> {
+        if is_manual {
+            self.mark_manual_override();
+        }
         struct FlushFlagGuard<'a>(&'a AtomicBool);
         impl Drop for FlushFlagGuard<'_> {
             fn drop(&mut self) {
@@ -412,7 +593,7 @@ impl BackendState {
             let mut guard = self.snapshot.lock().unwrap();
             overlay_pending_direct_profile(&mut guard, &store);
             guard.audio = audio;
-            guard.sb_command_running = is_sb_command_running();
+            guard.sb_command_running = running_exe_names().contains("creative.sbcommand.exe");
             guard.clone()
         };
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -424,6 +605,18 @@ impl BackendState {
         app: &AppHandle,
         profile_id: &str,
     ) -> Result<AppStateSnapshot, CommandError> {
+        self.apply_profile_inner_with_source(app, profile_id, true)
+    }
+
+    pub fn apply_profile_inner_with_source(
+        &self,
+        app: &AppHandle,
+        profile_id: &str,
+        is_manual: bool,
+    ) -> Result<AppStateSnapshot, CommandError> {
+        if is_manual {
+            self.mark_manual_override();
+        }
         let (is_direct, is_connected) = {
             let guard = self.snapshot.lock().unwrap();
             (
@@ -543,6 +736,12 @@ pub fn initial_profile_store() -> (PathBuf, ProfileStore) {
     (path, store)
 }
 
+pub fn initial_autoprofiles_config() -> (PathBuf, AutoProfilesConfig) {
+    let path = default_autoprofiles_path();
+    let cfg = AutoProfilesConfig::load_or_default(&path);
+    (path, cfg)
+}
+
 #[tauri::command]
 pub async fn get_app_state(state: State<'_, Arc<BackendState>>) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
@@ -566,13 +765,15 @@ pub async fn refresh_state(
     tauri::async_runtime::spawn_blocking(move || {
         let _ = st.hid.send(G6Command::Refresh)?;
         let audio = read_audio_snapshot().unwrap_or_default();
-        let sb_running = is_sb_command_running();
+        let sb_running = running_exe_names().contains("creative.sbcommand.exe");
+        let autostart = get_autostart_enabled();
         let snap = {
             let store = st.profiles.lock().unwrap();
             let mut guard = st.snapshot.lock().unwrap();
             overlay_pending_direct_profile(&mut guard, &store);
             guard.audio = audio;
             guard.sb_command_running = sb_running;
+            guard.autostart_enabled = autostart;
             guard.clone()
         };
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -630,7 +831,8 @@ pub async fn set_volume(
         if st.volume_seq.load(Ordering::SeqCst) != seq {
             return Ok(st.snapshot());
         }
-        set_volume_and_mute(Some(clamped), None)?;
+        let balance = st.snapshot.lock().unwrap().output_memory.balance;
+        set_volume_and_mute_balanced(Some(clamped), None, Some(balance))?;
         let snap = {
             let mut guard = st.snapshot.lock().unwrap();
             guard.audio.volume = clamped;
@@ -1127,6 +1329,468 @@ pub async fn import_sb_command_items(
     };
     let _ = app.emit(EVENT_STATE_CHANGED, &snap);
     Ok(snap)
+}
+
+#[tauri::command]
+pub async fn set_balance(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    balance: i8,
+) -> Result<AppStateSnapshot, CommandError> {
+    let clamped = clamp_balance(balance);
+    let seq = state.next_dsp_seq("audio_balance");
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _audio_guard = st.audio_write_lock.lock().unwrap();
+        if !st.is_latest_dsp_seq("audio_balance", seq) {
+            return Ok(st.snapshot());
+        }
+        let vol = st.snapshot.lock().unwrap().audio.volume;
+        apply_audio_balance(vol, clamped)?;
+        let snap = {
+            let mut guard = st.snapshot.lock().unwrap();
+            guard.audio.balance = clamped;
+            guard.output_memory.balance = clamped;
+            let _ = guard.output_memory.save(&st.state_path);
+            guard.clone()
+        };
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_input_level(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    kind: InputKind,
+    volume: Option<u8>,
+    muted: Option<bool>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let key = format!("input_{kind:?}");
+    let vol_seq = volume.map(|_| state.next_dsp_seq(&key));
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(seq) = vol_seq {
+            if !st.is_latest_dsp_seq(&key, seq) {
+                return Ok(st.snapshot());
+            }
+        }
+        set_input_volume_and_mute(kind, volume.map(|v| v.min(100)), muted)?;
+        let audio = read_audio_snapshot().unwrap_or_else(|_| st.snapshot().audio);
+        let snap = {
+            let mut guard = st.snapshot.lock().unwrap();
+            guard.audio = audio;
+            guard.clone()
+        };
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn toggle_mic_mute(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (muted, name) = toggle_active_mic_mute()?;
+        log_info(&format!("ui mic mute -> {muted} ({name})"));
+        let audio = read_audio_snapshot().unwrap_or_else(|_| {
+            let mut cur = st.snapshot().audio;
+            cur.mic_muted = muted;
+            cur.mic_control_available = true;
+            cur
+        });
+        let snap = {
+            let mut guard = st.snapshot.lock().unwrap();
+            guard.audio = audio;
+            guard.clone()
+        };
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_voice_switch(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    sw: MicSwitch,
+    enabled: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = st.hid.send(G6Command::SetVoiceSwitch(sw, enabled))?;
+        let snap = st.snapshot();
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_noise_reduction_level(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    level: u8,
+) -> Result<AppStateSnapshot, CommandError> {
+    let seq = state.next_dsp_seq("mic_nr_level");
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        if !st.is_latest_dsp_seq("mic_nr_level", seq) {
+            return Ok(st.snapshot());
+        }
+        let _ = st.hid.send(G6Command::SetNoiseReductionLevel(level.min(100)))?;
+        let snap = st.snapshot();
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_mic_boost(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    db: u8,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = st.hid.send(G6Command::SetMicBoostDb(db))?;
+        let snap = st.snapshot();
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_decoder_mode(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    mode: DecoderMode,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = st.hid.send(G6Command::SetDecoderMode(mode))?;
+        let snap = st.snapshot();
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_lighting_enabled(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    enabled: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = st.hid.send(G6Command::SetLightingEnabled(enabled))?;
+        let snap = st.snapshot();
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_lighting_color(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    hex: String,
+) -> Result<AppStateSnapshot, CommandError> {
+    let color = RgbColor::from_hex(&hex).map_err(|e| CommandError {
+        code: "ERR_INVALID_COLOR".into(),
+        message: e.to_string(),
+    })?;
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = st.hid.send(G6Command::SetLightingColor(color))?;
+        let snap = st.snapshot();
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_lighting_mode(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    mode: LightingMode,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = st.hid.send(G6Command::SetLightingMode(mode))?;
+        let snap = st.snapshot();
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_autoprofiles_enabled(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    enabled: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let mut cfg = state.autoprofiles.lock().unwrap();
+        cfg.enabled = enabled;
+        cfg.save(&state.autoprofiles_path).map_err(|msg| CommandError {
+            code: "ERR_AUTO_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        guard.autoprofiles = cfg.clone();
+        guard.clone()
+    };
+    if !enabled {
+        let st = Arc::clone(&state);
+        let app_clone = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            st.evaluate_autoprofiles(&app_clone, None, &HashSet::new());
+        })
+        .await;
+    }
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn upsert_autoprofile_rule(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    rule: AutoProfileRule,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let mut cfg = state.autoprofiles.lock().unwrap();
+        let _ = cfg.upsert_rule(rule).map_err(|msg| CommandError {
+            code: "ERR_RULE_INVALID".into(),
+            message: msg,
+        })?;
+        cfg.save(&state.autoprofiles_path).map_err(|msg| CommandError {
+            code: "ERR_AUTO_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        guard.autoprofiles = cfg.clone();
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn delete_autoprofile_rule(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    rule_id: String,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let mut cfg = state.autoprofiles.lock().unwrap();
+        cfg.delete_rule(&rule_id).map_err(|msg| CommandError {
+            code: "ERR_RULE_DELETE".into(),
+            message: msg,
+        })?;
+        cfg.save(&state.autoprofiles_path).map_err(|msg| CommandError {
+            code: "ERR_AUTO_IO".into(),
+            message: msg,
+        })?;
+        let mut engine = state.auto_engine.lock().unwrap();
+        if engine.active_rule_id.as_deref() == Some(rule_id.as_str()) {
+            engine.clear_state();
+        }
+        let mut guard = state.snapshot.lock().unwrap();
+        guard.autoprofiles = cfg.clone();
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn move_autoprofile_rule(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    rule_id: String,
+    delta: isize,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let mut cfg = state.autoprofiles.lock().unwrap();
+        cfg.move_rule(&rule_id, delta).map_err(|msg| CommandError {
+            code: "ERR_RULE_MOVE".into(),
+            message: msg,
+        })?;
+        cfg.save(&state.autoprofiles_path).map_err(|msg| CommandError {
+            code: "ERR_AUTO_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        guard.autoprofiles = cfg.clone();
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn set_hotkeys(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    bindings: HotkeyBindings,
+) -> Result<AppStateSnapshot, CommandError> {
+    let (_, normalized) = validate_hotkey_bindings(&bindings).map_err(|msg| CommandError {
+        code: "ERR_HOTKEY_INVALID".into(),
+        message: msg,
+    })?;
+    let errors = if let Some(pump) = state.system_pump.lock().unwrap().clone() {
+        pump.rebind_hotkeys(normalized.clone())
+    } else {
+        Vec::new()
+    };
+    if !errors.is_empty() {
+        log_warn(&format!("hotkey conflicts: {}", errors.join("; ")));
+    }
+    let snap = {
+        let mut cfg = state.autoprofiles.lock().unwrap();
+        cfg.hotkeys = normalized;
+        cfg.save(&state.autoprofiles_path).map_err(|msg| CommandError {
+            code: "ERR_AUTO_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        guard.autoprofiles = cfg.clone();
+        guard.hotkey_errors = errors.clone();
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    if !errors.is_empty() {
+        return Err(CommandError {
+            code: "ERR_HOTKEY_CONFLICT".into(),
+            message: errors.join("; "),
+        });
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn set_autostart(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    enabled: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    set_autostart_enabled(enabled).map_err(|msg| CommandError {
+        code: "ERR_AUTOSTART".into(),
+        message: msg,
+    })?;
+    let actual = get_autostart_enabled();
+    log_info(&format!("autostart set to {actual}"));
+    let snap = {
+        let mut guard = state.snapshot.lock().unwrap();
+        guard.autostart_enabled = actual;
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn set_notifications_enabled(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    enabled: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let mut guard = state.snapshot.lock().unwrap();
+        guard.output_memory.notifications_enabled = enabled;
+        guard.output_memory.save(&state.state_path).map_err(|msg| CommandError {
+            code: "ERR_STATE_IO".into(),
+            message: msg,
+        })?;
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn open_logs_folder() -> Result<(), CommandError> {
+    launch_logs_folder().map_err(|msg| CommandError {
+        code: "ERR_LOGS_OPEN".into(),
+        message: msg,
+    })
+}
+
+#[tauri::command]
+pub async fn get_diagnostic_report(
+    state: State<'_, Arc<BackendState>>,
+) -> Result<String, CommandError> {
+    let snap = state.snapshot();
+    let autostart = get_autostart_enabled();
+    let recent = read_recent_logs(&default_log_file_path(), 50);
+    Ok(format_diagnostic_report(&snap, autostart, &recent))
+}
+
+#[tauri::command]
+pub async fn export_logs_bundle(
+    state: State<'_, Arc<BackendState>>,
+) -> Result<String, CommandError> {
+    let snap = state.snapshot();
+    let autostart = get_autostart_enabled();
+    write_logs_bundle(&snap, autostart).map_err(|msg| CommandError {
+        code: "ERR_LOGS_EXPORT".into(),
+        message: msg,
+    })
 }
 
 #[cfg(test)]
