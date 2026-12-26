@@ -218,10 +218,11 @@ mod platform {
         NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowThreadProcessId,
-        KillTimer, PostThreadMessageW, RegisterClassW, SetTimer, TranslateMessage,
-        EVENT_SYSTEM_FOREGROUND, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-        WM_DESTROY, WM_HOTKEY, WM_QUIT, WM_TIMER, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetWindowThreadProcessId, KillTimer, PostMessageW, PostQuitMessage, PostThreadMessageW,
+        RegisterClassW, SetTimer, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
+        WM_QUIT, WM_TIMER, WNDCLASSW,
     };
     use windows_core::{HSTRING, PCWSTR, PWSTR};
 
@@ -487,8 +488,13 @@ mod platform {
                 remove_toast_icon(hwnd);
                 LRESULT(0)
             }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 remove_toast_icon(hwnd);
+                PostQuitMessage(0);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -498,6 +504,8 @@ mod platform {
     pub struct SystemEventPump {
         thread_id: u32,
         hwnd_raw: isize,
+        rebind_lock: Mutex<()>,
+        join_handle: Option<thread::JoinHandle<()>>,
     }
 
     impl SystemEventPump {
@@ -509,7 +517,7 @@ mod platform {
             *slot.lock().unwrap() = Some(Arc::new(on_event));
 
             let (ready_tx, ready_rx) = mpsc::sync_channel::<(u32, isize, Vec<String>)>(1);
-            let _ = thread::Builder::new()
+            let join_handle = thread::Builder::new()
                 .name("g6-win-events".into())
                 .spawn(move || unsafe {
                     let tid = GetCurrentThreadId();
@@ -551,7 +559,11 @@ mod platform {
                     let _ = ready_tx.send((tid, hwnd.0 as isize, errors));
 
                     let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    loop {
+                        let ret = GetMessageW(&mut msg, None, 0, 0).0;
+                        if ret <= 0 {
+                            break;
+                        }
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -563,17 +575,31 @@ mod platform {
                         let _ = UnhookWinEvent(hook);
                     }
                     remove_toast_icon(hwnd);
-                });
+                })
+                .ok();
 
             let (thread_id, hwnd_raw, errors) = ready_rx
                 .recv()
                 .unwrap_or((0, 0, vec!["Failed to initialize Win32 event loop".into()]));
-            (Self { thread_id, hwnd_raw }, errors)
+            (
+                Self {
+                    thread_id,
+                    hwnd_raw,
+                    rebind_lock: Mutex::new(()),
+                    join_handle,
+                },
+                errors,
+            )
         }
 
         pub fn rebind_hotkeys(&self, bindings: HotkeyBindings) -> Vec<String> {
+            let _guard = self.rebind_lock.lock().unwrap();
             if self.thread_id == 0 {
                 return vec!["Event loop not initialized".into()];
+            }
+            let hwnd = HWND(self.hwnd_raw as *mut c_void);
+            if hwnd.is_invalid() {
+                return vec!["Event loop window not initialized".into()];
             }
             let (tx, rx) = mpsc::channel();
             *PENDING_HOTKEYS
@@ -584,17 +610,16 @@ mod platform {
                 .get_or_init(|| Mutex::new(None))
                 .lock()
                 .unwrap() = Some(tx);
-            let hwnd = HWND(self.hwnd_raw as *mut c_void);
-            if hwnd.is_invalid() {
-                return vec!["Event loop window not initialized".into()];
-            }
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(hwnd),
-                    WM_APP_REBIND_HOTKEYS,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+            let posted = unsafe {
+                PostMessageW(Some(hwnd), WM_APP_REBIND_HOTKEYS, WPARAM(0), LPARAM(0)).is_ok()
+            };
+            if !posted {
+                let _ = PENDING_HOTKEY_REPLY
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap()
+                    .take();
+                return vec!["Failed to post hotkey rebind message".into()];
             }
             rx.recv_timeout(std::time::Duration::from_secs(2))
                 .unwrap_or_else(|_| vec!["Hotkey rebind timed out".into()])
@@ -610,22 +635,25 @@ mod platform {
                 .lock()
                 .unwrap() = Some((title.to_string(), body.to_string()));
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(hwnd),
-                    WM_APP_SHOW_TOAST,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+                let _ = PostMessageW(Some(hwnd), WM_APP_SHOW_TOAST, WPARAM(0), LPARAM(0));
             }
         }
     }
 
     impl Drop for SystemEventPump {
         fn drop(&mut self) {
-            if self.thread_id != 0 {
+            let hwnd = HWND(self.hwnd_raw as *mut c_void);
+            if !hwnd.is_invalid() {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            } else if self.thread_id != 0 {
                 unsafe {
                     let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
                 }
+            }
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
             }
         }
     }

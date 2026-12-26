@@ -2,7 +2,7 @@
 
 use crate::autoprofiles::{
     default_autoprofiles_path, AutoProfileAction, AutoProfileEngine, AutoProfileRule,
-    AutoProfilesConfig, HotkeyBindings, SavedAudioState,
+    AutoProfilesConfig, ForegroundUpdate, HotkeyBindings, SavedAudioState,
 };
 use crate::g6_hid::{G6Command, G6WorkerHandle, HidConnectionState, HidError, HidSnapshot};
 use crate::hotkeys::{validate_hotkey_bindings, HotkeyAction};
@@ -139,6 +139,8 @@ pub struct BackendState {
     pub autoprofiles_path: PathBuf,
     pub autoprofiles: Arc<Mutex<AutoProfilesConfig>>,
     pub auto_engine: Arc<Mutex<AutoProfileEngine>>,
+    /// Serializes evaluate + apply across foreground hook events and the 3s background poller.
+    pub auto_eval_lock: Mutex<()>,
     pub system_pump: Mutex<Option<Arc<SystemEventPump>>>,
     pub flushing_pending_profile: AtomicBool,
     pub dsp_param_seq: Mutex<HashMap<String, u64>>,
@@ -311,50 +313,151 @@ impl BackendState {
     pub fn evaluate_autoprofiles(
         &self,
         app: &AppHandle,
-        foreground_exe: Option<&str>,
+        foreground: ForegroundUpdate<'_>,
         running_exes: &HashSet<String>,
     ) {
-        let cfg = self.autoprofiles.lock().unwrap().clone();
-        let current_state = {
+        let _eval_guard = self.auto_eval_lock.lock().unwrap();
+        let (cfg, current_state, is_connected) = {
+            let cfg = self.autoprofiles.lock().unwrap().clone();
             let guard = self.snapshot.lock().unwrap();
-            SavedAudioState {
+            let connected = guard.hid.connection == HidConnectionState::Connected;
+            let state = SavedAudioState {
                 profile_id: guard.active_profile_id.clone(),
                 output: guard.hid.output,
                 direct_mode: guard.hid.direct_mode,
-            }
+                sbx_active: guard.hid.sbx_active,
+                scout_active: guard.hid.scout_active,
+                dsp: guard.hid.dsp.clone(),
+            };
+            (cfg, state, connected)
         };
-        let action = self
-            .auto_engine
-            .lock()
-            .unwrap()
-            .evaluate(&cfg, foreground_exe, running_exes, current_state);
+        if !is_connected {
+            return;
+        }
+
+        let (prev_transition, action) = {
+            let mut engine = self.auto_engine.lock().unwrap();
+            let prev = engine.snapshot_transition();
+            let act = engine.evaluate(&cfg, foreground, running_exes, current_state.clone());
+            (prev, act)
+        };
+
+        let apply_dsp_snapshot = |state: &SavedAudioState| -> Result<(), CommandError> {
+            self.hid
+                .send(G6Command::ApplyDspProfile {
+                    sbx_master: state.sbx_active,
+                    scout_mode: state.scout_active,
+                    sbx: state.dsp.sbx.clone(),
+                    eq: state.dsp.eq.clone(),
+                })
+                .map_err(CommandError::from)?;
+            let snap = {
+                let mut store = self.profiles.lock().unwrap();
+                store.active_profile_id = None;
+                store.pending_direct_apply = false;
+                let _ = store.save(&self.profiles_path);
+                let mut guard = self.snapshot.lock().unwrap();
+                guard.active_profile_id = None;
+                guard.clone()
+            };
+            let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+            Ok(())
+        };
 
         match action {
             AutoProfileAction::None => {}
-            AutoProfileAction::ApplyRule { rule } => {
-                log_info(&format!("auto-profile apply: {} ({})", rule.name, rule.exe_name));
-                if let Some(output) = rule.output {
-                    let _ = self.switch_output_inner_with_source(app, output, false);
+            AutoProfileAction::ApplyRule { rule, baseline } => {
+                // Resolve non-overridden fields against baseline so R1 -> R2 never leaks R1 overrides.
+                let target_output = rule.output.unwrap_or(baseline.output);
+                let target_direct = rule.direct_mode.unwrap_or(baseline.direct_mode);
+                let mut ok = true;
+
+                if target_output != current_state.output {
+                    ok &= self
+                        .switch_output_inner_with_source(app, target_output, false)
+                        .is_ok();
                 }
-                if let Some(direct) = rule.direct_mode {
-                    let _ = self.set_direct_mode_inner_with_source(app, direct, false);
+                if ok && target_direct != current_state.direct_mode {
+                    ok &= self
+                        .set_direct_mode_inner_with_source(app, target_direct, false)
+                        .is_ok();
                 }
-                if let Some(ref pid) = rule.profile_id {
-                    let _ = self.apply_profile_inner_with_source(app, pid, false);
+                if ok {
+                    if let Some(ref pid) = rule.profile_id {
+                        ok &= self
+                            .apply_profile_inner_with_source(app, pid, false)
+                            .is_ok();
+                    } else if let Some(ref base_pid) = baseline.profile_id {
+                        ok &= self
+                            .apply_profile_inner_with_source(app, base_pid, false)
+                            .is_ok();
+                    } else if !target_direct {
+                        ok &= apply_dsp_snapshot(&baseline).is_ok();
+                    }
                 }
-                self.notify_toast("G6 Renovation", &format!("Auto-profile: {}", rule.name));
+
+                if ok {
+                    log_info(&format!("auto-profile apply: {} ({})", rule.name, rule.exe_name));
+                    self.notify_toast("G6 Renovation", &format!("Auto-profile: {}", rule.name));
+                } else {
+                    log_warn(&format!(
+                        "auto-profile apply failed for {} ({}), rolling back",
+                        rule.name, rule.exe_name
+                    ));
+                    self.auto_engine
+                        .lock()
+                        .unwrap()
+                        .rollback_transition(prev_transition);
+                }
             }
             AutoProfileAction::Restore {
                 state,
                 previous_rule_id,
             } => {
-                log_info(&format!("auto-profile restore after {previous_rule_id}"));
-                let _ = self.switch_output_inner_with_source(app, state.output, false);
-                let _ = self.set_direct_mode_inner_with_source(app, state.direct_mode, false);
-                if let Some(ref pid) = state.profile_id {
-                    let _ = self.apply_profile_inner_with_source(app, pid, false);
+                let mut ok = true;
+                if state.output != current_state.output {
+                    ok &= self
+                        .switch_output_inner_with_source(app, state.output, false)
+                        .is_ok();
                 }
-                self.notify_toast("G6 Renovation", "Auto-profile restored previous state");
+                if ok && state.direct_mode != current_state.direct_mode {
+                    ok &= self
+                        .set_direct_mode_inner_with_source(app, state.direct_mode, false)
+                        .is_ok();
+                }
+                if ok {
+                    if let Some(ref pid) = state.profile_id {
+                        ok &= self
+                            .apply_profile_inner_with_source(app, pid, false)
+                            .is_ok();
+                    } else if !state.direct_mode {
+                        ok &= apply_dsp_snapshot(&state).is_ok();
+                    } else {
+                        let snap = {
+                            let mut store = self.profiles.lock().unwrap();
+                            store.active_profile_id = None;
+                            store.pending_direct_apply = false;
+                            let _ = store.save(&self.profiles_path);
+                            let mut guard = self.snapshot.lock().unwrap();
+                            guard.active_profile_id = None;
+                            guard.clone()
+                        };
+                        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+                    }
+                }
+
+                if ok {
+                    log_info(&format!("auto-profile restore after {previous_rule_id}"));
+                    self.notify_toast("G6 Renovation", "Auto-profile restored previous state");
+                } else {
+                    log_warn(&format!(
+                        "auto-profile restore failed after {previous_rule_id}, rolling back"
+                    ));
+                    self.auto_engine
+                        .lock()
+                        .unwrap()
+                        .rollback_transition(prev_transition);
+                }
             }
         }
     }
@@ -1268,6 +1371,8 @@ pub async fn delete_profile(
     profile_id: String,
 ) -> Result<AppStateSnapshot, CommandError> {
     let snap = {
+        // Lock order invariant: always lock `autoprofiles` before `profiles` before `snapshot`.
+        let mut auto_cfg = state.autoprofiles.lock().unwrap();
         let mut store = state.profiles.lock().unwrap();
         store.delete_custom(&profile_id).map_err(|msg| CommandError {
             code: "ERR_PROFILE_DELETE".into(),
@@ -1277,9 +1382,22 @@ pub async fn delete_profile(
             code: "ERR_PROFILE_IO".into(),
             message: msg,
         })?;
+        let mut rules_changed = false;
+        for rule in &mut auto_cfg.rules {
+            if rule.profile_id.as_deref() == Some(profile_id.as_str()) {
+                rule.profile_id = None;
+                rules_changed = true;
+            }
+        }
+        if rules_changed {
+            let _ = auto_cfg.save(&state.autoprofiles_path);
+        }
         let mut guard = state.snapshot.lock().unwrap();
         guard.profiles = store.profiles.clone();
         guard.active_profile_id = store.active_profile_id.clone();
+        if rules_changed {
+            guard.autoprofiles = auto_cfg.clone();
+        }
         guard.clone()
     };
     let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -1345,10 +1463,10 @@ pub async fn set_balance(
         if !st.is_latest_dsp_seq("audio_balance", seq) {
             return Ok(st.snapshot());
         }
-        let vol = st.snapshot.lock().unwrap().audio.volume;
-        apply_audio_balance(vol, clamped)?;
+        let live_vol = apply_audio_balance(clamped)?;
         let snap = {
             let mut guard = st.snapshot.lock().unwrap();
+            guard.audio.volume = live_vol;
             guard.audio.balance = clamped;
             guard.output_memory.balance = clamped;
             let _ = guard.output_memory.save(&st.state_path);
@@ -1543,8 +1661,12 @@ pub async fn set_lighting_color(
         code: "ERR_INVALID_COLOR".into(),
         message: e.to_string(),
     })?;
+    let seq = state.next_dsp_seq("lighting_color");
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        if !st.is_latest_dsp_seq("lighting_color", seq) {
+            return Ok(st.snapshot());
+        }
         let _ = st.hid.send(G6Command::SetLightingColor(color))?;
         let snap = st.snapshot();
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -1583,7 +1705,7 @@ pub async fn set_autoprofiles_enabled(
     state: State<'_, Arc<BackendState>>,
     enabled: bool,
 ) -> Result<AppStateSnapshot, CommandError> {
-    let snap = {
+    {
         let mut cfg = state.autoprofiles.lock().unwrap();
         cfg.enabled = enabled;
         cfg.save(&state.autoprofiles_path).map_err(|msg| CommandError {
@@ -1592,16 +1714,16 @@ pub async fn set_autoprofiles_enabled(
         })?;
         let mut guard = state.snapshot.lock().unwrap();
         guard.autoprofiles = cfg.clone();
-        guard.clone()
-    };
+    }
     if !enabled {
         let st = Arc::clone(&state);
         let app_clone = app.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            st.evaluate_autoprofiles(&app_clone, None, &HashSet::new());
+            st.evaluate_autoprofiles(&app_clone, ForegroundUpdate::Unchanged, &HashSet::new());
         })
         .await;
     }
+    let snap = state.snapshot();
     let _ = app.emit(EVENT_STATE_CHANGED, &snap);
     Ok(snap)
 }
@@ -1693,11 +1815,20 @@ pub async fn set_hotkeys(
         code: "ERR_HOTKEY_INVALID".into(),
         message: msg,
     })?;
-    let errors = if let Some(pump) = state.system_pump.lock().unwrap().clone() {
-        pump.rebind_hotkeys(normalized.clone())
-    } else {
-        Vec::new()
-    };
+    let st = Arc::clone(&state);
+    let norm_for_thread = normalized.clone();
+    let errors = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(pump) = st.system_pump.lock().unwrap().clone() {
+            pump.rebind_hotkeys(norm_for_thread)
+        } else {
+            Vec::new()
+        }
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?;
     if !errors.is_empty() {
         log_warn(&format!("hotkey conflicts: {}", errors.join("; ")));
     }

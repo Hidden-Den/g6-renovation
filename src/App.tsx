@@ -214,6 +214,10 @@ export function App() {
   const zoomToastTimerRef = useRef<number | null>(null);
   const volumeSeqRef = useRef(0);
   const dspSeqRef = useRef(0);
+  const balanceSeqRef = useRef(0);
+  const nrSeqRef = useRef(0);
+  const inputSeqRef = useRef<Record<string, number>>({});
+  const lightingColorSeqRef = useRef(0);
 
   const t = useCallback((key: I18nKey) => translate(locale, key), [locale]);
 
@@ -399,17 +403,24 @@ export function App() {
   );
 
   const handleSetBalance = useCallback((balance: number) => {
+    const seq = ++balanceSeqRef.current;
     void g6Api
       .setBalance(balance)
-      .then((next) => setState(next))
+      .then((next) => {
+        if (seq === balanceSeqRef.current) setState(next);
+      })
       .catch((err) => setErrorToast(normalizeCommandError(err)));
   }, []);
 
   const handleSetInputLevel = useCallback(
     (kind: InputKind, volume?: number, muted?: boolean) => {
+      const seq = (inputSeqRef.current[kind] ?? 0) + 1;
+      inputSeqRef.current[kind] = seq;
       void g6Api
         .setInputLevel(kind, volume, muted)
-        .then((next) => setState(next))
+        .then((next) => {
+          if (seq === inputSeqRef.current[kind]) setState(next);
+        })
         .catch((err) => setErrorToast(normalizeCommandError(err)));
     },
     []
@@ -428,9 +439,12 @@ export function App() {
   );
 
   const handleSetNoiseReductionLevel = useCallback((level: number) => {
+    const seq = ++nrSeqRef.current;
     void g6Api
       .setNoiseReductionLevel(level)
-      .then((next) => setState(next))
+      .then((next) => {
+        if (seq === nrSeqRef.current) setState(next);
+      })
       .catch((err) => setErrorToast(normalizeCommandError(err)));
   }, []);
 
@@ -449,10 +463,15 @@ export function App() {
     [runAction]
   );
 
-  const handleSetLightingColor = useCallback(
-    (hex: string) => void runAction(() => g6Api.setLightingColor(hex)),
-    [runAction]
-  );
+  const handleSetLightingColor = useCallback((hex: string) => {
+    const seq = ++lightingColorSeqRef.current;
+    void g6Api
+      .setLightingColor(hex)
+      .then((next) => {
+        if (seq === lightingColorSeqRef.current) setState(next);
+      })
+      .catch((err) => setErrorToast(normalizeCommandError(err)));
+  }, []);
 
   const handleSetAutoprofilesEnabled = useCallback(
     (enabled: boolean) => void runAction(() => g6Api.setAutoprofilesEnabled(enabled)),
@@ -494,12 +513,21 @@ export function App() {
   }, []);
 
   const handleCopyReport = useCallback(async (): Promise<boolean> => {
+    let text: string;
     try {
-      const text = await g6Api.getDiagnosticReport();
-      if (navigator.clipboard?.writeText) {
+      text = await g6Api.getDiagnosticReport();
+    } catch {
+      return false;
+    }
+    if (navigator.clipboard?.writeText) {
+      try {
         await navigator.clipboard.writeText(text);
         return true;
+      } catch {
+        // Fall through to execCommand fallback
       }
+    }
+    try {
       const prevFocus = document.activeElement as HTMLElement | null;
       const area = document.createElement("textarea");
       area.value = text;

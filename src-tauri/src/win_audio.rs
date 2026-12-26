@@ -512,19 +512,21 @@ mod platform {
         balance: i8,
     ) -> Result<(), AudioError> {
         let ch_count = vol.GetChannelCount().unwrap_or(0);
+        let master = f32::from(master_pct.min(100)) / 100.0;
         let (left, right) = compute_balance_scalars(master_pct, balance);
         if ch_count < 2 {
-            let scalar = f32::from(master_pct.min(100)) / 100.0;
             return vol
-                .SetMasterVolumeLevelScalar(scalar, ptr::null())
+                .SetMasterVolumeLevelScalar(master, ptr::null())
                 .map_err(|e| AudioError::Com(e.to_string()));
         }
         vol.SetChannelVolumeLevelScalar(0, left, ptr::null())
             .map_err(|e| AudioError::Com(e.to_string()))?;
         vol.SetChannelVolumeLevelScalar(1, right, ptr::null())
             .map_err(|e| AudioError::Com(e.to_string()))?;
-        // For 5.1 (FL,FR,FC,LFE,BL,BR) and 7.1 (+SL,SR), keep center & LFE untouched
+        // For 5.1 (FL,FR,FC,LFE,BL,BR) and 7.1 (+SL,SR), keep FC & LFE unpanned while scaling by master volume
         if ch_count >= 6 {
+            let _ = vol.SetChannelVolumeLevelScalar(2, master, ptr::null());
+            let _ = vol.SetChannelVolumeLevelScalar(3, master, ptr::null());
             let _ = vol.SetChannelVolumeLevelScalar(4, left, ptr::null());
             let _ = vol.SetChannelVolumeLevelScalar(5, right, ptr::null());
         }
@@ -686,14 +688,17 @@ mod platform {
         set_volume_and_mute_balanced(volume_pct, muted, None)
     }
 
-    pub fn set_balance(master_pct: u8, balance: i8) -> Result<(), AudioError> {
+    pub fn set_balance(balance: i8) -> Result<u8, AudioError> {
         let _com = ComGuard::init()?;
         unsafe {
             let (_cand, dev) = find_g6_render_device()?;
             let vol: IAudioEndpointVolume = dev
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| AudioError::Com(e.to_string()))?;
-            apply_channel_balance(&vol, master_pct, balance)
+            let live_scalar = vol.GetMasterVolumeLevelScalar().unwrap_or(0.5);
+            let live_pct = (live_scalar.clamp(0.0, 1.0) * 100.0).round() as u8;
+            apply_channel_balance(&vol, live_pct, balance)?;
+            Ok(live_pct)
         }
     }
 
@@ -702,9 +707,6 @@ mod platform {
         volume_pct: Option<u8>,
         muted: Option<bool>,
     ) -> Result<(), AudioError> {
-        if kind == InputKind::MicMonitoring {
-            return Err(AudioError::EndpointNotFound);
-        }
         let _com = ComGuard::init()?;
         unsafe {
             let devices = enumerate_flow_devices(eCapture, DEVICE_STATE_ACTIVE)?;
@@ -971,7 +973,7 @@ mod platform {
     ) -> Result<(), AudioError> {
         Err(AudioError::EndpointNotFound)
     }
-    pub fn set_balance(_: u8, _: i8) -> Result<(), AudioError> {
+    pub fn set_balance(_: i8) -> Result<u8, AudioError> {
         Err(AudioError::EndpointNotFound)
     }
     pub fn set_input_volume_and_mute(

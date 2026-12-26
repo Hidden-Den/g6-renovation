@@ -11,7 +11,7 @@ pub mod system;
 pub mod tray;
 pub mod win_audio;
 
-use crate::autoprofiles::{AutoMatchMode, AutoProfileEngine};
+use crate::autoprofiles::{AutoMatchMode, AutoProfileEngine, ForegroundUpdate};
 use crate::commands::{
     apply_profile, delete_autoprofile_rule, delete_profile, export_logs_bundle, get_app_state,
     get_diagnostic_report, import_sb_command_items, initial_autoprofiles_config,
@@ -77,6 +77,7 @@ pub fn run() {
                     autoprofiles_path,
                     autoprofiles: Arc::new(Mutex::new(autoprofiles_cfg.clone())),
                     auto_engine: Arc::new(Mutex::new(AutoProfileEngine::default())),
+                    auto_eval_lock: Mutex::new(()),
                     system_pump: Mutex::new(None),
                     flushing_pending_profile: AtomicBool::new(false),
                     dsp_param_seq: Mutex::new(HashMap::new()),
@@ -109,7 +110,11 @@ pub fn run() {
                                 } else {
                                     HashSet::new()
                                 };
-                                st.evaluate_autoprofiles(&ah, exe.as_deref(), &running);
+                                st.evaluate_autoprofiles(
+                                    &ah,
+                                    ForegroundUpdate::Changed(exe.as_deref()),
+                                    &running,
+                                );
                             });
                     }
                     SystemEvent::HotkeyPressed(action) => {
@@ -144,7 +149,11 @@ pub fn run() {
                         || poll_backend.auto_engine.lock().unwrap().active_rule_id.is_some();
                     if need_proc_eval {
                         let running = running_exe_names();
-                        poll_backend.evaluate_autoprofiles(&poll_app, None, &running);
+                        poll_backend.evaluate_autoprofiles(
+                            &poll_app,
+                            ForegroundUpdate::Unchanged,
+                            &running,
+                        );
                     }
                     if !poll_backend.refresh_audio_and_conflicts(false) {
                         continue;

@@ -1,6 +1,6 @@
 //! Auto-profile rules store (`%APPDATA%\G6Renovation\autoprofiles.json`) and pure state machine.
 
-use crate::protocol::OutputTarget;
+use crate::protocol::{DspSnapshot, OutputTarget};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -184,18 +184,30 @@ pub fn default_autoprofiles_path() -> PathBuf {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SavedAudioState {
     pub profile_id: Option<String>,
     pub output: OutputTarget,
     pub direct_mode: bool,
+    pub sbx_active: bool,
+    pub scout_active: bool,
+    pub dsp: DspSnapshot,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundUpdate<'a> {
+    /// Background poller tick: keep the previously observed foreground window exe.
+    Unchanged,
+    /// Actual `EVENT_SYSTEM_FOREGROUND` notification (`None` means elevated/unreadable window).
+    Changed(Option<&'a str>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum AutoProfileAction {
     None,
     ApplyRule {
         rule: AutoProfileRule,
+        baseline: SavedAudioState,
     },
     Restore {
         state: SavedAudioState,
@@ -226,19 +238,38 @@ impl AutoProfileEngine {
         self.manual_override_rule_id = None;
     }
 
+    pub fn snapshot_transition(&self) -> (Option<String>, Option<SavedAudioState>, Option<String>) {
+        (
+            self.active_rule_id.clone(),
+            self.saved_state.clone(),
+            self.manual_override_rule_id.clone(),
+        )
+    }
+
+    pub fn rollback_transition(
+        &mut self,
+        prev: (Option<String>, Option<SavedAudioState>, Option<String>),
+    ) {
+        self.active_rule_id = prev.0;
+        self.saved_state = prev.1;
+        self.manual_override_rule_id = prev.2;
+    }
+
     /// Evaluate priority-ordered rules against current foreground exe and running processes.
     pub fn evaluate(
         &mut self,
         config: &AutoProfilesConfig,
-        foreground_exe: Option<&str>,
+        foreground: ForegroundUpdate<'_>,
         running_exes: &HashSet<String>,
         current_state: SavedAudioState,
     ) -> AutoProfileAction {
-        let fg_norm = foreground_exe.map(|s| s.to_ascii_lowercase());
-        if let Some(ref fg) = fg_norm {
-            self.last_foreground_exe = Some(fg.clone());
+        match foreground {
+            ForegroundUpdate::Changed(exe) => {
+                self.last_foreground_exe = exe.map(|s| s.to_ascii_lowercase());
+            }
+            ForegroundUpdate::Unchanged => {}
         }
-        let effective_fg = fg_norm.as_deref().or(self.last_foreground_exe.as_deref());
+        let effective_fg = self.last_foreground_exe.as_deref();
 
         if !config.enabled {
             if let (Some(prev_id), Some(saved)) =
@@ -276,9 +307,13 @@ impl AutoProfileEngine {
                 if self.saved_state.is_none() {
                     self.saved_state = Some(current_state);
                 }
+                let baseline = self.saved_state.clone().unwrap();
                 self.active_rule_id = Some(rule.id.clone());
                 self.manual_override_rule_id = None;
-                AutoProfileAction::ApplyRule { rule: rule.clone() }
+                AutoProfileAction::ApplyRule {
+                    rule: rule.clone(),
+                    baseline,
+                }
             }
             None => {
                 self.manual_override_rule_id = None;
@@ -346,28 +381,51 @@ mod tests {
             profile_id: Some("music".into()),
             output: OutputTarget::Speakers,
             direct_mode: true,
+            sbx_active: true,
+            scout_active: false,
+            dsp: DspSnapshot::default(),
         };
         let mut running = HashSet::new();
         running.insert("vlc.exe".to_string());
 
         // Priority: r1 (cs2 foreground) wins over r2 (vlc running)
-        let a1 = engine.evaluate(&config, Some("cs2.exe"), &running, baseline.clone());
-        assert!(matches!(a1, AutoProfileAction::ApplyRule { ref rule } if rule.id == "r1"));
+        let a1 = engine.evaluate(
+            &config,
+            ForegroundUpdate::Changed(Some("cs2.exe")),
+            &running,
+            baseline.clone(),
+        );
+        assert!(matches!(a1, AutoProfileAction::ApplyRule { ref rule, .. } if rule.id == "r1"));
         assert_eq!(engine.saved_state, Some(baseline.clone()));
 
         // User manually overrides while cs2 is active -> holds until cs2 leaves
         engine.notify_manual_override();
-        let a_hold = engine.evaluate(&config, Some("cs2.exe"), &running, baseline.clone());
+        let a_hold = engine.evaluate(
+            &config,
+            ForegroundUpdate::Changed(Some("cs2.exe")),
+            &running,
+            baseline.clone(),
+        );
         assert_eq!(a_hold, AutoProfileAction::None);
 
         // User switches away from cs2 -> falls through to r2 while keeping ORIGINAL baseline
-        let a2 = engine.evaluate(&config, Some("chrome.exe"), &running, baseline.clone());
-        assert!(matches!(a2, AutoProfileAction::ApplyRule { ref rule } if rule.id == "r2"));
+        let a2 = engine.evaluate(
+            &config,
+            ForegroundUpdate::Changed(Some("chrome.exe")),
+            &running,
+            baseline.clone(),
+        );
+        assert!(matches!(a2, AutoProfileAction::ApplyRule { ref rule, .. } if rule.id == "r2"));
         assert_eq!(engine.saved_state, Some(baseline.clone()));
 
         // vlc closes -> restores original baseline
         running.clear();
-        let a3 = engine.evaluate(&config, Some("chrome.exe"), &running, baseline.clone());
+        let a3 = engine.evaluate(
+            &config,
+            ForegroundUpdate::Changed(Some("chrome.exe")),
+            &running,
+            baseline.clone(),
+        );
         assert_eq!(
             a3,
             AutoProfileAction::Restore {
@@ -377,8 +435,23 @@ mod tests {
         );
 
         // Re-focusing cs2 triggers r1 again cleanly after exit
-        let a4 = engine.evaluate(&config, Some("cs2.exe"), &running, baseline);
-        assert!(matches!(a4, AutoProfileAction::ApplyRule { ref rule } if rule.id == "r1"));
+        let a4 = engine.evaluate(
+            &config,
+            ForegroundUpdate::Changed(Some("cs2.exe")),
+            &running,
+            baseline.clone(),
+        );
+        assert!(matches!(a4, AutoProfileAction::ApplyRule { ref rule, .. } if rule.id == "r1"));
+
+        // Elevated/unreadable window (Changed(None)) clears last_foreground_exe and restores
+        let a5 = engine.evaluate(&config, ForegroundUpdate::Changed(None), &running, baseline.clone());
+        assert_eq!(
+            a5,
+            AutoProfileAction::Restore {
+                state: baseline,
+                previous_rule_id: "r1".into(),
+            }
+        );
     }
 
     #[test]

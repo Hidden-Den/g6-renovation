@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import type { AppStateSnapshot, DecoderMode, RgbColor } from "../api/types";
 import type { I18nKey } from "../i18n";
@@ -39,10 +39,17 @@ export function DeviceView({
   const hidUnavailable = hid.connection !== "connected" || busy;
   const currentHex = rgbToHex(hid.lighting.color);
   const [hexDraft, setHexDraft] = useState(currentHex);
+  const colorTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setHexDraft(currentHex);
   }, [currentHex]);
+
+  useEffect(() => {
+    return () => {
+      if (colorTimerRef.current !== null) window.clearTimeout(colorTimerRef.current);
+    };
+  }, []);
 
   const rows: { label: string; value: string }[] = [
     { label: t("device.model"), value: "Sound BlasterX G6" },
@@ -67,10 +74,26 @@ export function DeviceView({
   const commitHex = (raw: string) => {
     const clean = raw.trim().replace(/^#/, "");
     if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+      if (colorTimerRef.current !== null) {
+        window.clearTimeout(colorTimerRef.current);
+        colorTimerRef.current = null;
+      }
       const normalized = `#${clean.toUpperCase()}`;
       setHexDraft(normalized);
       onSetLightingColor(normalized);
     }
+  };
+
+  const scheduleColor = (raw: string) => {
+    const clean = raw.trim().replace(/^#/, "");
+    if (!/^[0-9a-fA-F]{6}$/.test(clean)) return;
+    const normalized = `#${clean.toUpperCase()}`;
+    setHexDraft(normalized);
+    if (colorTimerRef.current !== null) window.clearTimeout(colorTimerRef.current);
+    colorTimerRef.current = window.setTimeout(() => {
+      colorTimerRef.current = null;
+      onSetLightingColor(normalized);
+    }, 80);
   };
 
   return (
@@ -229,10 +252,11 @@ export function DeviceView({
 
               <input
                 type="color"
-                value={currentHex.toLowerCase()}
+                value={hexDraft.toLowerCase()}
                 disabled={hidUnavailable}
                 aria-label={t("device.lightingColor")}
-                onChange={(e) => commitHex(e.target.value)}
+                onChange={(e) => scheduleColor(e.target.value)}
+                onBlur={(e) => commitHex(e.target.value)}
                 className="w-7 h-7 p-0 rounded border border-control bg-transparent cursor-pointer disabled:opacity-45"
               />
 

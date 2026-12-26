@@ -82,6 +82,20 @@ export function MixerView({
   }, [voice.noiseReductionLevel]);
 
   useEffect(() => {
+    setInputDrafts((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const inp of audio.inputs) {
+        if (!draggingRef.current.has(inp.kind) && inp.kind in next) {
+          delete next[inp.kind];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [audio.inputs]);
+
+  useEffect(() => {
     const timers = timersRef.current;
     return () => {
       timers.forEach((id) => window.clearTimeout(id));
@@ -89,9 +103,16 @@ export function MixerView({
     };
   }, []);
 
-  const schedule = (key: string, fn: () => void) => {
+  const cancelTimer = (key: string) => {
     const existing = timersRef.current.get(key);
-    if (existing !== undefined) window.clearTimeout(existing);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      timersRef.current.delete(key);
+    }
+  };
+
+  const schedule = (key: string, fn: () => void) => {
+    cancelTimer(key);
     timersRef.current.set(
       key,
       window.setTimeout(() => {
@@ -99,6 +120,15 @@ export function MixerView({
         fn();
       }, 35)
     );
+  };
+
+  const clearInputDraft = (kind: InputKind) => {
+    setInputDrafts((prev) => {
+      if (!(kind in prev)) return prev;
+      const next = { ...prev };
+      delete next[kind];
+      return next;
+    });
   };
 
   const formatBalance = (val: number) => {
@@ -153,9 +183,17 @@ export function MixerView({
               }}
               onPointerUp={() => {
                 draggingRef.current.delete("balance");
+                cancelTimer("balance");
                 onSetBalance(balanceDraft);
               }}
-              onBlur={() => draggingRef.current.delete("balance")}
+              onPointerCancel={() => {
+                draggingRef.current.delete("balance");
+                cancelTimer("balance");
+              }}
+              onBlur={() => {
+                draggingRef.current.delete("balance");
+                cancelTimer("balance");
+              }}
               style={
                 {
                   "--slider-start": `${balanceStart}%`,
@@ -174,6 +212,7 @@ export function MixerView({
                 type="button"
                 disabled={!audio.endpointFound}
                 onClick={() => {
+                  cancelTimer("balance");
                   setBalanceDraft(0);
                   onSetBalance(0);
                 }}
@@ -243,9 +282,20 @@ export function MixerView({
                     }}
                     onPointerUp={() => {
                       draggingRef.current.delete(inp.kind);
+                      cancelTimer(inp.kind);
+                      clearInputDraft(inp.kind);
                       onSetInputLevel(inp.kind, val, undefined);
                     }}
-                    onBlur={() => draggingRef.current.delete(inp.kind)}
+                    onPointerCancel={() => {
+                      draggingRef.current.delete(inp.kind);
+                      cancelTimer(inp.kind);
+                      clearInputDraft(inp.kind);
+                    }}
+                    onBlur={() => {
+                      draggingRef.current.delete(inp.kind);
+                      cancelTimer(inp.kind);
+                      clearInputDraft(inp.kind);
+                    }}
                     style={{ "--slider-pct": `${inp.muted ? 0 : val}%` } as React.CSSProperties}
                     className={`g6-slider flex-1 min-w-[8rem] ${inp.muted ? "opacity-60" : ""}`}
                   />
@@ -328,9 +378,17 @@ export function MixerView({
               }}
               onPointerUp={() => {
                 draggingRef.current.delete("nr");
+                cancelTimer("nr");
                 onSetNoiseReductionLevel(nrDraft);
               }}
-              onBlur={() => draggingRef.current.delete("nr")}
+              onPointerCancel={() => {
+                draggingRef.current.delete("nr");
+                cancelTimer("nr");
+              }}
+              onBlur={() => {
+                draggingRef.current.delete("nr");
+                cancelTimer("nr");
+              }}
               style={
                 {
                   "--slider-pct": `${voice.noiseReductionEnabled ? nrDraft : 0}%`,

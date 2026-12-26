@@ -48,7 +48,8 @@ export function AutoRuleDialog({
       setExeName(initialRule?.exeName ?? "");
       setName(initialRule?.name ?? "");
       setMatchMode(initialRule?.matchMode ?? "foreground_window");
-      setProfileId(initialRule?.profileId ?? "");
+      const rawPid = initialRule?.profileId ?? "";
+      setProfileId(rawPid && profiles.some((p) => p.id === rawPid) ? rawPid : "");
       setOutput(initialRule?.output ?? "");
       setDirectMode(
         initialRule?.directMode === true
