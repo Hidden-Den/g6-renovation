@@ -1,12 +1,15 @@
 use clap::{Parser, Subcommand, ValueEnum};
+use g6_probe::dsp_probe::probe_sbx_and_eq;
 use g6_probe::hid_transport::{G6HidDevice, HidApiTransport, TransportError};
 use g6_probe::protocol::{
-    build_dac_filter_packets, build_dac_filter_read, build_device_flags_read,
-    build_direct_mode_packets, build_firmware_read, build_global_mode_read,
-    build_lighting_reads, build_mic_boost_read, build_output_packets, build_output_read,
+    build_dac_filter_packets, build_dac_filter_read, build_decoder_mode_packets,
+    build_device_flags_read, build_direct_mode_packets, build_dsp_write_and_read,
+    build_firmware_read, build_global_mode_packets, build_global_mode_read,
+    build_lighting_color_packets, build_lighting_enabled_packets, build_lighting_reads,
+    build_mic_boost_packets, build_mic_boost_read, build_output_packets, build_output_read,
     build_spdif_packets, format_hex, parse_input_events, parse_input_report, DacFilter,
-    InputEvent, OutputTarget, SpdifOutMode, FLAG_DIRECT_MODE, FLAG_SPDIF_OUT_DIRECT,
-    HID_REPORT_LEN,
+    DecoderMode, InputEvent, MicSwitch, OutputTarget, SpdifOutMode, DSP_FAMILY_RECORDING,
+    FLAG_DIRECT_MODE, FLAG_SPDIF_OUT_DIRECT, GLOBAL_MODE_SCOUT, HID_REPORT_LEN,
 };
 use std::process::Command;
 use std::thread;
@@ -36,6 +39,47 @@ enum Cmd {
     SetDacFilter { filter: FilterArg },
     /// Set optical S/PDIF output mode
     SetSpdif { mode: SpdifArg },
+    /// Probe simultaneous SBX + 10-band EQ support
+    TestSbxEq {
+        #[arg(long)]
+        restore: bool,
+    },
+    /// Toggle Scout Mode
+    SetScout { state: OnOff },
+    /// Set Dolby decoder dynamic range mode
+    SetDecoder { mode: DecoderArg },
+    /// Set X-logo RGB lighting
+    SetLighting {
+        mode: LightingArg,
+        #[arg(long)]
+        rgb: Option<String>,
+    },
+    /// Set CrystalVoice microphone processing flags
+    SetVoice {
+        #[arg(long)]
+        noise_reduction: Option<OnOff>,
+        #[arg(long)]
+        smart_vol: Option<OnOff>,
+        #[arg(long)]
+        aec: Option<OnOff>,
+        #[arg(long)]
+        mic_boost: Option<String>,
+    },
+}
+
+#[derive(Clone, ValueEnum)]
+enum DecoderArg {
+    Normal,
+    Full,
+    Night,
+}
+
+#[derive(Clone, ValueEnum)]
+enum LightingArg {
+    Off,
+    Static,
+    Pulsate,
+    Cycle,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -273,6 +317,90 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             write_flag_with_reenum(&pkts[0])
+        }
+        Cmd::TestSbxEq { restore } => {
+            let dev = HidApiTransport::open_g6()?;
+            let entries = probe_sbx_and_eq(&dev, restore)?;
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+            Ok(())
+        }
+        Cmd::SetScout { state } => {
+            let dev = HidApiTransport::open_g6()?;
+            let on = matches!(state, OnOff::On);
+            for pkt in build_global_mode_packets(GLOBAL_MODE_SCOUT, on) {
+                let _ = send_and_collect(&dev, &pkt, 600)?;
+            }
+            Ok(())
+        }
+        Cmd::SetDecoder { mode } => {
+            let dev = HidApiTransport::open_g6()?;
+            let m = match mode {
+                DecoderArg::Normal => DecoderMode::Normal,
+                DecoderArg::Full => DecoderMode::Full,
+                DecoderArg::Night => DecoderMode::Night,
+            };
+            for pkt in build_decoder_mode_packets(m) {
+                let _ = send_and_collect(&dev, &pkt, 600)?;
+            }
+            Ok(())
+        }
+        Cmd::SetLighting { mode, rgb } => {
+            let dev = HidApiTransport::open_g6()?;
+            match mode {
+                LightingArg::Off => {
+                    for pkt in build_lighting_enabled_packets(false) {
+                        let _ = send_and_collect(&dev, &pkt, 600)?;
+                    }
+                }
+                LightingArg::Static => {
+                    let hex = rgb.as_deref().unwrap_or("FFFFFF");
+                    let hex = hex.trim_start_matches('#');
+                    if hex.len() != 6 {
+                        return Err("RGB must be 6 hex digits (RRGGBB)".into());
+                    }
+                    let r = u8::from_str_radix(&hex[0..2], 16)?;
+                    let g = u8::from_str_radix(&hex[2..4], 16)?;
+                    let b = u8::from_str_radix(&hex[4..6], 16)?;
+                    for pkt in build_lighting_color_packets(r, g, b) {
+                        let _ = send_and_collect(&dev, &pkt, 600)?;
+                    }
+                }
+                LightingArg::Pulsate | LightingArg::Cycle => {
+                    println!("Pulsate/Cycle lighting effects are uncaptured / host-driven in Sound Blaster Command.");
+                }
+            }
+            Ok(())
+        }
+        Cmd::SetVoice {
+            noise_reduction,
+            smart_vol,
+            aec,
+            mic_boost,
+        } => {
+            let dev = HidApiTransport::open_g6()?;
+            for (flag, sw) in [
+                (noise_reduction, MicSwitch::NoiseReduction),
+                (smart_vol, MicSwitch::SmartVolume),
+                (aec, MicSwitch::EchoCancellation),
+            ] {
+                if let Some(state) = flag {
+                    let val = if matches!(state, OnOff::On) { 1.0 } else { 0.0 };
+                    for pkt in build_dsp_write_and_read(DSP_FAMILY_RECORDING, sw.dsp_id(), val) {
+                        let _ = send_and_collect(&dev, &pkt, 600)?;
+                    }
+                }
+            }
+            if let Some(boost) = mic_boost {
+                let db: u8 = match boost.as_str() {
+                    "off" => 0,
+                    "on" => 20,
+                    other => other.parse()?,
+                };
+                for pkt in build_mic_boost_packets(db)? {
+                    let _ = send_and_collect(&dev, &pkt, 600)?;
+                }
+            }
+            Ok(())
         }
     }
 }
