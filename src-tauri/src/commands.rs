@@ -218,17 +218,24 @@ impl BackendState {
                 let _ = std::thread::Builder::new()
                     .name("g6-flush-profile".into())
                     .spawn(move || {
-                        let applied = st.hid.send(G6Command::ApplyDspProfile {
-                            sbx_master: prof.sbx_master,
-                            scout_mode: prof.scout_mode,
-                            sbx: prof.sbx,
-                            eq: prof.eq,
-                        });
-                        if applied.is_ok() {
-                            let mut store = st.profiles.lock().unwrap();
-                            if store.active_profile_id.as_deref() == Some(prof.id.as_str()) {
-                                store.pending_direct_apply = false;
-                                let _ = store.save(&st.profiles_path);
+                        let still_pending = {
+                            let store = st.profiles.lock().unwrap();
+                            store.pending_direct_apply
+                                && store.active_profile_id.as_deref() == Some(prof.id.as_str())
+                        };
+                        if still_pending {
+                            let applied = st.hid.send(G6Command::ApplyDspProfile {
+                                sbx_master: prof.sbx_master,
+                                scout_mode: prof.scout_mode,
+                                sbx: prof.sbx,
+                                eq: prof.eq,
+                            });
+                            if applied.is_ok() {
+                                let mut store = st.profiles.lock().unwrap();
+                                if store.active_profile_id.as_deref() == Some(prof.id.as_str()) {
+                                    store.pending_direct_apply = false;
+                                    let _ = store.save(&st.profiles_path);
+                                }
                             }
                         }
                         st.flushing_pending_profile.store(false, Ordering::SeqCst);
@@ -349,6 +356,22 @@ impl BackendState {
         app: &AppHandle,
         enabled: bool,
     ) -> Result<AppStateSnapshot, CommandError> {
+        struct FlushFlagGuard<'a>(&'a AtomicBool);
+        impl Drop for FlushFlagGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        // Prevent `update_hid_snapshot` from spawning a concurrent `g6-flush-profile` thread
+        // while `set_direct_mode_inner(false)` itself handles flushing any pending profile.
+        let _flush_guard = if !enabled {
+            self.flushing_pending_profile.store(true, Ordering::SeqCst);
+            Some(FlushFlagGuard(&self.flushing_pending_profile))
+        } else {
+            None
+        };
+
         let _ = self.hid.send(G6Command::SetDirectMode(enabled))?;
         if !enabled {
             let pending = {

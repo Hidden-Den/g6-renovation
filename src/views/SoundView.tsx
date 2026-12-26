@@ -152,6 +152,7 @@ export function SoundView({
   const pendingRef = useRef<Map<string, () => Promise<void> | void>>(new Map());
   const draftGenRef = useRef<Map<string, number>>(new Map());
   const draggingKeysRef = useRef<Set<string>>(new Set());
+  const inFlightRef = useRef<Map<string, number>>(new Map());
 
   // Inline custom profile save state
   const [savingProfile, setSavingProfile] = useState(false);
@@ -171,13 +172,22 @@ export function SoundView({
     timersRef.current.clear();
     pendingRef.current.clear();
     draggingKeysRef.current.clear();
+    inFlightRef.current.clear();
     draftGenRef.current.forEach((gen, k) => draftGenRef.current.set(k, gen + 1));
     setDrafts({});
   }, []);
 
   const flushKey = useCallback((key: string, send: () => Promise<void> | void, gen: number) => {
+    inFlightRef.current.set(key, (inFlightRef.current.get(key) ?? 0) + 1);
     void Promise.resolve(send()).finally(() => {
-      if (draftGenRef.current.get(key) === gen && !draggingKeysRef.current.has(key)) {
+      const remaining = Math.max(0, (inFlightRef.current.get(key) ?? 1) - 1);
+      if (remaining === 0) inFlightRef.current.delete(key);
+      else inFlightRef.current.set(key, remaining);
+      if (
+        remaining === 0 &&
+        draftGenRef.current.get(key) === gen &&
+        !draggingKeysRef.current.has(key)
+      ) {
         setDrafts((prev) => {
           if (!(key in prev)) return prev;
           const next = { ...prev };
@@ -221,7 +231,7 @@ export function SoundView({
       const gen = draftGenRef.current.get(key) ?? 0;
       if (fn) {
         flushKey(key, fn, gen);
-      } else {
+      } else if ((inFlightRef.current.get(key) ?? 0) === 0) {
         setDrafts((prev) => {
           if (!(key in prev)) return prev;
           const next = { ...prev };
