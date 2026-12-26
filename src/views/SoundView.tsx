@@ -1,0 +1,769 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Download, Plus, RotateCcw, Trash2 } from "lucide-react";
+import type {
+  AppStateSnapshot,
+  SbxEffect,
+  SmartVolumeMode,
+  SoundProfile,
+} from "../api/types";
+import type { I18nKey } from "../i18n";
+
+interface SoundViewProps {
+  t: (key: I18nKey) => string;
+  state: AppStateSnapshot;
+  busy: boolean;
+  onSetSbxMaster: (enabled: boolean) => void;
+  onSetScoutMode: (enabled: boolean) => void;
+  onSetSbxEffect: (effect: SbxEffect, enabled?: boolean, level?: number) => Promise<void> | void;
+  onSetSmartVolumeMode: (mode: SmartVolumeMode) => void;
+  onSetBassXover: (hz: number) => Promise<void> | void;
+  onSetEqEnabled: (enabled: boolean) => void;
+  onSetEqPreamp: (db: number) => Promise<void> | void;
+  onSetEqBand: (bandIndex: number, db: number) => Promise<void> | void;
+  onResetEqFlat: () => void;
+  onApplyProfile: (profileId: string) => void;
+  onSaveCustomProfile: (name: string) => void;
+  onDeleteProfile: (profileId: string) => void;
+  onOpenImport: () => void;
+}
+
+const EQ_BAND_LABELS = [
+  { short: "31", full: "31 Hz" },
+  { short: "62", full: "62 Hz" },
+  { short: "125", full: "125 Hz" },
+  { short: "250", full: "250 Hz" },
+  { short: "500", full: "500 Hz" },
+  { short: "1k", full: "1 kHz" },
+  { short: "2k", full: "2 kHz" },
+  { short: "4k", full: "4 kHz" },
+  { short: "8k", full: "8 kHz" },
+  { short: "16k", full: "16 kHz" },
+];
+
+const SMART_VOL_MODES: { id: SmartVolumeMode; labelKey: I18nKey }[] = [
+  { id: "normal", labelKey: "sound.sbx.smartMode.normal" },
+  { id: "loud", labelKey: "sound.sbx.smartMode.loud" },
+  { id: "night", labelKey: "sound.sbx.smartMode.night" },
+];
+
+function formatDbShort(db: number): string {
+  const rounded = Math.round(db * 2) / 2;
+  if (Math.abs(rounded) < 0.05) return "0";
+  const str = Number.isInteger(rounded) ? `${rounded}` : rounded.toFixed(1);
+  return rounded > 0 ? `+${str}` : str;
+}
+
+function formatDbFull(db: number): string {
+  const rounded = Math.round(db * 2) / 2;
+  const sign = rounded > 0 ? "+" : "";
+  return `${sign}${rounded.toFixed(1)} dB`;
+}
+
+function eqFillStyle(db: number): React.CSSProperties {
+  const pct = ((Math.max(-12, Math.min(12, db)) + 12) / 24) * 100;
+  const start = Math.min(50, pct);
+  const end = Math.max(50, pct);
+  return {
+    "--eq-fill-start": `${start}%`,
+    "--eq-fill-end": `${end}%`,
+  } as React.CSSProperties;
+}
+
+function MonoSwitch({
+  id,
+  checked,
+  disabled,
+  ariaLabel,
+  onChange,
+  compact = false,
+}: {
+  id?: string;
+  checked: boolean;
+  disabled?: boolean;
+  ariaLabel?: string;
+  onChange: (next: boolean) => void;
+  compact?: boolean;
+}) {
+  return (
+    <button
+      id={id}
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`${
+        compact ? "w-7 h-4" : "w-[2.125rem] h-5"
+      } rounded-full border relative shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-150 ${
+        checked ? "bg-ink border-ink" : "bg-transparent border-control"
+      }`}
+    >
+      <span
+        aria-hidden="true"
+        className={`block ${
+          compact ? "w-2.5 h-2.5" : "w-3.5 h-3.5"
+        } rounded-full transition-transform duration-150 ${
+          checked
+            ? compact
+              ? "translate-x-[0.8125rem] bg-panel"
+              : "translate-x-[1rem] bg-panel"
+            : "translate-x-[0.125rem] bg-ink-muted"
+        }`}
+      />
+    </button>
+  );
+}
+
+function profileDisplayName(t: (k: I18nKey) => string, profile: SoundProfile): string {
+  if (profile.id === "music") return t("sound.profile.music");
+  if (profile.id === "gaming") return t("sound.profile.gaming");
+  if (profile.id === "movie") return t("sound.profile.movie");
+  return profile.name;
+}
+
+export function SoundView({
+  t,
+  state,
+  busy,
+  onSetSbxMaster,
+  onSetScoutMode,
+  onSetSbxEffect,
+  onSetSmartVolumeMode,
+  onSetBassXover,
+  onSetEqEnabled,
+  onSetEqPreamp,
+  onSetEqBand,
+  onResetEqFlat,
+  onApplyProfile,
+  onSaveCustomProfile,
+  onDeleteProfile,
+  onOpenImport,
+}: SoundViewProps) {
+  const { hid, profiles, activeProfileId } = state;
+  const { sbx, eq } = hid.dsp;
+  const hidUnavailable = hid.connection !== "connected" || busy;
+  const directBypass = hid.directMode;
+  const scoutConflict = hid.scoutActive && !directBypass;
+
+  // Optimistic local slider values + 35ms per-key throttle for 60fps dragging
+  const [drafts, setDrafts] = useState<Record<string, number>>({});
+  const timersRef = useRef<Map<string, number>>(new Map());
+  const pendingRef = useRef<Map<string, () => Promise<void> | void>>(new Map());
+  const draftGenRef = useRef<Map<string, number>>(new Map());
+  const draggingKeysRef = useRef<Set<string>>(new Set());
+  const inFlightRef = useRef<Map<string, number>>(new Map());
+
+  // Inline custom profile save state
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileName, setProfileName] = useState("");
+  const [focusedEqLabel, setFocusedEqLabel] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+    };
+  }, []);
+
+  const clearAllDrafts = useCallback(() => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current.clear();
+    pendingRef.current.clear();
+    draggingKeysRef.current.clear();
+    inFlightRef.current.clear();
+    draftGenRef.current.forEach((gen, k) => draftGenRef.current.set(k, gen + 1));
+    setDrafts({});
+  }, []);
+
+  const flushKey = useCallback((key: string, send: () => Promise<void> | void, gen: number) => {
+    inFlightRef.current.set(key, (inFlightRef.current.get(key) ?? 0) + 1);
+    void Promise.resolve(send()).finally(() => {
+      const remaining = Math.max(0, (inFlightRef.current.get(key) ?? 1) - 1);
+      if (remaining === 0) inFlightRef.current.delete(key);
+      else inFlightRef.current.set(key, remaining);
+      if (
+        remaining === 0 &&
+        draftGenRef.current.get(key) === gen &&
+        !draggingKeysRef.current.has(key)
+      ) {
+        setDrafts((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    });
+  }, []);
+
+  const scheduleSlider = useCallback(
+    (key: string, value: number, send: () => Promise<void> | void) => {
+      const nextGen = (draftGenRef.current.get(key) ?? 0) + 1;
+      draftGenRef.current.set(key, nextGen);
+      setDrafts((prev) => ({ ...prev, [key]: value }));
+      pendingRef.current.set(key, send);
+      if (!timersRef.current.has(key)) {
+        const id = window.setTimeout(() => {
+          timersRef.current.delete(key);
+          const fn = pendingRef.current.get(key);
+          pendingRef.current.delete(key);
+          const gen = draftGenRef.current.get(key) ?? nextGen;
+          if (fn) flushKey(key, fn, gen);
+        }, 35);
+        timersRef.current.set(key, id);
+      }
+    },
+    [flushKey]
+  );
+
+  const commitSlider = useCallback(
+    (key: string) => {
+      draggingKeysRef.current.delete(key);
+      const existing = timersRef.current.get(key);
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+        timersRef.current.delete(key);
+      }
+      const fn = pendingRef.current.get(key);
+      pendingRef.current.delete(key);
+      const gen = draftGenRef.current.get(key) ?? 0;
+      if (fn) {
+        flushKey(key, fn, gen);
+      } else if ((inFlightRef.current.get(key) ?? 0) === 0) {
+        setDrafts((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    },
+    [flushKey]
+  );
+
+  const getVal = (key: string, fallback: number) => (key in drafts ? drafts[key] : fallback);
+
+  const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? null;
+
+  const submitSaveProfile = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = profileName.trim();
+    if (!trimmed) return;
+    onSaveCustomProfile(trimmed);
+    setProfileName("");
+    setSavingProfile(false);
+  };
+
+  const sbxRows: {
+    effect: SbxEffect;
+    labelKey: I18nKey;
+    enabled: boolean;
+    level: number;
+    scoutSuspended?: boolean;
+  }[] = [
+    {
+      effect: "surround",
+      labelKey: "sound.sbx.surround",
+      enabled: sbx.surroundEnabled,
+      level: sbx.surroundLevel,
+      scoutSuspended: scoutConflict,
+    },
+    {
+      effect: "crystalizer",
+      labelKey: "sound.sbx.crystalizer",
+      enabled: sbx.crystalizerEnabled,
+      level: sbx.crystalizerLevel,
+    },
+    {
+      effect: "bass",
+      labelKey: "sound.sbx.bass",
+      enabled: sbx.bassEnabled,
+      level: sbx.bassLevel,
+    },
+    {
+      effect: "smart_volume",
+      labelKey: "sound.sbx.smartVolume",
+      enabled: sbx.smartVolumeEnabled,
+      level: sbx.smartVolumeLevel,
+    },
+    {
+      effect: "dialog_plus",
+      labelKey: "sound.sbx.dialogPlus",
+      enabled: sbx.dialogPlusEnabled,
+      level: sbx.dialogPlusLevel,
+    },
+  ];
+
+  const bassXover = getVal("bass_xover", sbx.bassXover);
+  const preampVal = getVal("eq_preamp", eq.preamp);
+
+  return (
+    <section aria-labelledby="sound-heading" className="@container flex flex-col gap-3.5">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h1 id="sound-heading" className="text-[1.25rem] font-semibold text-ink leading-[1.2] m-0">
+            {t("sound.title")}
+          </h1>
+          <p className="text-[0.75rem] text-ink-muted mt-1 mb-0">{t("sound.subtitle")}</p>
+        </div>
+        <button
+          type="button"
+          onClick={onOpenImport}
+          className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer shrink-0 pressable"
+        >
+          <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+          <span>{t("sound.importButton")}</span>
+        </button>
+      </div>
+
+      {/* Direct Mode bypass banner (no duplicate Direct Mode toggle here) */}
+      {directBypass && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 px-3 py-2.5 rounded-[10px] border border-hairline bg-paper text-[0.75rem]"
+        >
+          <span
+            aria-hidden="true"
+            className="w-2 h-2 mt-1 rounded-full shrink-0 bg-[var(--status-success)]"
+          />
+          <div className="min-w-0">
+            <div className="font-medium text-ink">{t("sound.directActive")}</div>
+            <div className="text-[0.6875rem] text-ink-muted mt-0.5">
+              {t("sound.directProfileNote")}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Profiles & Scout Mode toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <div
+            role="group"
+            aria-label={t("sound.profiles")}
+            className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+          >
+            {profiles.map((prof) => {
+              const active = activeProfileId === prof.id;
+              return (
+                <button
+                  key={prof.id}
+                  type="button"
+                  disabled={hidUnavailable}
+                  aria-pressed={active}
+                  onClick={() => {
+                    clearAllDrafts();
+                    onApplyProfile(prof.id);
+                  }}
+                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
+                    active
+                      ? "bg-ink text-panel"
+                      : "bg-transparent text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  {profileDisplayName(t, prof)}
+                </button>
+              );
+            })}
+          </div>
+
+          {activeProfile && !activeProfile.builtin && (
+            <button
+              type="button"
+              aria-label={t("sound.profileDelete")}
+              title={t("sound.profileDelete")}
+              onClick={() => onDeleteProfile(activeProfile.id)}
+              className="w-7 h-7 inline-flex items-center justify-center rounded-md border border-hairline bg-panel text-ink-muted hover:text-[var(--status-error)] hover:bg-selection cursor-pointer shrink-0 pressable"
+            >
+              <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+            </button>
+          )}
+
+          {savingProfile ? (
+            <form onSubmit={submitSaveProfile} className="inline-flex items-center gap-1.5">
+              <input
+                type="text"
+                value={profileName}
+                onChange={(e) => setProfileName(e.target.value)}
+                placeholder={t("sound.profileNamePlaceholder")}
+                aria-label={t("sound.profileNamePlaceholder")}
+                autoFocus
+                className="w-36 min-h-7 px-2 rounded-md border border-control bg-panel text-[0.75rem] text-ink placeholder:text-ink-muted"
+              />
+              <button
+                type="submit"
+                disabled={!profileName.trim()}
+                className="min-h-7 px-2.5 rounded-md bg-ink text-panel text-[0.6875rem] font-medium cursor-pointer disabled:opacity-45 pressable"
+              >
+                {t("sound.profileConfirmSave")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSavingProfile(false);
+                  setProfileName("");
+                }}
+                className="min-h-7 px-2 rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink text-[0.6875rem] font-medium cursor-pointer pressable"
+              >
+                {t("sound.profileCancel")}
+              </button>
+            </form>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setSavingProfile(true)}
+              className="inline-flex items-center gap-1 min-h-7 px-2.5 py-1 rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink hover:bg-selection text-[0.6875rem] font-medium cursor-pointer shrink-0 pressable"
+            >
+              <Plus className="w-3 h-3 shrink-0" />
+              <span>{t("sound.profileSave")}</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <label
+            htmlFor="sound-scout-mode"
+            className="text-[0.75rem] font-medium text-ink-soft cursor-pointer"
+          >
+            {t("sound.scoutMode")}
+          </label>
+          <MonoSwitch
+            id="sound-scout-mode"
+            checked={hid.scoutActive}
+            disabled={hidUnavailable || directBypass}
+            onChange={onSetScoutMode}
+          />
+        </div>
+      </div>
+
+      {/* Scout Mode firmware-exclusive honest status banner */}
+      {scoutConflict && (
+        <div
+          role="status"
+          className="flex items-center gap-2 px-3 py-2 rounded-[8px] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[0.75rem] text-[var(--status-warn-text)]"
+        >
+          <span
+            aria-hidden="true"
+            className="w-2 h-2 rounded-full shrink-0 bg-[var(--status-warn)]"
+          />
+          <span>{t("sound.scoutActiveBanner")}</span>
+        </div>
+      )}
+
+      {/* Simultaneous SBX + 10-Band EQ Grid */}
+      <div
+        data-bypassed={directBypass ? "true" : "false"}
+        className={`grid grid-cols-1 @[42rem]:grid-cols-2 gap-3 transition-opacity duration-150 ${
+          directBypass ? "opacity-45" : ""
+        }`}
+      >
+        {/* Card 1: SBX Acoustic Engine */}
+        <div className="bg-paper border border-hairline rounded-[10px] p-3.5 flex flex-col gap-3 min-w-0">
+          <div className="flex items-center justify-between gap-2 pb-1 border-b border-subtle">
+            <label
+              htmlFor="sbx-master-switch"
+              className="text-[0.8125rem] font-semibold text-ink cursor-pointer"
+            >
+              {t("sound.sbxTitle")}
+            </label>
+            <MonoSwitch
+              id="sbx-master-switch"
+              checked={hid.sbxActive}
+              disabled={hidUnavailable || directBypass}
+              onChange={onSetSbxMaster}
+            />
+          </div>
+
+          <div
+            className={`flex flex-col gap-2.5 transition-opacity duration-150 ${
+              !hid.sbxActive ? "opacity-55" : ""
+            }`}
+          >
+            {sbxRows.map((row) => {
+              const sliderKey = `sbx_${row.effect}`;
+              const val = getVal(sliderKey, row.level);
+              const label = t(row.labelKey);
+              const rowDisabled = hidUnavailable || directBypass || Boolean(row.scoutSuspended);
+
+              return (
+                <div
+                  key={row.effect}
+                  data-scout-suspended={row.scoutSuspended ? "true" : "false"}
+                  className={`flex flex-col gap-1 ${row.scoutSuspended ? "opacity-45" : ""}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <MonoSwitch
+                        compact
+                        checked={row.enabled}
+                        disabled={rowDisabled}
+                        ariaLabel={label}
+                        onChange={(next) => onSetSbxEffect(row.effect, next, undefined)}
+                      />
+                      <span className="text-[0.75rem] font-medium text-ink truncate">{label}</span>
+                      {row.scoutSuspended && (
+                        <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
+                          {t("sound.scoutPaused")}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[0.75rem] text-ink-soft tabular-nums shrink-0">
+                      {`${val}%`}
+                    </span>
+                  </div>
+
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={val}
+                    disabled={rowDisabled}
+                    aria-label={label}
+                    aria-valuetext={`${val}%`}
+                    onPointerDown={() => draggingKeysRef.current.add(sliderKey)}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      scheduleSlider(sliderKey, next, () =>
+                        onSetSbxEffect(row.effect, undefined, next)
+                      );
+                    }}
+                    onPointerUp={() => commitSlider(sliderKey)}
+                    onPointerCancel={() => commitSlider(sliderKey)}
+                    onBlur={() => commitSlider(sliderKey)}
+                    style={{ "--slider-pct": `${row.enabled ? val : 0}%` } as React.CSSProperties}
+                    className={`g6-slider ${!row.enabled ? "opacity-60" : ""}`}
+                  />
+
+                  {/* Bass Crossover sub-control */}
+                  {row.effect === "bass" && (
+                    <div className="flex items-center gap-2 pl-9 pt-0.5">
+                      <span className="text-[0.6875rem] text-ink-muted shrink-0">
+                        {t("sound.sbx.bassXover")}
+                      </span>
+                      <input
+                        type="range"
+                        min={10}
+                        max={300}
+                        step={5}
+                        value={bassXover}
+                        disabled={rowDisabled || !row.enabled}
+                        aria-label={t("sound.sbx.bassXover")}
+                        aria-valuetext={`${bassXover} Hz`}
+                        onPointerDown={() => draggingKeysRef.current.add("bass_xover")}
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          scheduleSlider("bass_xover", next, () => onSetBassXover(next));
+                        }}
+                        onPointerUp={() => commitSlider("bass_xover")}
+                        onPointerCancel={() => commitSlider("bass_xover")}
+                        onBlur={() => commitSlider("bass_xover")}
+                        style={
+                          {
+                            "--slider-pct": `${((bassXover - 10) / 290) * 100}%`,
+                          } as React.CSSProperties
+                        }
+                        className="g6-slider flex-1 min-w-0"
+                      />
+                      <span className="text-[0.6875rem] text-ink-muted tabular-nums shrink-0 min-w-[3.25rem] text-right">
+                        {`${bassXover} Hz`}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Smart Volume Mode sub-control */}
+                  {row.effect === "smart_volume" && (
+                    <div className="flex items-center justify-end pl-9 pt-0.5">
+                      <div
+                        role="group"
+                        aria-label={t("sound.sbx.smartVolume")}
+                        className="inline-flex p-0.5 rounded-[7px] bg-window border border-hairline gap-0.5"
+                      >
+                        {SMART_VOL_MODES.map((m) => {
+                          const active = sbx.smartVolumeMode === m.id;
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              disabled={rowDisabled}
+                              aria-pressed={active}
+                              onClick={() => onSetSmartVolumeMode(m.id)}
+                              className={`min-h-6 px-2 py-0.5 rounded-[5px] text-[0.6875rem] font-medium cursor-pointer disabled:opacity-45 pressable ${
+                                active
+                                  ? "bg-ink text-panel"
+                                  : "bg-transparent text-ink-muted hover:text-ink"
+                              }`}
+                            >
+                              {t(m.labelKey)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Card 2: 10-Band Hardware EQ */}
+        <div
+          data-scout-suspended={scoutConflict ? "true" : "false"}
+          className="bg-paper border border-hairline rounded-[10px] p-3.5 flex flex-col gap-3 min-w-0"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-subtle">
+            <div className="flex items-center gap-2 min-w-0">
+              <label
+                htmlFor="eq-master-switch"
+                className="text-[0.8125rem] font-semibold text-ink cursor-pointer truncate"
+              >
+                {t("sound.eqTitle")}
+              </label>
+              {scoutConflict ? (
+                <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
+                  {t("sound.scoutPaused")}
+                </span>
+              ) : (
+                focusedEqLabel && (
+                  <span className="text-[0.6875rem] text-ink-muted tabular-nums truncate">
+                    {focusedEqLabel}
+                  </span>
+                )
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={hidUnavailable || directBypass || scoutConflict}
+                onClick={() => {
+                  clearAllDrafts();
+                  onResetEqFlat();
+                }}
+                className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
+              >
+                <RotateCcw className="w-3 h-3 shrink-0" />
+                <span>{t("sound.eqReset")}</span>
+              </button>
+              <MonoSwitch
+                id="eq-master-switch"
+                checked={eq.enabled}
+                disabled={hidUnavailable || directBypass || scoutConflict}
+                onChange={onSetEqEnabled}
+              />
+            </div>
+          </div>
+
+          <div
+            className={`flex-1 flex flex-col justify-center gap-2 transition-opacity duration-150 ${
+              !eq.enabled || scoutConflict ? "opacity-45" : ""
+            }`}
+          >
+            <div className="flex items-center justify-between text-[0.625rem] text-ink-muted tabular-nums px-0.5">
+              <span>+12 dB</span>
+              <span>−12 dB</span>
+            </div>
+
+            <div className="relative">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 top-1/2 border-t border-dashed border-hairline"
+              />
+              <div className="relative grid grid-cols-11 gap-0.5 items-end min-w-0 py-1">
+                {/* Preamp column */}
+                <div className="flex flex-col items-center gap-1.5 min-w-0 border-r border-subtle pr-0.5">
+                  <span className="text-[0.625rem] text-ink-soft tabular-nums leading-none">
+                    {formatDbShort(preampVal)}
+                  </span>
+                  <input
+                    type="range"
+                    min={-12}
+                    max={12}
+                    step={0.5}
+                    value={preampVal}
+                    disabled={hidUnavailable || directBypass || scoutConflict}
+                    aria-label={t("sound.eqPreamp")}
+                    aria-valuetext={formatDbFull(preampVal)}
+                    onPointerDown={() => draggingKeysRef.current.add("eq_preamp")}
+                    onFocus={() => setFocusedEqLabel(`${t("sound.eqPreamp")} · ${formatDbFull(preampVal)}`)}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setFocusedEqLabel(`${t("sound.eqPreamp")} · ${formatDbFull(next)}`);
+                      scheduleSlider("eq_preamp", next, () => onSetEqPreamp(next));
+                    }}
+                    onPointerUp={() => commitSlider("eq_preamp")}
+                    onPointerCancel={() => commitSlider("eq_preamp")}
+                    onBlur={() => {
+                      commitSlider("eq_preamp");
+                      setFocusedEqLabel(null);
+                    }}
+                    style={eqFillStyle(preampVal)}
+                    className="g6-eq-slider"
+                  />
+                  <span className="text-[0.625rem] font-medium text-ink-muted tabular-nums leading-none">
+                    {t("sound.eqPreShort")}
+                  </span>
+                </div>
+
+                {/* 10 Hardware Bands: 31 Hz – 16 kHz */}
+                {EQ_BAND_LABELS.map((band, idx) => {
+                  const key = `eq_band_${idx}`;
+                  const val = getVal(key, eq.bands[idx] ?? 0);
+                  return (
+                    <div key={band.short} className="flex flex-col items-center gap-1.5 min-w-0">
+                      <span className="text-[0.625rem] text-ink-soft tabular-nums leading-none">
+                        {formatDbShort(val)}
+                      </span>
+                      <input
+                        type="range"
+                        min={-12}
+                        max={12}
+                        step={0.5}
+                        value={val}
+                        disabled={hidUnavailable || directBypass || scoutConflict}
+                        aria-label={band.full}
+                        aria-valuetext={formatDbFull(val)}
+                        onPointerDown={() => draggingKeysRef.current.add(key)}
+                        onFocus={() => setFocusedEqLabel(`${band.full} · ${formatDbFull(val)}`)}
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          setFocusedEqLabel(`${band.full} · ${formatDbFull(next)}`);
+                          scheduleSlider(key, next, () => onSetEqBand(idx, next));
+                        }}
+                        onPointerUp={() => commitSlider(key)}
+                        onPointerCancel={() => commitSlider(key)}
+                        onBlur={() => {
+                          commitSlider(key);
+                          setFocusedEqLabel(null);
+                        }}
+                        style={eqFillStyle(val)}
+                        className="g6-eq-slider"
+                      />
+                      <span className="text-[0.625rem] text-ink-muted tabular-nums leading-none">
+                        {band.short}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 2 Advanced DSP compact stub */}
+      <div className="bg-paper border border-hairline rounded-[10px] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-[0.8125rem] font-medium text-ink">{t("sound.phase2Title")}</div>
+          <div className="text-[0.6875rem] text-ink-muted mt-0.5">{t("sound.phase2Desc")}</div>
+        </div>
+        <span className="px-2 py-0.5 text-[0.6875rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
+          {t("sound.phase2Badge")}
+        </span>
+      </div>
+    </section>
+  );
+}

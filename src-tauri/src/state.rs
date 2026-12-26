@@ -1,6 +1,7 @@
 //! Application state, per-output volume/mute memory, and `%APPDATA%\G6Renovation\state.json`.
 
 use crate::g6_hid::HidSnapshot;
+use crate::profiles::SoundProfile;
 use crate::protocol::OutputTarget;
 use crate::win_audio::AudioSnapshot;
 use serde::{Deserialize, Serialize};
@@ -109,13 +110,15 @@ pub fn default_state_path() -> PathBuf {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppStateSnapshot {
     pub hid: HidSnapshot,
     pub audio: AudioSnapshot,
     pub output_memory: PersistedState,
     pub sb_command_running: bool,
+    pub profiles: Vec<SoundProfile>,
+    pub active_profile_id: Option<String>,
 }
 
 #[cfg(test)]

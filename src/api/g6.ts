@@ -7,6 +7,11 @@ import type {
   CommandError,
   DacFilter,
   OutputTarget,
+  SbImportCandidate,
+  SbImportScanResult,
+  SbxEffect,
+  SmartVolumeMode,
+  SoundProfile,
   SpdifOutMode,
 } from "./types";
 
@@ -30,6 +35,210 @@ export function normalizeCommandError(err: unknown): CommandError {
   };
 }
 
+export const DEFAULT_BUILTIN_PROFILES: SoundProfile[] = [
+  {
+    id: "music",
+    name: "Музыка",
+    builtin: true,
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: {
+      surroundEnabled: false,
+      surroundLevel: 20,
+      crystalizerEnabled: true,
+      crystalizerLevel: 30,
+      bassEnabled: false,
+      bassLevel: 20,
+      bassXover: 80,
+      smartVolumeEnabled: false,
+      smartVolumeLevel: 0,
+      smartVolumeMode: "normal",
+      dialogPlusEnabled: false,
+      dialogPlusLevel: 0,
+    },
+    eq: {
+      enabled: true,
+      preamp: 0,
+      bands: [1, 0.5, 0, 0, 0, 0.5, 1, 1.5, 1, 0.5],
+    },
+  },
+  {
+    id: "gaming",
+    name: "Игры",
+    builtin: true,
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: {
+      surroundEnabled: true,
+      surroundLevel: 34,
+      crystalizerEnabled: true,
+      crystalizerLevel: 50,
+      bassEnabled: true,
+      bassLevel: 20,
+      bassXover: 80,
+      smartVolumeEnabled: true,
+      smartVolumeLevel: 15,
+      smartVolumeMode: "normal",
+      dialogPlusEnabled: true,
+      dialogPlusLevel: 40,
+    },
+    eq: {
+      enabled: true,
+      preamp: 0,
+      bands: [1, 0.5, 0, -1, 0, 1, 2, 3, 2, 1],
+    },
+  },
+  {
+    id: "movie",
+    name: "Кино",
+    builtin: true,
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: {
+      surroundEnabled: true,
+      surroundLevel: 65,
+      crystalizerEnabled: true,
+      crystalizerLevel: 50,
+      bassEnabled: true,
+      bassLevel: 35,
+      bassXover: 80,
+      smartVolumeEnabled: true,
+      smartVolumeLevel: 40,
+      smartVolumeMode: "night",
+      dialogPlusEnabled: true,
+      dialogPlusLevel: 70,
+    },
+    eq: {
+      enabled: true,
+      preamp: 0,
+      bands: [1.5, 1, 0.5, 0, 0, 0.5, 1.5, 1, 0.5, 0],
+    },
+  },
+];
+
+const MOCK_SB_IMPORTS: SbImportCandidate[] = [
+  {
+    id: "sbx:custom-user",
+    kind: "sbx_profile",
+    name: "Новый профиль",
+    isCustom: true,
+    sourcePath: "C:\\Users\\user\\AppData\\Local\\Creative\\...\\Product\\G6\\Profiles\\custom.json",
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: {
+      surroundEnabled: true,
+      surroundLevel: 45,
+      crystalizerEnabled: true,
+      crystalizerLevel: 35,
+      bassEnabled: true,
+      bassLevel: 25,
+      bassXover: 90,
+      smartVolumeEnabled: false,
+      smartVolumeLevel: 0,
+      smartVolumeMode: "normal",
+      dialogPlusEnabled: false,
+      dialogPlusLevel: 0,
+    },
+    eq: null,
+  },
+  {
+    id: "sbx:Music",
+    kind: "sbx_profile",
+    name: "Музыка",
+    isCustom: false,
+    sourcePath: "C:\\Users\\user\\AppData\\Local\\Creative\\...\\Product\\G6\\Profiles\\Music.json",
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: {
+      surroundEnabled: true,
+      surroundLevel: 50,
+      crystalizerEnabled: false,
+      crystalizerLevel: 50,
+      bassEnabled: false,
+      bassLevel: 50,
+      bassXover: 80,
+      smartVolumeEnabled: false,
+      smartVolumeLevel: 74,
+      smartVolumeMode: "normal",
+      dialogPlusEnabled: false,
+      dialogPlusLevel: 50,
+    },
+    eq: null,
+  },
+  {
+    id: "sbx:ApexLegend",
+    kind: "sbx_profile",
+    name: "Apex Legend",
+    isCustom: false,
+    sourcePath: "C:\\Users\\user\\AppData\\Local\\Creative\\...\\Product\\G6\\Profiles\\ApexLegend.json",
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: {
+      surroundEnabled: true,
+      surroundLevel: 20,
+      crystalizerEnabled: true,
+      crystalizerLevel: 30,
+      bassEnabled: false,
+      bassLevel: 50,
+      bassXover: 80,
+      smartVolumeEnabled: false,
+      smartVolumeLevel: 74,
+      smartVolumeMode: "normal",
+      dialogPlusEnabled: false,
+      dialogPlusLevel: 50,
+    },
+    eq: null,
+  },
+  {
+    id: "eq:Acoustic",
+    kind: "eq_preset",
+    name: "Acoustic",
+    isCustom: false,
+    sourcePath: "C:\\Users\\user\\AppData\\Local\\Creative\\...\\Product\\G6\\Presets\\EQ\\Acoustic.json",
+    sbxMaster: null,
+    scoutMode: null,
+    sbx: null,
+    eq: {
+      enabled: true,
+      preamp: 0,
+      bands: [0, 0, 2, 0, 0, 2.5, 2, 2, 2, 3],
+    },
+  },
+  {
+    id: "eq:FootstepEnhancer",
+    kind: "eq_preset",
+    name: "Footstep Enhancer",
+    isCustom: false,
+    sourcePath: "C:\\Users\\user\\AppData\\Local\\Creative\\...\\Product\\G6\\Presets\\EQ\\FootstepEnhancer.json",
+    sbxMaster: null,
+    scoutMode: null,
+    sbx: null,
+    eq: {
+      enabled: true,
+      preamp: 0,
+      bands: [-2, -1, 0, 1, 2, 3, 4, 3.5, 2, 1],
+    },
+  },
+];
+
+function clampDb(db: number): number {
+  if (!Number.isFinite(db)) return 0;
+  return Math.round(Math.max(-12, Math.min(12, db)) * 2) / 2;
+}
+
+function resolveImportName(existing: string[], desired: string): string {
+  const taken = new Set(existing.map((s) => s.trim().toLowerCase()));
+  const base = desired.trim() || "Profile";
+  if (!taken.has(base.toLowerCase())) return base;
+  const first = `${base} · Импорт`;
+  if (!taken.has(first.toLowerCase())) return first;
+  let n = 2;
+  while (taken.has(`${base} · Импорт ${n}`.toLowerCase())) {
+    n += 1;
+  }
+  return `${base} · Импорт ${n}`;
+}
+
 /** Realistic in-memory backend for Vite browser preview, Visual QA, and Vitest. */
 export class MockG6Backend {
   private state: AppStateSnapshot;
@@ -42,7 +251,10 @@ export class MockG6Backend {
         : new URLSearchParams();
     const sbConflict = params.get("sb_conflict") === "1";
     const directMode = params.get("direct") === "1";
+    const scoutMode = params.get("scout") === "1";
     const disconnected = params.get("disconnected") === "1";
+
+    const gaming = structuredClone(DEFAULT_BUILTIN_PROFILES[1]);
 
     this.state = {
       hid: {
@@ -54,7 +266,11 @@ export class MockG6Backend {
         spdifMode: "off",
         dacFilter: "fast_min",
         sbxActive: true,
-        scoutActive: false,
+        scoutActive: scoutMode,
+        dsp: {
+          sbx: gaming.sbx,
+          eq: gaming.eq,
+        },
       },
       audio: {
         endpointFound: !disconnected,
@@ -73,6 +289,8 @@ export class MockG6Backend {
         destroyOnClose: true,
       },
       sbCommandRunning: sbConflict,
+      profiles: structuredClone(DEFAULT_BUILTIN_PROFILES),
+      activeProfileId: "gaming",
       ...initial,
     };
   }
@@ -186,6 +404,166 @@ export class MockG6Backend {
     this.state.outputMemory.destroyOnClose = enabled;
     return this.emit();
   }
+
+  async setSbxMaster(enabled: boolean): Promise<AppStateSnapshot> {
+    this.state.hid.sbxActive = enabled;
+    this.state.activeProfileId = null;
+    return this.emit();
+  }
+
+  async setScoutMode(enabled: boolean): Promise<AppStateSnapshot> {
+    this.state.hid.scoutActive = enabled;
+    this.state.activeProfileId = null;
+    return this.emit();
+  }
+
+  async setSbxEffect(
+    effect: SbxEffect,
+    enabled?: boolean,
+    level?: number
+  ): Promise<AppStateSnapshot> {
+    const sbx = this.state.hid.dsp.sbx;
+    const clamped = level !== undefined ? Math.max(0, Math.min(100, Math.round(level))) : undefined;
+    if (effect === "surround") {
+      if (enabled !== undefined) sbx.surroundEnabled = enabled;
+      if (clamped !== undefined) sbx.surroundLevel = clamped;
+    } else if (effect === "crystalizer") {
+      if (enabled !== undefined) sbx.crystalizerEnabled = enabled;
+      if (clamped !== undefined) sbx.crystalizerLevel = clamped;
+    } else if (effect === "bass") {
+      if (enabled !== undefined) sbx.bassEnabled = enabled;
+      if (clamped !== undefined) sbx.bassLevel = clamped;
+    } else if (effect === "smart_volume") {
+      if (enabled !== undefined) sbx.smartVolumeEnabled = enabled;
+      if (clamped !== undefined) sbx.smartVolumeLevel = clamped;
+    } else if (effect === "dialog_plus") {
+      if (enabled !== undefined) sbx.dialogPlusEnabled = enabled;
+      if (clamped !== undefined) sbx.dialogPlusLevel = clamped;
+    }
+    this.state.activeProfileId = null;
+    return this.emit();
+  }
+
+  async setSmartVolumeMode(mode: SmartVolumeMode): Promise<AppStateSnapshot> {
+    this.state.hid.dsp.sbx.smartVolumeMode = mode;
+    this.state.activeProfileId = null;
+    return this.emit();
+  }
+
+  async setBassXover(hz: number): Promise<AppStateSnapshot> {
+    this.state.hid.dsp.sbx.bassXover = Math.max(10, Math.min(300, Math.round(hz)));
+    this.state.activeProfileId = null;
+    return this.emit();
+  }
+
+  async setEqEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    this.state.hid.dsp.eq.enabled = enabled;
+    this.state.activeProfileId = null;
+    return this.emit();
+  }
+
+  async setEqPreamp(db: number): Promise<AppStateSnapshot> {
+    this.state.hid.dsp.eq.preamp = clampDb(db);
+    this.state.activeProfileId = null;
+    return this.emit();
+  }
+
+  async setEqBand(bandIndex: number, db: number): Promise<AppStateSnapshot> {
+    if (bandIndex >= 0 && bandIndex < 10) {
+      this.state.hid.dsp.eq.bands[bandIndex] = clampDb(db);
+      this.state.activeProfileId = null;
+    }
+    return this.emit();
+  }
+
+  async resetEqFlat(): Promise<AppStateSnapshot> {
+    this.state.hid.dsp.eq.preamp = 0;
+    this.state.hid.dsp.eq.bands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    this.state.activeProfileId = null;
+    return this.emit();
+  }
+
+  async applyProfile(profileId: string): Promise<AppStateSnapshot> {
+    const prof = this.state.profiles.find((p) => p.id === profileId);
+    if (!prof) {
+      throw { code: "ERR_PROFILE_NOT_FOUND", message: "Profile not found" } satisfies CommandError;
+    }
+    // Preserves Direct Mode bypass silently without toggling Direct Mode off
+    this.state.activeProfileId = prof.id;
+    this.state.hid.sbxActive = prof.sbxMaster;
+    this.state.hid.scoutActive = prof.scoutMode;
+    this.state.hid.dsp = {
+      sbx: structuredClone(prof.sbx),
+      eq: structuredClone(prof.eq),
+    };
+    return this.emit();
+  }
+
+  async saveCustomProfile(name: string): Promise<AppStateSnapshot> {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      throw { code: "ERR_PROFILE_SAVE", message: "Profile name cannot be empty" } satisfies CommandError;
+    }
+    const id = `custom-${Date.now()}`;
+    this.state.profiles.push({
+      id,
+      name: trimmed,
+      builtin: false,
+      sbxMaster: this.state.hid.sbxActive,
+      scoutMode: this.state.hid.scoutActive,
+      sbx: structuredClone(this.state.hid.dsp.sbx),
+      eq: structuredClone(this.state.hid.dsp.eq),
+    });
+    this.state.activeProfileId = id;
+    return this.emit();
+  }
+
+  async deleteProfile(profileId: string): Promise<AppStateSnapshot> {
+    const idx = this.state.profiles.findIndex((p) => p.id === profileId && !p.builtin);
+    if (idx < 0) {
+      throw { code: "ERR_PROFILE_DELETE", message: "Cannot delete profile" } satisfies CommandError;
+    }
+    this.state.profiles.splice(idx, 1);
+    if (this.state.activeProfileId === profileId) {
+      this.state.activeProfileId = null;
+    }
+    return this.emit();
+  }
+
+  async scanSbCommandImports(_customDir?: string): Promise<SbImportScanResult> {
+    return {
+      sourceDir: "C:\\Users\\user\\AppData\\Local\\Creative\\4683F7F1\\Product\\G6",
+      items: structuredClone(MOCK_SB_IMPORTS),
+      skippedFiles: 0,
+    };
+  }
+
+  async importSbCommandItems(items: SbImportCandidate[]): Promise<AppStateSnapshot> {
+    for (const item of items) {
+      const existing = [
+        ...this.state.profiles.map((p) => p.name),
+        "Музыка",
+        "Music",
+        "Игры",
+        "Gaming",
+        "Кино",
+        "Movie",
+      ];
+      const finalName = resolveImportName(existing, item.name);
+      this.state.profiles.push({
+        id: `import-${this.state.profiles.length + 1}`,
+        name: finalName,
+        builtin: false,
+        sbxMaster: item.kind === "sbx_profile" ? (item.sbxMaster ?? true) : false,
+        scoutMode: item.kind === "sbx_profile" ? (item.scoutMode ?? false) : false,
+        sbx: item.sbx ? structuredClone(item.sbx) : structuredClone(DEFAULT_BUILTIN_PROFILES[0].sbx),
+        eq: item.eq
+          ? structuredClone(item.eq)
+          : { enabled: false, preamp: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+      });
+    }
+    return this.emit();
+  }
 }
 
 const mockBackend = new MockG6Backend();
@@ -239,6 +617,74 @@ export const g6Api = {
     return isTauriRuntime()
       ? invoke("set_destroy_on_close", { enabled })
       : mockBackend.setDestroyOnClose(enabled);
+  },
+  async setSbxMaster(enabled: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_sbx_master", { enabled })
+      : mockBackend.setSbxMaster(enabled);
+  },
+  async setScoutMode(enabled: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_scout_mode", { enabled })
+      : mockBackend.setScoutMode(enabled);
+  },
+  async setSbxEffect(
+    effect: SbxEffect,
+    enabled?: boolean,
+    level?: number
+  ): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_sbx_effect", { effect, enabled: enabled ?? null, level: level ?? null })
+      : mockBackend.setSbxEffect(effect, enabled, level);
+  },
+  async setSmartVolumeMode(mode: SmartVolumeMode): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_smart_volume_mode", { mode })
+      : mockBackend.setSmartVolumeMode(mode);
+  },
+  async setBassXover(hz: number): Promise<AppStateSnapshot> {
+    return isTauriRuntime() ? invoke("set_bass_xover", { hz }) : mockBackend.setBassXover(hz);
+  },
+  async setEqEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_eq_enabled", { enabled })
+      : mockBackend.setEqEnabled(enabled);
+  },
+  async setEqPreamp(db: number): Promise<AppStateSnapshot> {
+    return isTauriRuntime() ? invoke("set_eq_preamp", { db }) : mockBackend.setEqPreamp(db);
+  },
+  async setEqBand(bandIndex: number, db: number): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_eq_band", { bandIndex, db })
+      : mockBackend.setEqBand(bandIndex, db);
+  },
+  async resetEqFlat(): Promise<AppStateSnapshot> {
+    return isTauriRuntime() ? invoke("reset_eq_flat") : mockBackend.resetEqFlat();
+  },
+  async applyProfile(profileId: string): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("apply_profile", { profileId })
+      : mockBackend.applyProfile(profileId);
+  },
+  async saveCustomProfile(name: string): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("save_custom_profile", { name })
+      : mockBackend.saveCustomProfile(name);
+  },
+  async deleteProfile(profileId: string): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("delete_profile", { profileId })
+      : mockBackend.deleteProfile(profileId);
+  },
+  async scanSbCommandImports(customDir?: string): Promise<SbImportScanResult> {
+    return isTauriRuntime()
+      ? invoke("scan_sb_command_imports", { customDir: customDir ?? null })
+      : mockBackend.scanSbCommandImports(customDir);
+  },
+  async importSbCommandItems(items: SbImportCandidate[]): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("import_sb_command_items", { items })
+      : mockBackend.importSbCommandItems(items);
   },
   async subscribe(onChange: (snap: AppStateSnapshot) => void): Promise<() => void> {
     if (isTauriRuntime()) {
