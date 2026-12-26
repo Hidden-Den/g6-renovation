@@ -31,6 +31,7 @@ impl From<HidError> for CommandError {
             HidError::ResponseTimeout => "ERR_HID_TIMEOUT",
             HidError::WorkerClosed => "ERR_HID_WORKER",
             HidError::Transport(_) => "ERR_HID_IO",
+            HidError::InvalidParameter(_) => "ERR_INVALID_PARAM",
         };
         Self {
             code: code.to_string(),

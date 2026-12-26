@@ -1,11 +1,15 @@
 //! Dedicated G6 MI_04 HID worker with bidirectional listener and USB re-enumeration recovery.
 
 use crate::protocol::{
-    build_dac_filter_packets, build_dac_filter_read, build_device_flags_read,
-    build_direct_mode_packet, build_firmware_read, build_global_mode_read, build_output_packets,
-    build_output_read, build_spdif_direct_packet, decode_device_flags, parse_input_events,
-    DacFilter, InputEvent, OutputTarget, SpdifOutMode, G6_CONTROL_INTERFACE, G6_PID, G6_VID,
-    HID_REPORT_LEN,
+    all_playback_dsp_read_ids, build_dac_filter_packets, build_dac_filter_read,
+    build_device_flags_read, build_direct_mode_packet, build_dsp_read, build_dsp_write,
+    build_firmware_read, build_global_mode_packets, build_global_mode_read, build_output_packets,
+    build_output_read, build_spdif_direct_packet, clamp_bass_xover, clamp_eq_gain_db,
+    decode_device_flags, level_from_wire, parse_input_events, DacFilter, DspSnapshot, EqState,
+    InputEvent, OutputTarget, SbxEffect, SbxState, SmartVolumeMode, SpdifOutMode,
+    BASS_XOVER_ID, DSP_FAMILY_PLAYBACK, EQ_BAND_COUNT, EQ_FIRST_BAND_ID, EQ_LAST_BAND_ID,
+    EQ_PREAMP_ID, EQ_TOGGLE_ID, G6_CONTROL_INTERFACE, G6_PID, G6_VID, GLOBAL_MODE_SBX,
+    GLOBAL_MODE_SCOUT, HID_REPORT_LEN, SMART_VOL_MODE_ID,
 };
 use hidapi::{HidApi, HidDevice};
 use serde::{Deserialize, Serialize};
@@ -38,6 +42,8 @@ pub enum HidError {
     ResponseTimeout,
     #[error("G6 did not reconnect after USB re-enumeration")]
     ReenumerationTimeout,
+    #[error("Invalid DSP parameter: {0}")]
+    InvalidParameter(String),
 }
 
 /// Strictly select the G6 vendor-defined control interface (`VID 0x041E`, `PID 0x3256`, `MI_04`).
@@ -64,7 +70,7 @@ pub enum HidConnectionState {
     Disconnected,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct HidSnapshot {
     pub connection: HidConnectionState,
@@ -76,6 +82,7 @@ pub struct HidSnapshot {
     pub dac_filter: DacFilter,
     pub sbx_active: bool,
     pub scout_active: bool,
+    pub dsp: DspSnapshot,
 }
 
 pub trait G6HidDevice: Send {
@@ -144,8 +151,153 @@ impl HidOpener for RealHidOpener {
     }
 }
 
+fn apply_dsp_value(snapshot: &mut HidSnapshot, family: u8, id: u8, val: f32) -> bool {
+    if family != DSP_FAMILY_PLAYBACK || !val.is_finite() {
+        return false;
+    }
+
+    // Scout Mode (0x26:02) is firmware-exclusive: G6 temporarily pushes EQ=0 and Surround=0
+    // while Scout is active and restores them when Scout turns off. Never erase user values.
+    if snapshot.scout_active
+        && val < 0.5
+        && (id == EQ_TOGGLE_ID || id == SbxEffect::Surround.toggle_id())
+    {
+        return false;
+    }
+
+    let sbx = &mut snapshot.dsp.sbx;
+    let eq = &mut snapshot.dsp.eq;
+
+    match id {
+        0x00 => {
+            let next = val >= 0.5;
+            if sbx.surround_enabled != next {
+                sbx.surround_enabled = next;
+                return true;
+            }
+        }
+        0x01 => {
+            let next = level_from_wire(val);
+            if sbx.surround_level != next {
+                sbx.surround_level = next;
+                return true;
+            }
+        }
+        0x02 => {
+            let next = val >= 0.5;
+            if sbx.dialog_plus_enabled != next {
+                sbx.dialog_plus_enabled = next;
+                return true;
+            }
+        }
+        0x03 => {
+            let next = level_from_wire(val);
+            if sbx.dialog_plus_level != next {
+                sbx.dialog_plus_level = next;
+                return true;
+            }
+        }
+        0x04 => {
+            let next = val >= 0.5;
+            if sbx.smart_volume_enabled != next {
+                sbx.smart_volume_enabled = next;
+                return true;
+            }
+        }
+        0x05 => {
+            let next = level_from_wire(val);
+            if sbx.smart_volume_level != next {
+                sbx.smart_volume_level = next;
+                return true;
+            }
+        }
+        SMART_VOL_MODE_ID => {
+            let next = SmartVolumeMode::from_wire(val);
+            if sbx.smart_volume_mode != next {
+                sbx.smart_volume_mode = next;
+                return true;
+            }
+        }
+        0x07 => {
+            let next = val >= 0.5;
+            if sbx.crystalizer_enabled != next {
+                sbx.crystalizer_enabled = next;
+                return true;
+            }
+        }
+        0x08 => {
+            let next = level_from_wire(val);
+            if sbx.crystalizer_level != next {
+                sbx.crystalizer_level = next;
+                return true;
+            }
+        }
+        EQ_TOGGLE_ID => {
+            let next = val >= 0.5;
+            if eq.enabled != next {
+                eq.enabled = next;
+                return true;
+            }
+        }
+        EQ_PREAMP_ID => {
+            let next = clamp_eq_gain_db(val);
+            if (eq.preamp - next).abs() > 0.001 {
+                eq.preamp = next;
+                return true;
+            }
+        }
+        id if (EQ_FIRST_BAND_ID..=EQ_LAST_BAND_ID).contains(&id) => {
+            let idx = usize::from(id - EQ_FIRST_BAND_ID);
+            let next = clamp_eq_gain_db(val);
+            if (eq.bands[idx] - next).abs() > 0.001 {
+                eq.bands[idx] = next;
+                return true;
+            }
+        }
+        BASS_XOVER_ID => {
+            if val >= 0.0 {
+                let next = clamp_bass_xover(val.round() as u16);
+                if sbx.bass_xover != next {
+                    sbx.bass_xover = next;
+                    return true;
+                }
+            }
+        }
+        0x18 => {
+            let next = val >= 0.5;
+            if sbx.bass_enabled != next {
+                sbx.bass_enabled = next;
+                return true;
+            }
+        }
+        0x19 => {
+            let next = level_from_wire(val);
+            if sbx.bass_level != next {
+                sbx.bass_level = next;
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 pub fn apply_input_events(snapshot: &mut HidSnapshot, events: &[InputEvent]) -> bool {
     let mut changed = false;
+    let batch_enables_scout = events
+        .iter()
+        .any(|ev| matches!(ev, InputEvent::ScoutModeToggled(true)));
+
+    // Apply Scout status first so subsequent SBX/DSP events in the same frame respect firmware-exclusive state.
+    for ev in events {
+        if let InputEvent::ScoutModeToggled(v) = ev {
+            if snapshot.scout_active != *v {
+                snapshot.scout_active = *v;
+                changed = true;
+            }
+        }
+    }
+
     for ev in events {
         match ev {
             InputEvent::Firmware(fw) if snapshot.firmware.as_deref() != Some(fw.as_str()) => {
@@ -173,13 +325,19 @@ pub fn apply_input_events(snapshot: &mut HidSnapshot, events: &[InputEvent]) -> 
                 snapshot.dac_filter = *f;
                 changed = true;
             }
-            InputEvent::SbxModeToggled(v) if snapshot.sbx_active != *v => {
-                snapshot.sbx_active = *v;
-                changed = true;
+            InputEvent::SbxModeToggled(v) => {
+                // Firmware clears bit 0 in 0x26 when Scout Mode is active; keep user's SBX master state.
+                if !(batch_enables_scout || snapshot.scout_active) && snapshot.sbx_active != *v {
+                    snapshot.sbx_active = *v;
+                    changed = true;
+                }
             }
-            InputEvent::ScoutModeToggled(v) if snapshot.scout_active != *v => {
-                snapshot.scout_active = *v;
-                changed = true;
+            InputEvent::DspValues(vals) => {
+                for &(family, id, val) in vals {
+                    if apply_dsp_value(snapshot, family, id, val) {
+                        changed = true;
+                    }
+                }
             }
             _ => {}
         }
@@ -211,13 +369,61 @@ where
                     break;
                 }
             }
-            None => {}
+            None => {
+                if !require_match {
+                    break;
+                }
+            }
         }
     }
     if require_match && !matched {
         return Err(HidError::ResponseTimeout);
     }
     Ok(())
+}
+
+fn send_dsp_write(
+    dev: &dyn G6HidDevice,
+    id: u8,
+    value: f32,
+    snapshot: &mut HidSnapshot,
+) -> Result<(), HidError> {
+    let pkt = build_dsp_write(DSP_FAMILY_PLAYBACK, id, value);
+    send_and_wait(
+        dev,
+        &pkt,
+        snapshot,
+        220,
+        |ev| matches!(ev, InputEvent::DspValues(vals) if vals.iter().any(|&(f, p, _)| f == DSP_FAMILY_PLAYBACK && p == id)),
+        false,
+    )
+}
+
+pub fn query_dsp_state(dev: &dyn G6HidDevice, snapshot: &mut HidSnapshot) -> Result<(), HidError> {
+    for id in all_playback_dsp_read_ids() {
+        let pkt = build_dsp_read(DSP_FAMILY_PLAYBACK, id);
+        send_and_wait(
+            dev,
+            &pkt,
+            snapshot,
+            180,
+            |ev| matches!(ev, InputEvent::DspValues(vals) if vals.iter().any(|&(f, p, _)| f == DSP_FAMILY_PLAYBACK && p == id)),
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn drain_pending_reports(dev: &dyn G6HidDevice, snapshot: &mut HidSnapshot, max_reports: usize) {
+    for _ in 0..max_reports {
+        match dev.read_report(35) {
+            Ok(Some(buf)) => {
+                let evs = parse_input_events(&buf);
+                apply_input_events(snapshot, &evs);
+            }
+            _ => break,
+        }
+    }
 }
 
 pub fn query_baseline(dev: &dyn G6HidDevice, snapshot: &mut HidSnapshot) -> Result<(), HidError> {
@@ -262,6 +468,7 @@ pub fn query_baseline(dev: &dyn G6HidDevice, snapshot: &mut HidSnapshot) -> Resu
         |ev| matches!(ev, InputEvent::SbxModeToggled(_)),
         false,
     )?;
+    let _ = query_dsp_state(dev, snapshot);
     Ok(())
 }
 
@@ -329,6 +536,15 @@ where
             |ev| matches!(ev, InputEvent::DacFilterChanged(_)),
             false,
         );
+        let _ = send_and_wait(
+            reopened.as_ref(),
+            &build_global_mode_read(),
+            &mut probe_snap,
+            400,
+            |ev| matches!(ev, InputEvent::SbxModeToggled(_)),
+            false,
+        );
+        let _ = query_dsp_state(reopened.as_ref(), &mut probe_snap);
         *snapshot = probe_snap;
         snapshot.connection = HidConnectionState::Connected;
         *current_dev = Some(reopened);
@@ -346,6 +562,22 @@ pub enum G6Command {
     SetDirectMode(bool),
     SetDacFilter(DacFilter),
     SetSpdifMode(SpdifOutMode),
+    SetSbxMaster(bool),
+    SetScoutMode(bool),
+    SetSbxEffectEnabled(SbxEffect, bool),
+    SetSbxEffectLevel(SbxEffect, u8),
+    SetSmartVolumeMode(SmartVolumeMode),
+    SetBassXover(u16),
+    SetEqEnabled(bool),
+    SetEqPreamp(f32),
+    SetEqBand(usize, f32),
+    ResetEqFlat,
+    ApplyDspProfile {
+        sbx_master: bool,
+        scout_mode: bool,
+        sbx: SbxState,
+        eq: EqState,
+    },
 }
 
 struct WorkerRequest {
@@ -501,6 +733,17 @@ where
                 |ev| matches!(ev, InputEvent::OutputChanged(out) if *out == target),
                 true,
             )?;
+            // G6 pushes multi-block 5a 11 DSP profile when switching outputs; drain & sync.
+            drain_pending_reports(active.as_ref(), snapshot, 16);
+            let _ = send_and_wait(
+                active.as_ref(),
+                &build_global_mode_read(),
+                snapshot,
+                300,
+                |ev| matches!(ev, InputEvent::SbxModeToggled(_)),
+                false,
+            );
+            let _ = query_dsp_state(active.as_ref(), snapshot);
             on_change(snapshot.clone(), false);
             Ok(snapshot.clone())
         }
@@ -568,6 +811,202 @@ where
             );
             on_change(snapshot.clone(), false);
             res.map(|()| snapshot.clone())
+        }
+        G6Command::SetSbxMaster(enabled) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let pkts = build_global_mode_packets(GLOBAL_MODE_SBX, enabled);
+            active.write_report(&pkts[0])?;
+            let _ = send_and_wait(
+                active.as_ref(),
+                &pkts[1],
+                snapshot,
+                400,
+                |ev| matches!(ev, InputEvent::SbxModeToggled(_)),
+                false,
+            );
+            snapshot.sbx_active = enabled;
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetScoutMode(enabled) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let pkts = build_global_mode_packets(GLOBAL_MODE_SCOUT, enabled);
+            active.write_report(&pkts[0])?;
+            snapshot.scout_active = enabled;
+            let _ = send_and_wait(
+                active.as_ref(),
+                &pkts[1],
+                snapshot,
+                400,
+                |ev| matches!(ev, InputEvent::ScoutModeToggled(_)),
+                false,
+            );
+            drain_pending_reports(active.as_ref(), snapshot, 8);
+            if !enabled {
+                // Firmware restores EQ/Surround when Scout turns off; refresh DSP truth.
+                let _ = query_dsp_state(active.as_ref(), snapshot);
+            }
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetSbxEffectEnabled(effect, enabled) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            send_dsp_write(
+                active.as_ref(),
+                effect.toggle_id(),
+                if enabled { 1.0 } else { 0.0 },
+                snapshot,
+            )?;
+            snapshot.dsp.sbx.set_effect_enabled(effect, enabled);
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetSbxEffectLevel(effect, level) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let clamped = level.min(100);
+            send_dsp_write(
+                active.as_ref(),
+                effect.level_id(),
+                f32::from(clamped) / 100.0,
+                snapshot,
+            )?;
+            snapshot.dsp.sbx.set_effect_level(effect, clamped);
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetSmartVolumeMode(mode) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            send_dsp_write(active.as_ref(), SMART_VOL_MODE_ID, mode.to_wire(), snapshot)?;
+            snapshot.dsp.sbx.smart_volume_mode = mode;
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetBassXover(hz) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let clamped = clamp_bass_xover(hz);
+            send_dsp_write(active.as_ref(), BASS_XOVER_ID, f32::from(clamped), snapshot)?;
+            snapshot.dsp.sbx.bass_xover = clamped;
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetEqEnabled(enabled) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            send_dsp_write(
+                active.as_ref(),
+                EQ_TOGGLE_ID,
+                if enabled { 1.0 } else { 0.0 },
+                snapshot,
+            )?;
+            snapshot.dsp.eq.enabled = enabled;
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetEqPreamp(db) => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let clamped = clamp_eq_gain_db(db);
+            send_dsp_write(active.as_ref(), EQ_PREAMP_ID, clamped, snapshot)?;
+            snapshot.dsp.eq.preamp = clamped;
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::SetEqBand(index, db) => {
+            if index >= EQ_BAND_COUNT {
+                return Err(HidError::InvalidParameter(format!(
+                    "EQ band index {index} out of range"
+                )));
+            }
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let clamped = clamp_eq_gain_db(db);
+            let id = EQ_FIRST_BAND_ID + index as u8;
+            send_dsp_write(active.as_ref(), id, clamped, snapshot)?;
+            snapshot.dsp.eq.bands[index] = clamped;
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::ResetEqFlat => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            send_dsp_write(active.as_ref(), EQ_PREAMP_ID, 0.0, snapshot)?;
+            for i in 0..EQ_BAND_COUNT {
+                send_dsp_write(active.as_ref(), EQ_FIRST_BAND_ID + i as u8, 0.0, snapshot)?;
+            }
+            snapshot.dsp.eq.preamp = 0.0;
+            snapshot.dsp.eq.bands = [0.0; EQ_BAND_COUNT];
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
+        }
+        G6Command::ApplyDspProfile {
+            sbx_master,
+            scout_mode,
+            sbx,
+            eq,
+        } => {
+            let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            let norm_sbx = sbx.normalized();
+            let norm_eq = eq.normalized();
+
+            // If leaving Scout Mode, disable it first so EQ and Surround writes take effect cleanly.
+            if !scout_mode && snapshot.scout_active {
+                let off_pkts = build_global_mode_packets(GLOBAL_MODE_SCOUT, false);
+                active.write_report(&off_pkts[0])?;
+                snapshot.scout_active = false;
+                drain_pending_reports(active.as_ref(), snapshot, 4);
+            }
+
+            // Enable/disable SBX master and write all SBX sub-parameters without disabling EQ.
+            let sbx_pkts = build_global_mode_packets(GLOBAL_MODE_SBX, sbx_master);
+            active.write_report(&sbx_pkts[0])?;
+            for effect in SbxEffect::ALL {
+                send_dsp_write(
+                    active.as_ref(),
+                    effect.toggle_id(),
+                    if norm_sbx.effect_enabled(effect) { 1.0 } else { 0.0 },
+                    snapshot,
+                )?;
+                send_dsp_write(
+                    active.as_ref(),
+                    effect.level_id(),
+                    f32::from(norm_sbx.effect_level(effect)) / 100.0,
+                    snapshot,
+                )?;
+            }
+            send_dsp_write(
+                active.as_ref(),
+                SMART_VOL_MODE_ID,
+                norm_sbx.smart_volume_mode.to_wire(),
+                snapshot,
+            )?;
+            send_dsp_write(
+                active.as_ref(),
+                BASS_XOVER_ID,
+                f32::from(norm_sbx.bass_xover),
+                snapshot,
+            )?;
+
+            // Write 10-band EQ independently (coexists simultaneously with SBX on G6 fw 2.1.250903.1324).
+            send_dsp_write(
+                active.as_ref(),
+                EQ_TOGGLE_ID,
+                if norm_eq.enabled { 1.0 } else { 0.0 },
+                snapshot,
+            )?;
+            send_dsp_write(active.as_ref(), EQ_PREAMP_ID, norm_eq.preamp, snapshot)?;
+            for (i, &gain) in norm_eq.bands.iter().enumerate() {
+                send_dsp_write(active.as_ref(), EQ_FIRST_BAND_ID + i as u8, gain, snapshot)?;
+            }
+
+            // If target profile enables Scout Mode, engage it last so firmware caches user EQ/Surround behind it.
+            if scout_mode {
+                let on_pkts = build_global_mode_packets(GLOBAL_MODE_SCOUT, true);
+                active.write_report(&on_pkts[0])?;
+                drain_pending_reports(active.as_ref(), snapshot, 4);
+            }
+
+            snapshot.sbx_active = sbx_master;
+            snapshot.scout_active = scout_mode;
+            snapshot.dsp.sbx = norm_sbx;
+            snapshot.dsp.eq = norm_eq;
+            on_change(snapshot.clone(), false);
+            Ok(snapshot.clone())
         }
     }
 }
@@ -751,5 +1190,131 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, HidError::ControlInterfaceNotFound));
         assert_eq!(snap.connection, HidConnectionState::Disconnected);
+    }
+
+    #[test]
+    fn test_apply_input_events_parses_multiblock_dsp_and_preserves_user_state_in_scout_mode() {
+        let mut snap = HidSnapshot {
+            connection: HidConnectionState::Connected,
+            sbx_active: true,
+            ..Default::default()
+        };
+
+        // Multi-block 5a 11: Surround on=1.0, Surround lvl=0.40, EQ on=1.0, Preamp=1.5, Band0=3.0, SmartVolMode=2.0 (Night), BassXOver=100.0
+        let evs = vec![InputEvent::DspValues(vec![
+            (0x96, 0x00, 1.0),
+            (0x96, 0x01, 0.40),
+            (0x96, 0x06, 2.0),
+            (0x96, 0x09, 1.0),
+            (0x96, 0x0A, 1.5),
+            (0x96, 0x0B, 3.0),
+            (0x96, 0x17, 100.0),
+        ])];
+        assert!(apply_input_events(&mut snap, &evs));
+        assert!(snap.dsp.sbx.surround_enabled);
+        assert_eq!(snap.dsp.sbx.surround_level, 40);
+        assert_eq!(snap.dsp.sbx.smart_volume_mode, crate::protocol::SmartVolumeMode::Night);
+        assert!(snap.dsp.eq.enabled);
+        assert!((snap.dsp.eq.preamp - 1.5).abs() < 0.01);
+        assert!((snap.dsp.eq.bands[0] - 3.0).abs() < 0.01);
+        assert_eq!(snap.dsp.sbx.bass_xover, 100);
+
+        // Firmware enables Scout Mode (0x26 mask 0x02) and pushes 96:09=0.0 & 96:00=0.0
+        let scout_mask = parse_input_events(&[0x5A, 0x26, 0x0B, 0x08, 0xFF, 0xFF, 0x02]);
+        assert!(apply_input_events(&mut snap, &scout_mask));
+        assert!(snap.scout_active);
+        assert!(snap.sbx_active, "Scout override must preserve user sbx_active");
+
+        let scout_override = vec![InputEvent::DspValues(vec![
+            (0x96, 0x09, 0.0),
+            (0x96, 0x00, 0.0),
+        ])];
+        let _ = apply_input_events(&mut snap, &scout_override);
+        assert!(snap.dsp.eq.enabled, "Scout firmware override must not erase user EQ enabled");
+        assert!(
+            snap.dsp.sbx.surround_enabled,
+            "Scout firmware override must not erase user Surround enabled"
+        );
+    }
+
+    #[test]
+    fn test_apply_dsp_profile_enables_sbx_and_eq_simultaneously_without_opposing_disable() {
+        use std::sync::Arc;
+
+        struct RecordingDevice {
+            writes: Arc<Mutex<Vec<[u8; HID_REPORT_LEN]>>>,
+        }
+        impl G6HidDevice for RecordingDevice {
+            fn write_report(&self, data: &[u8; HID_REPORT_LEN]) -> Result<(), HidError> {
+                self.writes.lock().unwrap().push(*data);
+                Ok(())
+            }
+            fn read_report(&self, _timeout_ms: i32) -> Result<Option<Vec<u8>>, HidError> {
+                Ok(None)
+            }
+        }
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let rec = RecordingDevice {
+            writes: Arc::clone(&writes),
+        };
+        let mut dev: Option<Box<dyn G6HidDevice>> = Some(Box::new(rec));
+        let mut opener = MockOpener {
+            attempts: 0,
+            outcomes: VecDeque::new(),
+        };
+        let mut snap = HidSnapshot {
+            connection: HidConnectionState::Connected,
+            ..Default::default()
+        };
+
+        let mut sbx = crate::protocol::SbxState::default();
+        sbx.crystalizer_enabled = true;
+        sbx.crystalizer_level = 55;
+        let mut eq = crate::protocol::EqState::default();
+        eq.enabled = true;
+        eq.bands[0] = 2.5;
+
+        let res = handle_command(
+            &mut opener,
+            &mut dev,
+            &mut snap,
+            G6Command::ApplyDspProfile {
+                sbx_master: true,
+                scout_mode: false,
+                sbx: sbx.clone(),
+                eq: eq.clone(),
+            },
+            &|_, _| {},
+        )
+        .unwrap();
+
+        assert!(res.sbx_active);
+        assert!(!res.scout_active);
+        assert!(res.dsp.sbx.crystalizer_enabled);
+        assert_eq!(res.dsp.sbx.crystalizer_level, 55);
+        assert!(res.dsp.eq.enabled);
+        assert!((res.dsp.eq.bands[0] - 2.5).abs() < 0.01);
+
+        let sent = writes.lock().unwrap();
+        let sbx_on_pos = sent
+            .iter()
+            .position(|p| p[2] == 0x26 && p[5] == GLOBAL_MODE_SBX && p[7] == 0x01)
+            .expect("SBX master enable frame");
+        let eq_on_pos = sent
+            .iter()
+            .position(|p| {
+                p[2] == 0x12
+                    && p[5] == DSP_FAMILY_PLAYBACK
+                    && p[6] == EQ_TOGGLE_ID
+                    && f32::from_le_bytes([p[7], p[8], p[9], p[10]]) == 1.0
+            })
+            .expect("EQ enable frame");
+        assert!(
+            !sent[sbx_on_pos..eq_on_pos]
+                .iter()
+                .any(|p| p[2] == 0x26 && p[5] == GLOBAL_MODE_SBX && p[7] == 0x00),
+            "must never send opposing SBX disable before enabling EQ"
+        );
     }
 }

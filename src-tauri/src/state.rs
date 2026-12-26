@@ -109,7 +109,7 @@ pub fn default_state_path() -> PathBuf {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppStateSnapshot {
     pub hid: HidSnapshot,
