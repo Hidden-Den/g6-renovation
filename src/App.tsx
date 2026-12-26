@@ -1,0 +1,579 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { g6Api, normalizeCommandError } from "./api/g6";
+import type {
+  AppStateSnapshot,
+  AudioFormatPreset,
+  ChannelLayout,
+  CommandError,
+  DacFilter,
+  NavTab,
+  OutputTarget,
+  SpdifOutMode,
+} from "./api/types";
+import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
+import { ConflictBanner } from "./components/ConflictBanner";
+import { ErrorToast } from "./components/ErrorToast";
+import { Sidebar } from "./components/Sidebar";
+import { Titlebar } from "./components/Titlebar";
+import { detectInitialLocale, saveLocale, translate, type I18nKey, type Locale } from "./i18n";
+import { applyThemeMode, loadThemeMode, type ThemeMode } from "./lib/theme";
+import {
+  applyZoomValue,
+  readInitialZoom,
+  ZOOM_STEP_BUTTON,
+  ZOOM_STEP_WHEEL,
+} from "./lib/zoom";
+import { DeviceView } from "./views/DeviceView";
+import { OutputView } from "./views/OutputView";
+import { PlaceholderView } from "./views/PlaceholderView";
+import { SettingsView } from "./views/SettingsView";
+
+const SIDEBAR_STORAGE_KEY = "app_sidebar_width";
+const SIDEBAR_DEFAULT = 260;
+const SIDEBAR_MIN = 220;
+const SIDEBAR_MAX = 420;
+
+function clampSidebarWidth(w: number): number {
+  const maxAllowed =
+    typeof window !== "undefined"
+      ? Math.min(SIDEBAR_MAX, Math.floor(window.innerWidth * 0.45))
+      : SIDEBAR_MAX;
+  return Math.round(Math.min(Math.max(SIDEBAR_MIN, maxAllowed), Math.max(SIDEBAR_MIN, w)));
+}
+
+function readInitialSidebarWidth(): number {
+  try {
+    const raw = parseFloat(localStorage.getItem(SIDEBAR_STORAGE_KEY) || "");
+    if (Number.isFinite(raw)) return clampSidebarWidth(raw);
+  } catch {
+    // ignore storage errors
+  }
+  return SIDEBAR_DEFAULT;
+}
+
+function readInitialTab(): NavTab {
+  if (typeof window !== "undefined") {
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    if (
+      tab === "output" ||
+      tab === "sound" ||
+      tab === "mixer" ||
+      tab === "device" ||
+      tab === "auto" ||
+      tab === "settings"
+    ) {
+      return tab;
+    }
+  }
+  return "output";
+}
+
+const INITIAL_STATE: AppStateSnapshot = {
+  hid: {
+    connection: "disconnected",
+    firmware: null,
+    serial: null,
+    output: "headphones",
+    directMode: false,
+    spdifMode: "off",
+    dacFilter: "fast_min",
+    sbxActive: false,
+    scoutActive: false,
+  },
+  audio: {
+    endpointFound: false,
+    endpointName: null,
+    volume: 50,
+    muted: false,
+    format: "pcm24_48",
+    channelLayout: "stereo",
+    sampleRate: 48000,
+    bitsPerSample: 24,
+    channels: 2,
+  },
+  outputMemory: {
+    headphones: { volume: 30, muted: false },
+    speakers: { volume: 40, muted: false },
+    destroyOnClose: true,
+  },
+  sbCommandRunning: false,
+};
+
+export function App() {
+  const [locale, setLocaleState] = useState<Locale>(detectInitialLocale);
+  const [theme, setThemeState] = useState<ThemeMode>(loadThemeMode);
+  const [zoom, setZoomState] = useState<number>(readInitialZoom);
+  const [zoomToast, setZoomToast] = useState<number | null>(null);
+  const [activeTab, setActiveTab] = useState<NavTab>(readInitialTab);
+  const [state, setState] = useState<AppStateSnapshot>(
+    () => g6Api.getInitialStateSync() ?? INITIAL_STATE
+  );
+  const [busy, setBusy] = useState(false);
+  const [testingChannels, setTestingChannels] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [errorToast, setErrorToast] = useState<CommandError | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  // Resizable sidebar + cursor-tracking edge glow
+  const [sidebarWidth, setSidebarWidth] = useState<number>(readInitialSidebarWidth);
+  const [edgeActive, setEdgeActive] = useState(false);
+  const splitShellRef = useRef<HTMLDivElement>(null);
+  const dragStartRef = useRef<{ x: number; w: number } | null>(null);
+  const zoomToastTimerRef = useRef<number | null>(null);
+
+  const t = useCallback((key: I18nKey) => translate(locale, key), [locale]);
+
+  const setLocale = useCallback((next: Locale) => {
+    setLocaleState(next);
+    saveLocale(next);
+  }, []);
+
+  const setTheme = useCallback((next: ThemeMode) => {
+    setThemeState(next);
+    applyThemeMode(next, true);
+  }, []);
+
+  const updateZoom = useCallback((nextValue: number, showBadge = true) => {
+    const applied = applyZoomValue(nextValue, true);
+    setZoomState(applied);
+    if (showBadge) {
+      setZoomToast(Math.round(applied * 100));
+      if (zoomToastTimerRef.current !== null) {
+        window.clearTimeout(zoomToastTimerRef.current);
+      }
+      zoomToastTimerRef.current = window.setTimeout(() => setZoomToast(null), 1200);
+    }
+  }, []);
+
+  useEffect(() => {
+    saveLocale(locale);
+  }, [locale]);
+
+  useEffect(() => {
+    applyThemeMode(theme, false);
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const onChange = () => {
+      if (theme === "system") applyThemeMode("system", false);
+    };
+    mq?.addEventListener?.("change", onChange);
+    return () => mq?.removeEventListener?.("change", onChange);
+  }, [theme]);
+
+  useEffect(() => {
+    applyZoomValue(zoom, false);
+  }, [zoom]);
+
+  // Global keyboard shortcuts: zoom (Ctrl +/-/0) & Ctrl+K command palette
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.key === "k" || e.key === "K") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      } else if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        updateZoom(zoom + ZOOM_STEP_BUTTON);
+      } else if (e.key === "-") {
+        e.preventDefault();
+        updateZoom(zoom - ZOOM_STEP_BUTTON);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        updateZoom(1.0);
+      }
+    };
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        updateZoom(zoom + (e.deltaY < 0 ? ZOOM_STEP_WHEEL : -ZOOM_STEP_WHEEL));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("wheel", onWheel);
+    };
+  }, [zoom, updateZoom]);
+
+  // Keep sidebar clamped when window narrows
+  useEffect(() => {
+    const onResize = () => setSidebarWidth((w) => clampSidebarWidth(w));
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Hydrate initial state & subscribe to backend push events
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void g6Api
+      .getState()
+      .then((snap) => {
+        if (active) setState(snap);
+      })
+      .catch((err) => {
+        if (active) setErrorToast(normalizeCommandError(err));
+      });
+    void g6Api.subscribe((snap) => {
+      if (active) {
+        setState(snap);
+        if (!snap.sbCommandRunning) setBannerDismissed(false);
+      }
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const runAction = useCallback(async (fn: () => Promise<AppStateSnapshot>) => {
+    setBusy(true);
+    try {
+      const next = await fn();
+      setState(next);
+      setErrorToast(null);
+    } catch (err) {
+      setErrorToast(normalizeCommandError(err));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const handleSetOutput = useCallback(
+    (target: OutputTarget) => void runAction(() => g6Api.setOutput(target)),
+    [runAction]
+  );
+
+  const handleSetDirectMode = useCallback(
+    (enabled: boolean) => void runAction(() => g6Api.setDirectMode(enabled)),
+    [runAction]
+  );
+
+  const handleSetVolume = useCallback((volume: number) => {
+    void g6Api
+      .setVolume(volume)
+      .then((next) => setState(next))
+      .catch((err) => setErrorToast(normalizeCommandError(err)));
+  }, []);
+
+  const handleSetMute = useCallback((muted: boolean) => {
+    void g6Api
+      .setMute(muted)
+      .then((next) => setState(next))
+      .catch((err) => setErrorToast(normalizeCommandError(err)));
+  }, []);
+
+  const handleSetDacFilter = useCallback(
+    (filter: DacFilter) => void runAction(() => g6Api.setDacFilter(filter)),
+    [runAction]
+  );
+
+  const handleSetAudioFormat = useCallback(
+    (format: AudioFormatPreset) => void runAction(() => g6Api.setAudioFormat(format)),
+    [runAction]
+  );
+
+  const handleSetChannelLayout = useCallback(
+    (layout: ChannelLayout) => void runAction(() => g6Api.setChannelLayout(layout)),
+    [runAction]
+  );
+
+  const handleSetSpdifMode = useCallback(
+    (mode: SpdifOutMode) => void runAction(() => g6Api.setSpdifMode(mode)),
+    [runAction]
+  );
+
+  const handlePlayChannelTest = useCallback(() => {
+    setTestingChannels(true);
+    void g6Api
+      .playChannelTest()
+      .catch((err) => setErrorToast(normalizeCommandError(err)))
+      .finally(() => setTestingChannels(false));
+  }, []);
+
+  const handleSetDestroyOnClose = useCallback(
+    (enabled: boolean) => void runAction(() => g6Api.setDestroyOnClose(enabled)),
+    [runAction]
+  );
+
+  const handleRefresh = useCallback(() => {
+    setBannerDismissed(false);
+    void runAction(() => g6Api.refreshState());
+  }, [runAction]);
+
+  // Split resizer handlers
+  const setGlowY = (clientY: number) => {
+    const shell = splitShellRef.current;
+    if (!shell) return;
+    const rect = shell.getBoundingClientRect();
+    shell.style.setProperty("--edge-glow-y", `${clientY - rect.top}px`);
+  };
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    dragStartRef.current = { x: e.clientX, w: sidebarWidth };
+    document.body.style.userSelect = "none";
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setEdgeActive(true);
+    setGlowY(e.clientY);
+  };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    setGlowY(e.clientY);
+    if (dragStartRef.current) {
+      const next = clampSidebarWidth(dragStartRef.current.w + (e.clientX - dragStartRef.current.x));
+      setSidebarWidth(next);
+    }
+  };
+
+  const handleResizePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragStartRef.current) return;
+    const next = clampSidebarWidth(dragStartRef.current.w + (e.clientX - dragStartRef.current.x));
+    setSidebarWidth(next);
+    try {
+      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage errors
+    }
+    dragStartRef.current = null;
+    document.body.style.userSelect = "";
+    if (!e.currentTarget.matches(":hover")) {
+      setEdgeActive(false);
+    }
+  };
+
+  const handleResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const step = e.shiftKey ? 24 : 12;
+    const next = clampSidebarWidth(sidebarWidth + (e.key === "ArrowRight" ? step : -step));
+    setSidebarWidth(next);
+    try {
+      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  const paletteActions: PaletteAction[] = useMemo(
+    () => [
+      { id: "tab-output", label: t("nav.output"), run: () => setActiveTab("output") },
+      { id: "tab-sound", label: t("nav.sound"), run: () => setActiveTab("sound") },
+      { id: "tab-mixer", label: t("nav.mixer"), run: () => setActiveTab("mixer") },
+      { id: "tab-device", label: t("nav.device"), run: () => setActiveTab("device") },
+      { id: "tab-auto", label: t("nav.auto"), run: () => setActiveTab("auto") },
+      { id: "tab-settings", label: t("nav.settings"), run: () => setActiveTab("settings") },
+      {
+        id: "act-output",
+        label: t("palette.switchOutput"),
+        run: () =>
+          handleSetOutput(state.hid.output === "headphones" ? "speakers" : "headphones"),
+      },
+      {
+        id: "act-direct",
+        label: t("palette.toggleDirect"),
+        run: () => handleSetDirectMode(!state.hid.directMode),
+      },
+      {
+        id: "act-mute",
+        label: t("palette.toggleMute"),
+        run: () => handleSetMute(!state.audio.muted),
+      },
+      {
+        id: "act-theme",
+        label: t("palette.toggleTheme"),
+        run: () => setTheme(theme === "dark" ? "light" : "dark"),
+      },
+      {
+        id: "act-lang",
+        label: t("palette.toggleLanguage"),
+        run: () => setLocale(locale === "ru" ? "en" : "ru"),
+      },
+    ],
+    [
+      t,
+      state.hid.output,
+      state.hid.directMode,
+      state.audio.muted,
+      theme,
+      locale,
+      handleSetOutput,
+      handleSetDirectMode,
+      handleSetMute,
+      setTheme,
+      setLocale,
+    ]
+  );
+
+  const zoomPct = Math.round(zoom * 100);
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-window text-ink overflow-hidden">
+      <Titlebar
+        t={t}
+        zoomPct={zoomPct}
+        onResetZoom={() => updateZoom(1.0)}
+        onOpenPalette={() => setPaletteOpen(true)}
+      />
+
+      <div className="flex flex-1 min-h-0 p-2 pl-0 gap-0">
+        <Sidebar
+          t={t}
+          width={sidebarWidth}
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+          state={state}
+          busy={busy}
+          onSetOutput={handleSetOutput}
+          onSetDirectMode={handleSetDirectMode}
+          onSetVolume={handleSetVolume}
+          onSetMute={handleSetMute}
+        />
+
+        <div
+          ref={splitShellRef}
+          className="split-panel-shell"
+          data-edge-active={edgeActive ? "true" : "false"}
+        >
+          <main className="split-panel">
+            <div className="g6-scroll flex-1 min-h-0 overflow-y-auto px-5 py-4 flex flex-col gap-4">
+              {state.sbCommandRunning && !bannerDismissed && (
+                <ConflictBanner
+                  t={t}
+                  onRecheck={handleRefresh}
+                  onDismiss={() => setBannerDismissed(true)}
+                />
+              )}
+
+              {activeTab === "output" && (
+                <OutputView
+                  t={t}
+                  state={state}
+                  busy={busy}
+                  testingChannels={testingChannels}
+                  onSetDacFilter={handleSetDacFilter}
+                  onSetAudioFormat={handleSetAudioFormat}
+                  onSetChannelLayout={handleSetChannelLayout}
+                  onPlayChannelTest={handlePlayChannelTest}
+                  onSetSpdifMode={handleSetSpdifMode}
+                />
+              )}
+
+              {activeTab === "sound" && (
+                <PlaceholderView
+                  t={t}
+                  titleKey="sound.title"
+                  subtitleKey="sound.subtitle"
+                  cardTitleKey="sound.comingSoonTitle"
+                  cardDescKey="sound.comingSoonDesc"
+                  badgeKey="common.badgeM2"
+                  showDirectBanner={state.hid.directMode}
+                />
+              )}
+
+              {activeTab === "mixer" && (
+                <PlaceholderView
+                  t={t}
+                  titleKey="mixer.title"
+                  subtitleKey="mixer.subtitle"
+                  cardTitleKey="mixer.comingSoonTitle"
+                  cardDescKey="mixer.comingSoonDesc"
+                  badgeKey="common.badgeM3"
+                />
+              )}
+
+              {activeTab === "device" && (
+                <DeviceView t={t} state={state} busy={busy} onRefresh={handleRefresh} />
+              )}
+
+              {activeTab === "auto" && (
+                <PlaceholderView
+                  t={t}
+                  titleKey="auto.title"
+                  subtitleKey="auto.subtitle"
+                  cardTitleKey="auto.comingSoonTitle"
+                  cardDescKey="auto.comingSoonDesc"
+                  badgeKey="common.badgeM3"
+                />
+              )}
+
+              {activeTab === "settings" && (
+                <SettingsView
+                  t={t}
+                  theme={theme}
+                  onSetTheme={setTheme}
+                  locale={locale}
+                  onSetLocale={setLocale}
+                  zoom={zoom}
+                  onZoomIn={() => updateZoom(zoom + ZOOM_STEP_BUTTON)}
+                  onZoomOut={() => updateZoom(zoom - ZOOM_STEP_BUTTON)}
+                  onZoomReset={() => updateZoom(1.0)}
+                  destroyOnClose={state.outputMemory.destroyOnClose}
+                  onSetDestroyOnClose={handleSetDestroyOnClose}
+                />
+              )}
+            </div>
+          </main>
+
+          <div className="split-edge-glow" aria-hidden="true">
+            <div className="split-edge-glow-beam" />
+          </div>
+
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t("dock.resizeSidebar")}
+            aria-valuemin={SIDEBAR_MIN}
+            aria-valuemax={SIDEBAR_MAX}
+            aria-valuenow={sidebarWidth}
+            tabIndex={0}
+            onPointerEnter={(e) => {
+              setGlowY(e.clientY);
+              setEdgeActive(true);
+            }}
+            onPointerMove={handleResizePointerMove}
+            onPointerLeave={() => {
+              if (!dragStartRef.current) setEdgeActive(false);
+            }}
+            onPointerDown={handleResizePointerDown}
+            onPointerUp={handleResizePointerEnd}
+            onPointerCancel={handleResizePointerEnd}
+            onDoubleClick={() => {
+              setSidebarWidth(SIDEBAR_DEFAULT);
+              try {
+                localStorage.setItem(SIDEBAR_STORAGE_KEY, String(SIDEBAR_DEFAULT));
+              } catch {
+                // ignore
+              }
+            }}
+            onKeyDown={handleResizeKeyDown}
+            className="split-resize-handle"
+          />
+        </div>
+      </div>
+
+      {zoomToast !== null && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-2.5 py-1 rounded-md bg-ink text-panel text-[0.75rem] font-medium tabular-nums animate-surface-enter pointer-events-none"
+        >
+          {zoomPct}%
+        </div>
+      )}
+
+      {errorToast && (
+        <ErrorToast t={t} error={errorToast} onDismiss={() => setErrorToast(null)} />
+      )}
+
+      <CommandPalette
+        t={t}
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        actions={paletteActions}
+      />
+    </div>
+  );
+}
