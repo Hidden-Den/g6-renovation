@@ -359,9 +359,11 @@ pub struct G6WorkerHandle {
 }
 
 impl G6WorkerHandle {
+    /// Spawn the blocking HID worker thread. `on_change(snapshot, is_unsolicited)` is called on
+    /// every state change, with `is_unsolicited = true` only for spontaneous incoming HID reports.
     pub fn spawn<F>(on_change: F) -> Self
     where
-        F: Fn(HidSnapshot) + Send + 'static,
+        F: Fn(HidSnapshot, bool) + Send + 'static,
     {
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let _ = thread::Builder::new()
@@ -401,11 +403,11 @@ fn try_connect(opener: &mut dyn HidOpener, snapshot: &mut HidSnapshot) -> Option
 
 fn run_worker<F>(mut opener: Box<dyn HidOpener>, rx: Receiver<WorkerRequest>, on_change: F)
 where
-    F: Fn(HidSnapshot) + Send + 'static,
+    F: Fn(HidSnapshot, bool) + Send + 'static,
 {
     let mut snapshot = HidSnapshot::default();
     let mut dev = try_connect(opener.as_mut(), &mut snapshot);
-    on_change(snapshot.clone());
+    on_change(snapshot.clone(), false);
     let mut last_reconnect_attempt = Instant::now();
 
     loop {
@@ -426,7 +428,7 @@ where
                 Ok(Some(buf)) => {
                     let evs = parse_input_events(&buf);
                     if apply_input_events(&mut snapshot, &evs) {
-                        on_change(snapshot.clone());
+                        on_change(snapshot.clone(), true);
                     }
                 }
                 Ok(None) => {}
@@ -434,7 +436,7 @@ where
                     dev = None;
                     snapshot.connection = HidConnectionState::Disconnected;
                     last_reconnect_attempt = Instant::now();
-                    on_change(snapshot.clone());
+                    on_change(snapshot.clone(), false);
                 }
             }
         } else {
@@ -442,7 +444,7 @@ where
                 last_reconnect_attempt = Instant::now();
                 dev = try_connect(opener.as_mut(), &mut snapshot);
                 if dev.is_some() {
-                    on_change(snapshot.clone());
+                    on_change(snapshot.clone(), false);
                 }
             }
             match rx.recv_timeout(Duration::from_millis(120)) {
@@ -471,7 +473,7 @@ fn handle_command<F>(
     on_change: &F,
 ) -> Result<HidSnapshot, HidError>
 where
-    F: Fn(HidSnapshot),
+    F: Fn(HidSnapshot, bool),
 {
     match cmd {
         G6Command::GetSnapshot => Ok(snapshot.clone()),
@@ -484,7 +486,7 @@ where
                     snapshot.connection = HidConnectionState::Disconnected;
                 }
             }
-            on_change(snapshot.clone());
+            on_change(snapshot.clone(), false);
             Ok(snapshot.clone())
         }
         G6Command::SetOutput(target) => {
@@ -499,7 +501,7 @@ where
                 |ev| matches!(ev, InputEvent::OutputChanged(out) if *out == target),
                 true,
             )?;
-            on_change(snapshot.clone());
+            on_change(snapshot.clone(), false);
             Ok(snapshot.clone())
         }
         G6Command::SetDirectMode(enabled) => {
@@ -510,7 +512,7 @@ where
                 return Ok(snapshot.clone());
             }
             snapshot.connection = HidConnectionState::Reconnecting;
-            on_change(snapshot.clone());
+            on_change(snapshot.clone(), false);
             let pkt = build_direct_mode_packet(enabled);
             let res = write_flag_with_reenum(
                 opener,
@@ -521,7 +523,7 @@ where
                 10,
                 |snap| snap.direct_mode == enabled,
             );
-            on_change(snapshot.clone());
+            on_change(snapshot.clone(), false);
             res.map(|()| snapshot.clone())
         }
         G6Command::SetDacFilter(filter) => {
@@ -539,7 +541,7 @@ where
                 |ev| matches!(ev, InputEvent::DacFilterChanged(f) if *f == filter),
                 true,
             )?;
-            on_change(snapshot.clone());
+            on_change(snapshot.clone(), false);
             Ok(snapshot.clone())
         }
         G6Command::SetSpdifMode(mode) => {
@@ -553,7 +555,7 @@ where
                 return Ok(snapshot.clone());
             }
             snapshot.connection = HidConnectionState::Reconnecting;
-            on_change(snapshot.clone());
+            on_change(snapshot.clone(), false);
             let pkt = build_spdif_direct_packet(mode == SpdifOutMode::Direct);
             let res = write_flag_with_reenum(
                 opener,
@@ -564,7 +566,7 @@ where
                 10,
                 |snap| snap.spdif_mode == mode,
             );
-            on_change(snapshot.clone());
+            on_change(snapshot.clone(), false);
             res.map(|()| snapshot.clone())
         }
     }
@@ -744,7 +746,7 @@ mod tests {
             &mut dev,
             &mut snap,
             G6Command::SetDirectMode(true),
-            &|_| {},
+            &|_, _| {},
         )
         .unwrap_err();
         assert!(matches!(err, HidError::ControlInterfaceNotFound));

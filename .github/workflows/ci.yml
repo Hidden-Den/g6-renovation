@@ -52,26 +52,38 @@ jobs:
     timeout-minutes: 20
     env:
       RUSTFLAGS: -D warnings
+      RUSTUP_HOME: C:\ci-cache\rustup
+      CARGO_HOME: C:\ci-cache\cargo
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           fetch-depth: 1
 
-      - name: Prepare local cargo cache and dist placeholder
+      - name: Ensure local Rust toolchain, cache, and dist placeholder
         shell: pwsh
         run: |
-          $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
-          if (Test-Path $cargoBin) {
-            Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
-          }
-          $rustupHome = Join-Path $env:USERPROFILE ".rustup"
-          if ((Test-Path $rustupHome) -and -not $env:RUSTUP_HOME) {
-            Add-Content -Path $env:GITHUB_ENV -Value "RUSTUP_HOME=$rustupHome"
-          }
-          New-Item -ItemType Directory -Force -Path $env:CARGO_HOME | Out-Null
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:CARGO_HOME, $env:RUSTUP_HOME, dist | Out-Null
           Set-Content -Path dist\index.html -Value "<!doctype html><html><body></body></html>"
+
+          $cargoBin = Join-Path $env:CARGO_HOME "bin"
+          $cargoExe = Join-Path $cargoBin "cargo.exe"
+          $mutex = [System.Threading.Mutex]::new($false, "Local\HiddenDenCiRustup")
+          try {
+            [void]$mutex.WaitOne()
+            if (!(Test-Path $cargoExe)) {
+              $installer = Join-Path $env:RUNNER_TEMP "rustup-init.exe"
+              curl.exe -fsSL --retry 3 --max-time 120 -o $installer https://win.rustup.rs/x86_64
+              if ($LASTEXITCODE -ne 0) { throw "Failed to download rustup-init.exe" }
+              & $installer -y --no-modify-path --profile minimal --default-toolchain 1.100.1
+              if ($LASTEXITCODE -ne 0) { throw "rustup-init failed with exit code $LASTEXITCODE" }
+              Remove-Item -Force -ErrorAction SilentlyContinue $installer
+            }
+          } finally {
+            $mutex.ReleaseMutex()
+            $mutex.Dispose()
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
 
       - name: Check Rust builds cleanly without warnings
         shell: pwsh

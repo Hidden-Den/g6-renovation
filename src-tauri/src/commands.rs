@@ -73,11 +73,13 @@ pub enum ExternalOutputAction {
 
 /// Apply an incoming `HidSnapshot` to `AppStateSnapshot`:
 /// - On initial connect (`prev != Connected` -> `Connected`), sync live audio into the confirmed output's memory.
-/// - On an external output switch (`prev == Connected` && `prev_output != new_output`), save the live audio
-///   into `prev_output`'s memory and return the remembered volume/mute for `new_output` to apply.
+/// - On an unsolicited external output switch (`is_unsolicited && prev == Connected && prev_output != new_output`),
+///   save the live audio into `prev_output`'s memory and return the remembered volume/mute for `new_output` to apply.
+///   Command-originated output switches (`is_unsolicited == false`) are reconciled exclusively by `switch_output_inner`.
 pub fn reconcile_hid_update(
     state: &mut AppStateSnapshot,
     next_hid: HidSnapshot,
+    is_unsolicited: bool,
 ) -> ExternalOutputAction {
     let prev_conn = state.hid.connection;
     let prev_output = state.hid.output;
@@ -93,7 +95,7 @@ pub fn reconcile_hid_update(
         return ExternalOutputAction::None;
     }
 
-    if prev_output != state.hid.output {
+    if is_unsolicited && prev_output != state.hid.output {
         let target_mem =
             state
                 .output_memory
@@ -110,7 +112,7 @@ pub struct BackendState {
     pub hid: G6WorkerHandle,
     pub snapshot: Arc<Mutex<AppStateSnapshot>>,
     pub state_path: PathBuf,
-    pub audio_write_lock: Mutex<()>,
+    pub audio_write_lock: Arc<Mutex<()>>,
     pub volume_seq: AtomicU64,
 }
 
@@ -124,20 +126,21 @@ impl BackendState {
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
     }
 
-    pub fn update_hid_snapshot(&self, hid: HidSnapshot, app: &AppHandle) {
+    pub fn update_hid_snapshot(&self, hid: HidSnapshot, is_unsolicited: bool, app: &AppHandle) {
         let action = {
             let mut guard = self.snapshot.lock().unwrap();
-            let act = reconcile_hid_update(&mut guard, hid);
+            let act = reconcile_hid_update(&mut guard, hid, is_unsolicited);
             if matches!(act, ExternalOutputAction::ApplyRemembered(_)) {
                 let _ = guard.output_memory.save(&self.state_path);
             }
             act
         };
         if let ExternalOutputAction::ApplyRemembered(mem) = action {
-            // Apply target output's remembered volume on a blocking thread so the HID listener never blocks on COM.
+            let lock = Arc::clone(&self.audio_write_lock);
             let _ = std::thread::Builder::new()
                 .name("g6-ext-vol".into())
                 .spawn(move || {
+                    let _g = lock.lock().unwrap();
                     let _ = set_volume_and_mute(Some(mem.volume), Some(mem.muted));
                 });
         }
@@ -578,12 +581,29 @@ mod tests {
                 output: OutputTarget::Speakers,
                 ..Default::default()
             },
+            false,
         );
         assert_eq!(act1, ExternalOutputAction::None);
         assert_eq!(app.output_memory.speakers.volume, 80);
         assert_eq!(app.output_memory.headphones.volume, 25);
 
-        // 2. External switch to Headphones -> saves 80 in Speakers, returns remembered 25 for Headphones
+        // 2. Command-originated switch (is_unsolicited = false) does NOT double-swap memory
+        let act_cmd = reconcile_hid_update(
+            &mut app,
+            HidSnapshot {
+                connection: HidConnectionState::Connected,
+                output: OutputTarget::Headphones,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(act_cmd, ExternalOutputAction::None);
+        assert_eq!(app.audio.volume, 80);
+
+        // Restore to Speakers before testing unsolicited external switch
+        app.hid.output = OutputTarget::Speakers;
+
+        // 3. Unsolicited external switch to Headphones -> saves 80 in Speakers, returns remembered 25 for Headphones
         let act2 = reconcile_hid_update(
             &mut app,
             HidSnapshot {
@@ -591,6 +611,7 @@ mod tests {
                 output: OutputTarget::Headphones,
                 ..Default::default()
             },
+            true,
         );
         assert_eq!(
             act2,

@@ -36,9 +36,9 @@ pub fn run() {
             let backend_slot: Arc<Mutex<Option<Arc<BackendState>>>> = Arc::new(Mutex::new(None));
             let backend_slot_cb = Arc::clone(&backend_slot);
 
-            let hid = G6WorkerHandle::spawn(move |hid_snap| {
+            let hid = G6WorkerHandle::spawn(move |hid_snap, is_unsolicited| {
                 if let Some(backend) = backend_slot_cb.lock().unwrap().as_ref() {
-                    backend.update_hid_snapshot(hid_snap, &app_handle_hid);
+                    backend.update_hid_snapshot(hid_snap, is_unsolicited, &app_handle_hid);
                 }
             });
 
@@ -46,7 +46,7 @@ pub fn run() {
                 hid,
                 snapshot,
                 state_path,
-                audio_write_lock: Mutex::new(()),
+                audio_write_lock: Arc::new(Mutex::new(())),
                 volume_seq: AtomicU64::new(0),
             });
             *backend_slot.lock().unwrap() = Some(Arc::clone(&backend));
