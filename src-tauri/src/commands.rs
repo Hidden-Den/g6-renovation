@@ -147,7 +147,17 @@ impl BackendState {
         self.emit_state(app);
     }
 
-    pub fn refresh_audio_and_conflicts(&self) {
+    /// Refresh Windows audio snapshot and SB Command status, serialized with `audio_write_lock`.
+    /// When `blocking` is `false` (periodic poller), skips the tick if an output/volume write is active.
+    pub fn refresh_audio_and_conflicts(&self, blocking: bool) -> bool {
+        let _guard = if blocking {
+            self.audio_write_lock.lock().unwrap()
+        } else {
+            let Ok(g) = self.audio_write_lock.try_lock() else {
+                return false;
+            };
+            g
+        };
         let audio = read_audio_snapshot().unwrap_or_default();
         let sb_running = is_sb_command_running();
         let mut guard = self.snapshot.lock().unwrap();
@@ -161,6 +171,7 @@ impl BackendState {
                 OutputVolumeMemory::clamped(audio.volume, audio.muted),
             );
         }
+        true
     }
 
     pub fn destroy_on_close_enabled(&self) -> bool {
@@ -268,7 +279,7 @@ pub fn initial_persisted_state() -> (PathBuf, PersistedState) {
 pub async fn get_app_state(state: State<'_, Arc<BackendState>>) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        st.refresh_audio_and_conflicts();
+        st.refresh_audio_and_conflicts(true);
         st.snapshot()
     })
     .await

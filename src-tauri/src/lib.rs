@@ -36,20 +36,25 @@ pub fn run() {
             let backend_slot: Arc<Mutex<Option<Arc<BackendState>>>> = Arc::new(Mutex::new(None));
             let backend_slot_cb = Arc::clone(&backend_slot);
 
-            let hid = G6WorkerHandle::spawn(move |hid_snap, is_unsolicited| {
-                if let Some(backend) = backend_slot_cb.lock().unwrap().as_ref() {
-                    backend.update_hid_snapshot(hid_snap, is_unsolicited, &app_handle_hid);
-                }
-            });
+            // Hold backend_slot across spawn + assignment so early initial HID callbacks never drop.
+            let backend = {
+                let mut slot_guard = backend_slot.lock().unwrap();
+                let hid = G6WorkerHandle::spawn(move |hid_snap, is_unsolicited| {
+                    if let Some(backend) = backend_slot_cb.lock().unwrap().as_ref() {
+                        backend.update_hid_snapshot(hid_snap, is_unsolicited, &app_handle_hid);
+                    }
+                });
 
-            let backend = Arc::new(BackendState {
-                hid,
-                snapshot,
-                state_path,
-                audio_write_lock: Arc::new(Mutex::new(())),
-                volume_seq: AtomicU64::new(0),
-            });
-            *backend_slot.lock().unwrap() = Some(Arc::clone(&backend));
+                let backend = Arc::new(BackendState {
+                    hid,
+                    snapshot,
+                    state_path,
+                    audio_write_lock: Arc::new(Mutex::new(())),
+                    volume_seq: AtomicU64::new(0),
+                });
+                *slot_guard = Some(Arc::clone(&backend));
+                backend
+            };
             app.manage(Arc::clone(&backend));
 
             setup_tray(app)?;
@@ -62,7 +67,9 @@ pub fn run() {
                 .spawn(move || loop {
                     std::thread::sleep(Duration::from_secs(3));
                     let prev = poll_backend.snapshot();
-                    poll_backend.refresh_audio_and_conflicts();
+                    if !poll_backend.refresh_audio_and_conflicts(false) {
+                        continue;
+                    }
                     let next = poll_backend.snapshot();
                     if prev.audio != next.audio || prev.sb_command_running != next.sb_command_running {
                         poll_backend.emit_state(&poll_app);

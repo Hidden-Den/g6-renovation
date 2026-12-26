@@ -168,7 +168,7 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
-      if (e.key === "k" || e.key === "K") {
+      if (e.code === "KeyK" || e.key === "k" || e.key === "K") {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
       } else if (e.key === "=" || e.key === "+") {

@@ -123,6 +123,10 @@ pub fn classify_policy_hresult(hresult: i32) -> PolicyErrorKind {
     }
 }
 
+pub fn should_mute_before_volume(muted: Option<bool>) -> bool {
+    matches!(muted, Some(true))
+}
+
 static TEST_TONE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct TestToneGuard;
@@ -410,14 +414,26 @@ mod platform {
             let vol: IAudioEndpointVolume = dev
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| AudioError::Com(e.to_string()))?;
-            if let Some(pct) = volume_pct {
-                let scalar = f32::from(pct.min(100)) / 100.0;
-                vol.SetMasterVolumeLevelScalar(scalar, ptr::null())
+            // Mute BEFORE changing volume when muting to avoid a momentary loud spike;
+            // adjust volume BEFORE unmuting when unmuting for the same reason.
+            if should_mute_before_volume(muted) {
+                vol.SetMute(true, ptr::null())
                     .map_err(|e| AudioError::Com(e.to_string()))?;
-            }
-            if let Some(m) = muted {
-                vol.SetMute(m, ptr::null())
-                    .map_err(|e| AudioError::Com(e.to_string()))?;
+                if let Some(pct) = volume_pct {
+                    let scalar = f32::from(pct.min(100)) / 100.0;
+                    vol.SetMasterVolumeLevelScalar(scalar, ptr::null())
+                        .map_err(|e| AudioError::Com(e.to_string()))?;
+                }
+            } else {
+                if let Some(pct) = volume_pct {
+                    let scalar = f32::from(pct.min(100)) / 100.0;
+                    vol.SetMasterVolumeLevelScalar(scalar, ptr::null())
+                        .map_err(|e| AudioError::Com(e.to_string()))?;
+                }
+                if let Some(m) = muted {
+                    vol.SetMute(m, ptr::null())
+                        .map_err(|e| AudioError::Com(e.to_string()))?;
+                }
             }
             Ok(())
         }
@@ -558,7 +574,14 @@ mod platform {
                 frame_idx += to_write;
             }
 
-            std::thread::sleep(std::time::Duration::from_millis(320));
+            // Wait until the WASAPI render buffer fully drains so the final channel is never clipped
+            while std::time::Instant::now() < deadline {
+                let padding = client.GetCurrentPadding().unwrap_or(0);
+                if padding == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
             let _ = client.Stop();
             Ok(())
         }
@@ -664,6 +687,13 @@ mod tests {
         assert!(matches!(TestToneGuard::acquire(), Err(AudioError::TestToneBusy)));
         drop(g1);
         assert!(TestToneGuard::acquire().is_ok());
+    }
+
+    #[test]
+    fn test_mute_ordering_prevents_loud_spike() {
+        assert!(should_mute_before_volume(Some(true)));
+        assert!(!should_mute_before_volume(Some(false)));
+        assert!(!should_mute_before_volume(None));
     }
 
     #[cfg(windows)]

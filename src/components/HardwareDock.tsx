@@ -59,6 +59,9 @@ export function HardwareDock({
   const handleSliderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const next = Number(e.target.value);
     setLocalVol(next);
+    if (audio.muted && next > 0) {
+      onSetMute(false);
+    }
     scheduleVolumeSend(next);
   };
 
@@ -91,8 +94,6 @@ export function HardwareDock({
       : hid.connection === "reconnecting"
         ? t("dock.reconnecting")
         : t("dock.disconnected");
-
-  const displayVol = audio.muted ? 0 : localVol;
 
   return (
     <section
@@ -193,7 +194,7 @@ export function HardwareDock({
           min={0}
           max={100}
           step={1}
-          value={displayVol}
+          value={localVol}
           disabled={audioUnavailable}
           aria-label={t("dock.volume")}
           onPointerDown={() => {
@@ -202,16 +203,16 @@ export function HardwareDock({
           onPointerUp={handleSliderCommit}
           onBlur={handleSliderCommit}
           onChange={handleSliderChange}
-          style={{ "--slider-pct": `${displayVol}%` } as React.CSSProperties}
-          className="g6-slider min-w-0 flex-1"
+          style={{ "--slider-pct": `${audio.muted ? 0 : localVol}%` } as React.CSSProperties}
+          className={`g6-slider min-w-0 flex-1 ${audio.muted ? "opacity-60" : ""}`}
         />
 
         <span
           className={`text-[0.75rem] tabular-nums shrink-0 text-right min-w-[2.25rem] ${
-            audio.muted ? "text-ink-faint" : "text-ink-soft"
+            audio.muted ? "text-ink-faint line-through" : "text-ink-soft"
           }`}
         >
-          {audio.muted ? "0%" : `${localVol}%`}
+          {`${localVol}%`}
         </span>
       </div>
     </section>
