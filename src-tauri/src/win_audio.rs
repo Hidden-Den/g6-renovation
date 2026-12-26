@@ -1,6 +1,7 @@
 //! Windows Core Audio (MMDevice, WASAPI, IPolicyConfig) and Creative.SBCommand.exe detection.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 
@@ -88,6 +89,107 @@ pub enum AudioError {
     Com(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKind {
+    ExternalMic,
+    LineIn,
+    SpdifIn,
+    MicMonitoring,
+}
+
+impl InputKind {
+    pub const ALL: [InputKind; 4] = [
+        InputKind::ExternalMic,
+        InputKind::LineIn,
+        InputKind::SpdifIn,
+        InputKind::MicMonitoring,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointStatus {
+    Active,
+    Disabled,
+    Unplugged,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputEndpointSnapshot {
+    pub kind: InputKind,
+    pub status: EndpointStatus,
+    pub endpoint_name: Option<String>,
+    pub volume: u8,
+    pub muted: bool,
+}
+
+pub fn default_inputs_snapshot() -> Vec<InputEndpointSnapshot> {
+    InputKind::ALL
+        .into_iter()
+        .map(|kind| InputEndpointSnapshot {
+            kind,
+            status: EndpointStatus::Unavailable,
+            endpoint_name: None,
+            volume: 0,
+            muted: false,
+        })
+        .collect()
+}
+
+pub fn clamp_balance(balance: i8) -> i8 {
+    balance.clamp(-100, 100)
+}
+
+/// Convert master volume (`0..=100`) and L/R balance (`-100..=100`) into `(left, right)` scalars.
+pub fn compute_balance_scalars(master_pct: u8, balance: i8) -> (f32, f32) {
+    let master = f32::from(master_pct.min(100)) / 100.0;
+    let b = f32::from(clamp_balance(balance)) / 100.0;
+    let left_gain = if b <= 0.0 { 1.0 } else { 1.0 - b };
+    let right_gain = if b >= 0.0 { 1.0 } else { 1.0 + b };
+    (master * left_gain, master * right_gain)
+}
+
+/// Infer L/R balance (`-100..=100`) from channel scalars.
+pub fn balance_from_channel_scalars(left: f32, right: f32) -> i8 {
+    let l = left.clamp(0.0, 1.0);
+    let r = right.clamp(0.0, 1.0);
+    let max_val = l.max(r);
+    if max_val < 0.001 {
+        return 0;
+    }
+    let ratio = (r - l) / max_val;
+    (ratio * 100.0).round().clamp(-100.0, 100.0) as i8
+}
+
+/// Locale-independent classifier for G6 capture / monitoring endpoint names (EN + RU).
+pub fn classify_capture_input_kind(friendly_name: &str) -> Option<InputKind> {
+    let low = friendly_name.to_lowercase();
+    if low.contains("what u hear") || low.contains("stereo mix") || low.contains("стерео микшер") {
+        return None;
+    }
+    if low.contains("s/pdif")
+        || low.contains("spdif")
+        || low.contains("optical")
+        || low.contains("оптическ")
+    {
+        return Some(InputKind::SpdifIn);
+    }
+    if low.contains("line") || low.contains("линейн") {
+        return Some(InputKind::LineIn);
+    }
+    if low.contains("monitoring") || low.contains("sidetone") || low.contains("мониторинг") {
+        return Some(InputKind::MicMonitoring);
+    }
+    if low.contains("mic") || low.contains("микрофон") {
+        return Some(InputKind::ExternalMic);
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioSnapshot {
@@ -95,11 +197,18 @@ pub struct AudioSnapshot {
     pub endpoint_name: Option<String>,
     pub volume: u8,
     pub muted: bool,
+    pub balance: i8,
     pub format: AudioFormatPreset,
     pub channel_layout: ChannelLayout,
     pub sample_rate: u32,
     pub bits_per_sample: u16,
     pub channels: u16,
+    #[serde(default = "default_inputs_snapshot")]
+    pub inputs: Vec<InputEndpointSnapshot>,
+    #[serde(default)]
+    pub mic_muted: bool,
+    #[serde(default)]
+    pub mic_control_available: bool,
 }
 
 /// Locale-independent lookup matching `VID_041E&PID_3256` or `"sound blasterx g6"`.
@@ -155,9 +264,10 @@ mod platform {
     use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY, RPC_E_CHANGED_MODE};
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
-        eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
-        MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+        eCapture, eConsole, eRender, EDataFlow, IAudioClient, IAudioRenderClient, IMMDevice,
+        IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE,
+        DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+        WAVEFORMATEXTENSIBLE_0,
     };
     use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -249,12 +359,55 @@ mod platform {
         }
     }
 
-    unsafe fn find_g6_render_device() -> Result<(AudioEndpointCandidate, IMMDevice), AudioError> {
+    unsafe fn read_device_candidate(dev: &IMMDevice) -> Result<AudioEndpointCandidate, AudioError> {
+        let id_pw = dev.GetId().map_err(|e| AudioError::Com(e.to_string()))?;
+        let id = id_pw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id_pw.0 as *const c_void));
+
+        let friendly_name = match dev.OpenPropertyStore(STGM_READ) {
+            Ok(store) => {
+                let read_prop = |key: &PROPERTYKEY| -> String {
+                    store
+                        .GetValue(key)
+                        .ok()
+                        .and_then(|prop| PropVariantToStringAlloc(&prop).ok())
+                        .map(|pw| {
+                            let s = pw.to_string().unwrap_or_default();
+                            CoTaskMemFree(Some(pw.0 as *const c_void));
+                            s
+                        })
+                        .unwrap_or_default()
+                };
+                let name = read_prop(&PKEY_Device_FriendlyName);
+                let iface = read_prop(&PKEY_DEVICE_INTERFACE_FRIENDLY_NAME);
+                if !iface.is_empty()
+                    && !name
+                        .to_ascii_lowercase()
+                        .contains(&iface.to_ascii_lowercase())
+                {
+                    if name.is_empty() {
+                        iface
+                    } else {
+                        format!("{name} {iface}")
+                    }
+                } else {
+                    name
+                }
+            }
+            Err(_) => String::new(),
+        };
+        Ok(AudioEndpointCandidate { id, friendly_name })
+    }
+
+    unsafe fn enumerate_flow_devices(
+        flow: EDataFlow,
+        state_mask: windows::Win32::Media::Audio::DEVICE_STATE,
+    ) -> Result<Vec<(AudioEndpointCandidate, IMMDevice, EndpointStatus)>, AudioError> {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| AudioError::Com(e.to_string()))?;
         let collection = enumerator
-            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            .EnumAudioEndpoints(flow, state_mask)
             .map_err(|e| AudioError::Com(e.to_string()))?;
         let count = collection
             .GetCount()
@@ -264,53 +417,122 @@ mod platform {
             let dev = collection
                 .Item(i)
                 .map_err(|e| AudioError::Com(e.to_string()))?;
-            let id_pw = dev.GetId().map_err(|e| AudioError::Com(e.to_string()))?;
-            let id = id_pw.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(id_pw.0 as *const c_void));
-
-            let friendly_name = match dev.OpenPropertyStore(STGM_READ) {
-                Ok(store) => {
-                    let read_prop = |key: &PROPERTYKEY| -> String {
-                        store
-                            .GetValue(key)
-                            .ok()
-                            .and_then(|prop| PropVariantToStringAlloc(&prop).ok())
-                            .map(|pw| {
-                                let s = pw.to_string().unwrap_or_default();
-                                CoTaskMemFree(Some(pw.0 as *const c_void));
-                                s
-                            })
-                            .unwrap_or_default()
-                    };
-                    let name = read_prop(&PKEY_Device_FriendlyName);
-                    let iface = read_prop(&PKEY_DEVICE_INTERFACE_FRIENDLY_NAME);
-                    if !iface.is_empty()
-                        && !name
-                            .to_ascii_lowercase()
-                            .contains(&iface.to_ascii_lowercase())
-                    {
-                        if name.is_empty() {
-                            iface
-                        } else {
-                            format!("{name} {iface}")
-                        }
-                    } else {
-                        name
-                    }
-                }
-                Err(_) => String::new(),
+            let cand = read_device_candidate(&dev)?;
+            let state = dev.GetState().unwrap_or(DEVICE_STATE_UNPLUGGED);
+            let status = if state == DEVICE_STATE_ACTIVE {
+                EndpointStatus::Active
+            } else if state == DEVICE_STATE_DISABLED {
+                EndpointStatus::Disabled
+            } else if state == DEVICE_STATE_UNPLUGGED {
+                EndpointStatus::Unplugged
+            } else {
+                EndpointStatus::Unavailable
             };
-            items.push((AudioEndpointCandidate { id, friendly_name }, dev));
+            items.push((cand, dev, status));
         }
+        Ok(items)
+    }
 
-        let candidates: Vec<_> = items.iter().map(|(c, _)| c.clone()).collect();
+    unsafe fn find_g6_render_device() -> Result<(AudioEndpointCandidate, IMMDevice), AudioError> {
+        let items = enumerate_flow_devices(eRender, DEVICE_STATE_ACTIVE)?;
+        let candidates: Vec<_> = items.iter().map(|(c, _, _)| c.clone()).collect();
         let matched_id = match_g6_endpoint(&candidates)
             .map(|c| c.id.clone())
             .ok_or(AudioError::EndpointNotFound)?;
         items
             .into_iter()
-            .find(|(c, _)| c.id == matched_id)
+            .find(|(c, _, _)| c.id == matched_id)
+            .map(|(c, dev, _)| (c, dev))
             .ok_or(AudioError::EndpointNotFound)
+    }
+
+    unsafe fn read_g6_capture_inputs() -> (Vec<InputEndpointSnapshot>, bool, bool) {
+        let mut inputs = default_inputs_snapshot();
+        let mask = windows::Win32::Media::Audio::DEVICE_STATE(
+            DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0,
+        );
+        let Ok(devices) = enumerate_flow_devices(eCapture, mask) else {
+            return (inputs, false, false);
+        };
+
+        let mut g6_ext_mic_state: Option<(bool, bool)> = None;
+
+        for (cand, dev, status) in devices {
+            if match_g6_endpoint(std::slice::from_ref(&cand)).is_none() {
+                continue;
+            }
+            let Some(kind) = classify_capture_input_kind(&cand.friendly_name) else {
+                continue;
+            };
+            let Some(slot) = inputs.iter_mut().find(|s| s.kind == kind) else {
+                continue;
+            };
+            // Prefer Active over Disabled/Unplugged if duplicate names appear
+            if slot.status == EndpointStatus::Active && status != EndpointStatus::Active {
+                continue;
+            }
+            slot.status = status;
+            slot.endpoint_name = Some(cand.friendly_name);
+            if status == EndpointStatus::Active {
+                if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    let scalar = vol.GetMasterVolumeLevelScalar().unwrap_or(0.0);
+                    let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    slot.volume = (scalar.clamp(0.0, 1.0) * 100.0).round() as u8;
+                    slot.muted = muted;
+                    if kind == InputKind::ExternalMic {
+                        g6_ext_mic_state = Some((true, muted));
+                    }
+                }
+            }
+        }
+
+        if let Some((available, muted)) = g6_ext_mic_state {
+            return (inputs, muted, available);
+        }
+
+        // Fall back to Windows default capture microphone for Ctrl+Alt+M status
+        let mut mic_control_available = false;
+        let mut mic_muted = false;
+        if let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        {
+            if let Ok(def_dev) = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) {
+                if let Ok(vol) = def_dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    mic_control_available = true;
+                    mic_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                }
+            }
+        }
+        (inputs, mic_muted, mic_control_available)
+    }
+
+    unsafe fn apply_channel_balance(
+        vol: &IAudioEndpointVolume,
+        master_pct: u8,
+        balance: i8,
+    ) -> Result<(), AudioError> {
+        let ch_count = vol.GetChannelCount().unwrap_or(0);
+        let (left, right) = compute_balance_scalars(master_pct, balance);
+        if ch_count < 2 {
+            let scalar = f32::from(master_pct.min(100)) / 100.0;
+            return vol
+                .SetMasterVolumeLevelScalar(scalar, ptr::null())
+                .map_err(|e| AudioError::Com(e.to_string()));
+        }
+        vol.SetChannelVolumeLevelScalar(0, left, ptr::null())
+            .map_err(|e| AudioError::Com(e.to_string()))?;
+        vol.SetChannelVolumeLevelScalar(1, right, ptr::null())
+            .map_err(|e| AudioError::Com(e.to_string()))?;
+        // For 5.1 (FL,FR,FC,LFE,BL,BR) and 7.1 (+SL,SR), keep center & LFE untouched
+        if ch_count >= 6 {
+            let _ = vol.SetChannelVolumeLevelScalar(4, left, ptr::null());
+            let _ = vol.SetChannelVolumeLevelScalar(5, right, ptr::null());
+        }
+        if ch_count >= 8 {
+            let _ = vol.SetChannelVolumeLevelScalar(6, left, ptr::null());
+            let _ = vol.SetChannelVolumeLevelScalar(7, right, ptr::null());
+        }
+        Ok(())
     }
 
     fn build_pcm_extensible(
@@ -367,12 +589,20 @@ mod platform {
     pub fn read_audio_snapshot() -> Result<AudioSnapshot, AudioError> {
         let _com = ComGuard::init()?;
         unsafe {
+            let (inputs, mic_muted, mic_control_available) = read_g6_capture_inputs();
             let (cand, dev) = find_g6_render_device()?;
             let vol: IAudioEndpointVolume = dev
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| AudioError::Com(e.to_string()))?;
             let scalar = vol.GetMasterVolumeLevelScalar().unwrap_or(0.5);
             let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let balance = if vol.GetChannelCount().unwrap_or(0) >= 2 {
+                let l = vol.GetChannelVolumeLevelScalar(0).unwrap_or(scalar);
+                let r = vol.GetChannelVolumeLevelScalar(1).unwrap_or(scalar);
+                balance_from_channel_scalars(l, r)
+            } else {
+                0
+            };
 
             let mut sample_rate = 48_000u32;
             let mut bits = 24u16;
@@ -398,37 +628,50 @@ mod platform {
                 endpoint_name: Some(cand.friendly_name),
                 volume: (scalar.clamp(0.0, 1.0) * 100.0).round() as u8,
                 muted,
+                balance,
                 format: AudioFormatPreset::from_params(sample_rate, bits).unwrap_or_default(),
                 channel_layout: ChannelLayout::from_channels(channels),
                 sample_rate,
                 bits_per_sample: bits,
                 channels,
+                inputs,
+                mic_muted,
+                mic_control_available,
             })
         }
     }
 
-    pub fn set_volume_and_mute(volume_pct: Option<u8>, muted: Option<bool>) -> Result<(), AudioError> {
+    pub fn set_volume_and_mute_balanced(
+        volume_pct: Option<u8>,
+        muted: Option<bool>,
+        balance: Option<i8>,
+    ) -> Result<(), AudioError> {
         let _com = ComGuard::init()?;
         unsafe {
             let (_cand, dev) = find_g6_render_device()?;
             let vol: IAudioEndpointVolume = dev
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| AudioError::Com(e.to_string()))?;
+            let apply_vol = |pct: u8| -> Result<(), AudioError> {
+                if let Some(bal) = balance {
+                    apply_channel_balance(&vol, pct, bal)
+                } else {
+                    let scalar = f32::from(pct.min(100)) / 100.0;
+                    vol.SetMasterVolumeLevelScalar(scalar, ptr::null())
+                        .map_err(|e| AudioError::Com(e.to_string()))
+                }
+            };
             // Mute BEFORE changing volume when muting to avoid a momentary loud spike;
             // adjust volume BEFORE unmuting when unmuting for the same reason.
             if should_mute_before_volume(muted) {
                 vol.SetMute(true, ptr::null())
                     .map_err(|e| AudioError::Com(e.to_string()))?;
                 if let Some(pct) = volume_pct {
-                    let scalar = f32::from(pct.min(100)) / 100.0;
-                    vol.SetMasterVolumeLevelScalar(scalar, ptr::null())
-                        .map_err(|e| AudioError::Com(e.to_string()))?;
+                    apply_vol(pct)?;
                 }
             } else {
                 if let Some(pct) = volume_pct {
-                    let scalar = f32::from(pct.min(100)) / 100.0;
-                    vol.SetMasterVolumeLevelScalar(scalar, ptr::null())
-                        .map_err(|e| AudioError::Com(e.to_string()))?;
+                    apply_vol(pct)?;
                 }
                 if let Some(m) = muted {
                     vol.SetMute(m, ptr::null())
@@ -436,6 +679,95 @@ mod platform {
                 }
             }
             Ok(())
+        }
+    }
+
+    pub fn set_volume_and_mute(volume_pct: Option<u8>, muted: Option<bool>) -> Result<(), AudioError> {
+        set_volume_and_mute_balanced(volume_pct, muted, None)
+    }
+
+    pub fn set_balance(master_pct: u8, balance: i8) -> Result<(), AudioError> {
+        let _com = ComGuard::init()?;
+        unsafe {
+            let (_cand, dev) = find_g6_render_device()?;
+            let vol: IAudioEndpointVolume = dev
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| AudioError::Com(e.to_string()))?;
+            apply_channel_balance(&vol, master_pct, balance)
+        }
+    }
+
+    pub fn set_input_volume_and_mute(
+        kind: InputKind,
+        volume_pct: Option<u8>,
+        muted: Option<bool>,
+    ) -> Result<(), AudioError> {
+        if kind == InputKind::MicMonitoring {
+            return Err(AudioError::EndpointNotFound);
+        }
+        let _com = ComGuard::init()?;
+        unsafe {
+            let devices = enumerate_flow_devices(eCapture, DEVICE_STATE_ACTIVE)?;
+            let target = devices.into_iter().find(|(cand, _, status)| {
+                *status == EndpointStatus::Active
+                    && match_g6_endpoint(std::slice::from_ref(cand)).is_some()
+                    && classify_capture_input_kind(&cand.friendly_name) == Some(kind)
+            });
+            let Some((_cand, dev, _)) = target else {
+                return Err(AudioError::EndpointNotFound);
+            };
+            let vol: IAudioEndpointVolume = dev
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| AudioError::Com(e.to_string()))?;
+            if let Some(pct) = volume_pct {
+                let scalar = f32::from(pct.min(100)) / 100.0;
+                vol.SetMasterVolumeLevelScalar(scalar, ptr::null())
+                    .map_err(|e| AudioError::Com(e.to_string()))?;
+            }
+            if let Some(m) = muted {
+                vol.SetMute(m, ptr::null())
+                    .map_err(|e| AudioError::Com(e.to_string()))?;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn toggle_active_mic_mute() -> Result<(bool, String), AudioError> {
+        let _com = ComGuard::init()?;
+        unsafe {
+            // Prefer active G6 External Mic if present, else fall back to Windows default capture mic.
+            let g6_mic = enumerate_flow_devices(eCapture, DEVICE_STATE_ACTIVE)
+                .ok()
+                .and_then(|devs| {
+                    devs.into_iter().find(|(cand, _, status)| {
+                        *status == EndpointStatus::Active
+                            && match_g6_endpoint(std::slice::from_ref(cand)).is_some()
+                            && classify_capture_input_kind(&cand.friendly_name)
+                                == Some(InputKind::ExternalMic)
+                    })
+                });
+            let (name, dev) = if let Some((cand, dev, _)) = g6_mic {
+                (cand.friendly_name, dev)
+            } else {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                        .map_err(|e| AudioError::Com(e.to_string()))?;
+                let dev = enumerator
+                    .GetDefaultAudioEndpoint(eCapture, eConsole)
+                    .map_err(|_| AudioError::EndpointNotFound)?;
+                let name = read_device_candidate(&dev)
+                    .map(|c| c.friendly_name)
+                    .unwrap_or_else(|_| "Microphone".to_string());
+                (name, dev)
+            };
+            let vol: IAudioEndpointVolume = dev
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| AudioError::Com(e.to_string()))?;
+            let current = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let next = !current;
+            vol.SetMute(next, ptr::null())
+                .map_err(|e| AudioError::Com(e.to_string()))?;
+            Ok((next, name))
         }
     }
 
@@ -587,16 +919,16 @@ mod platform {
         }
     }
 
-    pub fn is_sb_command_running() -> bool {
+    pub fn running_exe_names() -> HashSet<String> {
+        let mut names = HashSet::new();
         unsafe {
             let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-                return false;
+                return names;
             };
             let mut entry = PROCESSENTRY32W {
                 dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
                 ..Default::default()
             };
-            let mut found = false;
             if Process32FirstW(snapshot, &mut entry).is_ok() {
                 loop {
                     let len = entry
@@ -605,9 +937,8 @@ mod platform {
                         .position(|&c| c == 0)
                         .unwrap_or(entry.szExeFile.len());
                     let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                    if name.eq_ignore_ascii_case("Creative.SBCommand.exe") {
-                        found = true;
-                        break;
+                    if !name.is_empty() {
+                        names.insert(name.to_ascii_lowercase());
                     }
                     if Process32NextW(snapshot, &mut entry).is_err() {
                         break;
@@ -615,8 +946,12 @@ mod platform {
                 }
             }
             let _ = CloseHandle(snapshot);
-            found
         }
+        names
+    }
+
+    pub fn is_sb_command_running() -> bool {
+        running_exe_names().contains("creative.sbcommand.exe")
     }
 }
 
@@ -629,11 +964,34 @@ mod platform {
     pub fn set_volume_and_mute(_: Option<u8>, _: Option<bool>) -> Result<(), AudioError> {
         Err(AudioError::EndpointNotFound)
     }
+    pub fn set_volume_and_mute_balanced(
+        _: Option<u8>,
+        _: Option<bool>,
+        _: Option<i8>,
+    ) -> Result<(), AudioError> {
+        Err(AudioError::EndpointNotFound)
+    }
+    pub fn set_balance(_: u8, _: i8) -> Result<(), AudioError> {
+        Err(AudioError::EndpointNotFound)
+    }
+    pub fn set_input_volume_and_mute(
+        _: InputKind,
+        _: Option<u8>,
+        _: Option<bool>,
+    ) -> Result<(), AudioError> {
+        Err(AudioError::EndpointNotFound)
+    }
+    pub fn toggle_active_mic_mute() -> Result<(bool, String), AudioError> {
+        Err(AudioError::EndpointNotFound)
+    }
     pub fn set_format_and_channels(_: AudioFormatPreset, _: ChannelLayout) -> Result<(), AudioError> {
         Err(AudioError::EndpointNotFound)
     }
     pub fn play_channel_test_tone() -> Result<(), AudioError> {
         Err(AudioError::EndpointNotFound)
+    }
+    pub fn running_exe_names() -> HashSet<String> {
+        HashSet::new()
     }
     pub fn is_sb_command_running() -> bool {
         false
@@ -641,8 +999,9 @@ mod platform {
 }
 
 pub use platform::{
-    is_sb_command_running, play_channel_test_tone, read_audio_snapshot, set_format_and_channels,
-    set_volume_and_mute,
+    is_sb_command_running, play_channel_test_tone, read_audio_snapshot, running_exe_names,
+    set_balance, set_format_and_channels, set_input_volume_and_mute, set_volume_and_mute,
+    set_volume_and_mute_balanced, toggle_active_mic_mute,
 };
 
 #[cfg(test)]
@@ -714,5 +1073,53 @@ mod tests {
             sub,
             windows_core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71)
         );
+    }
+
+    #[test]
+    fn test_balance_scalars_and_round_trip_inference() {
+        assert_eq!(compute_balance_scalars(80, 0), (0.8, 0.8));
+        let (l_left, r_left) = compute_balance_scalars(80, -50);
+        assert!((l_left - 0.8).abs() < 0.001);
+        assert!((r_left - 0.4).abs() < 0.001);
+        assert_eq!(balance_from_channel_scalars(l_left, r_left), -50);
+
+        let (l_right, r_right) = compute_balance_scalars(100, 100);
+        assert!((l_right - 0.0).abs() < 0.001);
+        assert!((r_right - 1.0).abs() < 0.001);
+        assert_eq!(balance_from_channel_scalars(l_right, r_right), 100);
+
+        // Zero master volume safely returns 0 balance without NaN
+        assert_eq!(compute_balance_scalars(0, -40), (0.0, 0.0));
+        assert_eq!(balance_from_channel_scalars(0.0, 0.0), 0);
+    }
+
+    #[test]
+    fn test_classify_capture_input_kind_supports_en_and_ru_and_excludes_what_u_hear() {
+        assert_eq!(
+            classify_capture_input_kind("External Mic (Sound BlasterX G6)"),
+            Some(InputKind::ExternalMic)
+        );
+        assert_eq!(
+            classify_capture_input_kind("Внешний микрофон (Sound BlasterX G6)"),
+            Some(InputKind::ExternalMic)
+        );
+        assert_eq!(
+            classify_capture_input_kind("Line-In (Sound BlasterX G6)"),
+            Some(InputKind::LineIn)
+        );
+        assert_eq!(
+            classify_capture_input_kind("Линейный вход (Sound BlasterX G6)"),
+            Some(InputKind::LineIn)
+        );
+        assert_eq!(
+            classify_capture_input_kind("S/PDIF-In (Sound BlasterX G6)"),
+            Some(InputKind::SpdifIn)
+        );
+        assert_eq!(
+            classify_capture_input_kind("Оптический вход (Sound BlasterX G6)"),
+            Some(InputKind::SpdifIn)
+        );
+        assert_eq!(classify_capture_input_kind("What U Hear (Sound BlasterX G6)"), None);
+        assert_eq!(default_inputs_snapshot().len(), 4);
     }
 }

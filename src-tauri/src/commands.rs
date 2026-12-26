@@ -32,6 +32,7 @@ impl From<HidError> for CommandError {
         let code = match err {
             HidError::ControlInterfaceNotFound => "ERR_HID_NOT_FOUND",
             HidError::UnsupportedSpdifStereoMix => "ERR_SPDIF_UNSUPPORTED",
+            HidError::UnsupportedLightingMode => "ERR_LIGHTING_UNSUPPORTED",
             HidError::ReenumerationTimeout => "ERR_USB_REENUM",
             HidError::ResponseTimeout => "ERR_HID_TIMEOUT",
             HidError::WorkerClosed => "ERR_HID_WORKER",
