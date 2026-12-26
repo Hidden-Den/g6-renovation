@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  npm_config_cache: C:\ci-cache\g6-renovation\npm
+  CARGO_HOME: C:\ci-cache\cargo
+
+jobs:
+  frontend:
+    name: Frontend (Windows)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Windows]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Ensure local cache dir
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path $env:npm_config_cache | Out-Null
+
+      - name: Install dependencies
+        shell: pwsh
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Typecheck, test, and build
+        shell: pwsh
+        run: |
+          npm run typecheck
+          npm run test
+          npm run build
+
+  rust:
+    name: Rust & Tauri Backend (Windows)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Windows]
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Prepare local cargo cache and dist placeholder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:CARGO_HOME | Out-Null
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Set-Content -Path dist\index.html -Value "<!doctype html><html><body></body></html>"
+
+      - name: Check Rust builds cleanly without warnings
+        shell: pwsh
+        run: |
+          cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+          cargo check --manifest-path spikes/g6-probe/Cargo.toml --all-targets
+
+      - name: Run Rust tests (src-tauri and spikes/g6-probe)
+        shell: pwsh
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --manifest-path spikes/g6-probe/Cargo.toml
