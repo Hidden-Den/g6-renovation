@@ -20,7 +20,8 @@ use crate::g6_hid::G6WorkerHandle;
 use crate::state::AppStateSnapshot;
 use crate::tray::setup_tray;
 use crate::win_audio::{is_sb_command_running, read_audio_snapshot};
-use std::sync::atomic::AtomicU64;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, RunEvent};
@@ -58,7 +59,8 @@ pub fn run() {
                     state_path,
                     profiles_path,
                     profiles: Arc::new(Mutex::new(profile_store)),
-                    pending_direct_profile: Arc::new(Mutex::new(None)),
+                    flushing_pending_profile: AtomicBool::new(false),
+                    dsp_param_seq: Mutex::new(HashMap::new()),
                     audio_write_lock: Arc::new(Mutex::new(())),
                     volume_seq: AtomicU64::new(0),
                 });

@@ -14,12 +14,12 @@ interface SoundViewProps {
   busy: boolean;
   onSetSbxMaster: (enabled: boolean) => void;
   onSetScoutMode: (enabled: boolean) => void;
-  onSetSbxEffect: (effect: SbxEffect, enabled?: boolean, level?: number) => void;
+  onSetSbxEffect: (effect: SbxEffect, enabled?: boolean, level?: number) => Promise<void> | void;
   onSetSmartVolumeMode: (mode: SmartVolumeMode) => void;
-  onSetBassXover: (hz: number) => void;
+  onSetBassXover: (hz: number) => Promise<void> | void;
   onSetEqEnabled: (enabled: boolean) => void;
-  onSetEqPreamp: (db: number) => void;
-  onSetEqBand: (bandIndex: number, db: number) => void;
+  onSetEqPreamp: (db: number) => Promise<void> | void;
+  onSetEqBand: (bandIndex: number, db: number) => Promise<void> | void;
   onResetEqFlat: () => void;
   onApplyProfile: (profileId: string) => void;
   onSaveCustomProfile: (name: string) => void;
@@ -149,7 +149,9 @@ export function SoundView({
   // Optimistic local slider values + 35ms per-key throttle for 60fps dragging
   const [drafts, setDrafts] = useState<Record<string, number>>({});
   const timersRef = useRef<Map<string, number>>(new Map());
-  const pendingRef = useRef<Map<string, () => void>>(new Map());
+  const pendingRef = useRef<Map<string, () => Promise<void> | void>>(new Map());
+  const draftGenRef = useRef<Map<string, number>>(new Map());
+  const draggingKeysRef = useRef<Set<string>>(new Set());
 
   // Inline custom profile save state
   const [savingProfile, setSavingProfile] = useState(false);
@@ -164,36 +166,72 @@ export function SoundView({
     };
   }, []);
 
-  const scheduleSlider = useCallback((key: string, value: number, send: () => void) => {
-    setDrafts((prev) => ({ ...prev, [key]: value }));
-    pendingRef.current.set(key, send);
-    if (!timersRef.current.has(key)) {
-      const id = window.setTimeout(() => {
-        timersRef.current.delete(key);
-        const fn = pendingRef.current.get(key);
-        pendingRef.current.delete(key);
-        fn?.();
-      }, 35);
-      timersRef.current.set(key, id);
-    }
+  const clearAllDrafts = useCallback(() => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current.clear();
+    pendingRef.current.clear();
+    draggingKeysRef.current.clear();
+    draftGenRef.current.forEach((gen, k) => draftGenRef.current.set(k, gen + 1));
+    setDrafts({});
   }, []);
 
-  const commitSlider = useCallback((key: string) => {
-    const existing = timersRef.current.get(key);
-    if (existing !== undefined) {
-      window.clearTimeout(existing);
-      timersRef.current.delete(key);
-    }
-    const fn = pendingRef.current.get(key);
-    pendingRef.current.delete(key);
-    fn?.();
-    setDrafts((prev) => {
-      if (!(key in prev)) return prev;
-      const next = { ...prev };
-      delete next[key];
-      return next;
+  const flushKey = useCallback((key: string, send: () => Promise<void> | void, gen: number) => {
+    void Promise.resolve(send()).finally(() => {
+      if (draftGenRef.current.get(key) === gen && !draggingKeysRef.current.has(key)) {
+        setDrafts((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
     });
   }, []);
+
+  const scheduleSlider = useCallback(
+    (key: string, value: number, send: () => Promise<void> | void) => {
+      const nextGen = (draftGenRef.current.get(key) ?? 0) + 1;
+      draftGenRef.current.set(key, nextGen);
+      setDrafts((prev) => ({ ...prev, [key]: value }));
+      pendingRef.current.set(key, send);
+      if (!timersRef.current.has(key)) {
+        const id = window.setTimeout(() => {
+          timersRef.current.delete(key);
+          const fn = pendingRef.current.get(key);
+          pendingRef.current.delete(key);
+          const gen = draftGenRef.current.get(key) ?? nextGen;
+          if (fn) flushKey(key, fn, gen);
+        }, 35);
+        timersRef.current.set(key, id);
+      }
+    },
+    [flushKey]
+  );
+
+  const commitSlider = useCallback(
+    (key: string) => {
+      draggingKeysRef.current.delete(key);
+      const existing = timersRef.current.get(key);
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+        timersRef.current.delete(key);
+      }
+      const fn = pendingRef.current.get(key);
+      pendingRef.current.delete(key);
+      const gen = draftGenRef.current.get(key) ?? 0;
+      if (fn) {
+        flushKey(key, fn, gen);
+      } else {
+        setDrafts((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    },
+    [flushKey]
+  );
 
   const getVal = (key: string, fallback: number) => (key in drafts ? drafts[key] : fallback);
 
@@ -304,10 +342,13 @@ export function SoundView({
                 <button
                   key={prof.id}
                   type="button"
-                  disabled={busy}
+                  disabled={hidUnavailable}
                   aria-pressed={active}
-                  onClick={() => onApplyProfile(prof.id)}
-                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 pressable ${
+                  onClick={() => {
+                    clearAllDrafts();
+                    onApplyProfile(prof.id);
+                  }}
+                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
                     active
                       ? "bg-ink text-panel"
                       : "bg-transparent text-ink-muted hover:text-ink"
@@ -473,6 +514,7 @@ export function SoundView({
                     disabled={rowDisabled}
                     aria-label={label}
                     aria-valuetext={`${val}%`}
+                    onPointerDown={() => draggingKeysRef.current.add(sliderKey)}
                     onChange={(e) => {
                       const next = Number(e.target.value);
                       scheduleSlider(sliderKey, next, () =>
@@ -480,6 +522,7 @@ export function SoundView({
                       );
                     }}
                     onPointerUp={() => commitSlider(sliderKey)}
+                    onPointerCancel={() => commitSlider(sliderKey)}
                     onBlur={() => commitSlider(sliderKey)}
                     style={{ "--slider-pct": `${row.enabled ? val : 0}%` } as React.CSSProperties}
                     className={`g6-slider ${!row.enabled ? "opacity-60" : ""}`}
@@ -500,11 +543,13 @@ export function SoundView({
                         disabled={rowDisabled || !row.enabled}
                         aria-label={t("sound.sbx.bassXover")}
                         aria-valuetext={`${bassXover} Hz`}
+                        onPointerDown={() => draggingKeysRef.current.add("bass_xover")}
                         onChange={(e) => {
                           const next = Number(e.target.value);
                           scheduleSlider("bass_xover", next, () => onSetBassXover(next));
                         }}
                         onPointerUp={() => commitSlider("bass_xover")}
+                        onPointerCancel={() => commitSlider("bass_xover")}
                         onBlur={() => commitSlider("bass_xover")}
                         style={
                           {
@@ -584,7 +629,10 @@ export function SoundView({
               <button
                 type="button"
                 disabled={hidUnavailable || directBypass || scoutConflict}
-                onClick={onResetEqFlat}
+                onClick={() => {
+                  clearAllDrafts();
+                  onResetEqFlat();
+                }}
                 className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
               >
                 <RotateCcw className="w-3 h-3 shrink-0" />
@@ -629,6 +677,7 @@ export function SoundView({
                     disabled={hidUnavailable || directBypass || scoutConflict}
                     aria-label={t("sound.eqPreamp")}
                     aria-valuetext={formatDbFull(preampVal)}
+                    onPointerDown={() => draggingKeysRef.current.add("eq_preamp")}
                     onFocus={() => setFocusedEqLabel(`${t("sound.eqPreamp")} · ${formatDbFull(preampVal)}`)}
                     onChange={(e) => {
                       const next = Number(e.target.value);
@@ -636,6 +685,7 @@ export function SoundView({
                       scheduleSlider("eq_preamp", next, () => onSetEqPreamp(next));
                     }}
                     onPointerUp={() => commitSlider("eq_preamp")}
+                    onPointerCancel={() => commitSlider("eq_preamp")}
                     onBlur={() => {
                       commitSlider("eq_preamp");
                       setFocusedEqLabel(null);
@@ -666,6 +716,7 @@ export function SoundView({
                         disabled={hidUnavailable || directBypass || scoutConflict}
                         aria-label={band.full}
                         aria-valuetext={formatDbFull(val)}
+                        onPointerDown={() => draggingKeysRef.current.add(key)}
                         onFocus={() => setFocusedEqLabel(`${band.full} · ${formatDbFull(val)}`)}
                         onChange={(e) => {
                           const next = Number(e.target.value);
@@ -673,6 +724,7 @@ export function SoundView({
                           scheduleSlider(key, next, () => onSetEqBand(idx, next));
                         }}
                         onPointerUp={() => commitSlider(key)}
+                        onPointerCancel={() => commitSlider(key)}
                         onBlur={() => {
                           commitSlider(key);
                           setFocusedEqLabel(null);

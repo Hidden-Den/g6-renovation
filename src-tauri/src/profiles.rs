@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const IMPORT_COLLISION_SUFFIX: &str = "· Импорт";
+pub const MAX_SB_IMPORT_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB safety cap for read-only scan
 
 const BUILTIN_NAME_ALIASES: &[&str] = &["Музыка", "Music", "Игры", "Игра", "Gaming", "Кино", "Movie"];
 
@@ -39,6 +40,8 @@ impl SoundProfile {
 pub struct ProfileStore {
     pub profiles: Vec<SoundProfile>,
     pub active_profile_id: Option<String>,
+    #[serde(default)]
+    pub pending_direct_apply: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +161,7 @@ impl Default for ProfileStore {
         Self {
             profiles: default_builtin_profiles(),
             active_profile_id: None,
+            pending_direct_apply: false,
         }
     }
 }
@@ -196,7 +200,10 @@ impl ProfileStore {
         if let Some(ref active) = parsed.active_profile_id {
             if !parsed.profiles.iter().any(|p| p.id == *active) {
                 parsed.active_profile_id = None;
+                parsed.pending_direct_apply = false;
             }
+        } else {
+            parsed.pending_direct_apply = false;
         }
         parsed
     }
@@ -255,6 +262,7 @@ impl ProfileStore {
         self.profiles.remove(pos);
         if self.active_profile_id.as_deref() == Some(id) {
             self.active_profile_id = None;
+            self.pending_direct_apply = false;
         }
         Ok(())
     }
@@ -529,6 +537,17 @@ pub fn parse_sb_profile_json(
         .find(|s| s.output_type == Some(1))
         .or_else(|| settings.first())?;
 
+    let has_any_sbx_field = chosen.surround.is_some()
+        || chosen.crystalizer.is_some()
+        || chosen.bass.is_some()
+        || chosen.svm.is_some()
+        || chosen.dialog_plus.is_some()
+        || chosen.scout.is_some()
+        || chosen.sbx_master.is_some();
+    if !has_any_sbx_field {
+        return None;
+    }
+
     let mut sbx = SbxState::default();
     if let Some(s) = chosen.surround.as_ref() {
         sbx.surround_enabled = s.enable.unwrap_or(false);
@@ -584,6 +603,14 @@ pub fn parse_sb_profile_json(
     })
 }
 
+fn read_capped_json(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SB_IMPORT_FILE_BYTES {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
 /// Strictly read-only scan of SB Command `Profiles/` and `Presets/EQ/` directories.
 pub fn scan_sb_command_dir(root: &Path) -> SbImportScanResult {
     let mut result = SbImportScanResult {
@@ -596,7 +623,11 @@ pub fn scan_sb_command_dir(root: &Path) -> SbImportScanResult {
     if let Ok(entries) = fs::read_dir(&profiles_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            {
                 continue;
             }
             let stem = path
@@ -606,8 +637,7 @@ pub fn scan_sb_command_dir(root: &Path) -> SbImportScanResult {
             if stem.eq_ignore_ascii_case("BaseProfile") {
                 continue;
             }
-            match fs::read_to_string(&path)
-                .ok()
+            match read_capped_json(&path)
                 .and_then(|raw| parse_sb_profile_json(&raw, stem, &path))
             {
                 Some(item) => result.items.push(item),
@@ -620,14 +650,15 @@ pub fn scan_sb_command_dir(root: &Path) -> SbImportScanResult {
     if let Ok(entries) = fs::read_dir(&eq_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            {
                 continue;
             }
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("eq");
-            match fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| parse_sb_eq_json(&raw, stem, &path))
-            {
+            match read_capped_json(&path).and_then(|raw| parse_sb_eq_json(&raw, stem, &path)) {
                 Some(item) => result.items.push(item),
                 None => result.skipped_files += 1,
             }
@@ -795,6 +826,35 @@ mod tests {
         assert_eq!(res.skipped_files, 1);
         // Custom profile sorted before built-in EQ
         assert!(res.items[0].is_custom);
+
+        let _ = fs::remove_dir_all(&scan_dir);
+    }
+
+    #[test]
+    fn test_importer_rejects_empty_profile_accepts_uppercase_json_and_caps_size() {
+        assert!(parse_sb_profile_json(r#"{"Settings":[{}]}"#, "empty", Path::new("empty.json")).is_none());
+
+        let scan_dir = std::env::temp_dir().join(format!("g6-sb-cap-{}", std::process::id()));
+        let eq_dir = scan_dir.join("Presets").join("EQ");
+        let prof_dir = scan_dir.join("Profiles");
+        let _ = fs::create_dir_all(&eq_dir);
+        let _ = fs::create_dir_all(&prof_dir);
+
+        // Uppercase .JSON extension is accepted
+        fs::write(
+            eq_dir.join("UPPER.JSON"),
+            r#"{"Id":"Upper","Settings":[{"Type":"Headphone","PreAmp":0,"Bands":[{"Frequency":31,"Value":1}]}]}"#,
+        )
+        .unwrap();
+        // Oversized (> 1 MiB) and empty-settings profile are skipped safely
+        fs::write(prof_dir.join("empty.json"), r#"{"Settings":[{}]}"#).unwrap();
+        let huge = " ".repeat((MAX_SB_IMPORT_FILE_BYTES as usize) + 16);
+        fs::write(prof_dir.join("huge.json"), huge).unwrap();
+
+        let res = scan_sb_command_dir(&scan_dir);
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].name, "Upper");
+        assert_eq!(res.skipped_files, 2);
 
         let _ = fs::remove_dir_all(&scan_dir);
     }

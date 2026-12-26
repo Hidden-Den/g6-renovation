@@ -394,7 +394,14 @@ fn send_dsp_write(
         &pkt,
         snapshot,
         220,
-        |ev| matches!(ev, InputEvent::DspValues(vals) if vals.iter().any(|&(f, p, _)| f == DSP_FAMILY_PLAYBACK && p == id)),
+        |ev| {
+            matches!(ev, InputEvent::Ack)
+                || matches!(
+                    ev,
+                    InputEvent::DspValues(vals)
+                        if vals.iter().any(|&(f, p, _)| f == DSP_FAMILY_PLAYBACK && p == id)
+                )
+        },
         false,
     )
 }
@@ -944,8 +951,9 @@ where
             let norm_sbx = sbx.normalized();
             let norm_eq = eq.normalized();
 
-            // If leaving Scout Mode, disable it first so EQ and Surround writes take effect cleanly.
-            if !scout_mode && snapshot.scout_active {
+            // Always disable Scout Mode before writing 0x96 DSP parameters so firmware does not
+            // suppress Surround/EQ writes while Scout is active; re-engage Scout afterward if requested.
+            if snapshot.scout_active {
                 let off_pkts = build_global_mode_packets(GLOBAL_MODE_SCOUT, false);
                 active.write_report(&off_pkts[0])?;
                 snapshot.scout_active = false;
@@ -1316,5 +1324,99 @@ mod tests {
                 .any(|p| p[2] == 0x26 && p[5] == GLOBAL_MODE_SBX && p[7] == 0x00),
             "must never send opposing SBX disable before enabling EQ"
         );
+    }
+
+    #[test]
+    fn test_send_dsp_write_returns_immediately_on_ack_without_extra_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct AckCountingDevice {
+            reads: AtomicUsize,
+        }
+        impl G6HidDevice for AckCountingDevice {
+            fn write_report(&self, _data: &[u8; HID_REPORT_LEN]) -> Result<(), HidError> {
+                Ok(())
+            }
+            fn read_report(&self, _timeout_ms: i32) -> Result<Option<Vec<u8>>, HidError> {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(Some(vec![0x5A, 0x02, 0x0A, 0x12]))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let dev = AckCountingDevice {
+            reads: AtomicUsize::new(0),
+        };
+        let mut snap = HidSnapshot::default();
+        send_dsp_write(&dev, EQ_FIRST_BAND_ID, 2.0, &mut snap).unwrap();
+        assert_eq!(
+            dev.reads.load(Ordering::SeqCst),
+            1,
+            "send_dsp_write must finish on first Ack reply without stalling for timeout"
+        );
+    }
+
+    #[test]
+    fn test_apply_dsp_profile_disables_scout_before_writing_dsp_even_when_target_uses_scout() {
+        use std::sync::Arc;
+
+        struct RecordingDevice {
+            writes: Arc<Mutex<Vec<[u8; HID_REPORT_LEN]>>>,
+        }
+        impl G6HidDevice for RecordingDevice {
+            fn write_report(&self, data: &[u8; HID_REPORT_LEN]) -> Result<(), HidError> {
+                self.writes.lock().unwrap().push(*data);
+                Ok(())
+            }
+            fn read_report(&self, _timeout_ms: i32) -> Result<Option<Vec<u8>>, HidError> {
+                Ok(None)
+            }
+        }
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut dev: Option<Box<dyn G6HidDevice>> = Some(Box::new(RecordingDevice {
+            writes: Arc::clone(&writes),
+        }));
+        let mut opener = MockOpener {
+            attempts: 0,
+            outcomes: VecDeque::new(),
+        };
+        let mut snap = HidSnapshot {
+            connection: HidConnectionState::Connected,
+            scout_active: true,
+            ..Default::default()
+        };
+
+        handle_command(
+            &mut opener,
+            &mut dev,
+            &mut snap,
+            G6Command::ApplyDspProfile {
+                sbx_master: true,
+                scout_mode: true,
+                sbx: SbxState::default(),
+                eq: EqState::default(),
+            },
+            &|_, _| {},
+        )
+        .unwrap();
+
+        let sent = writes.lock().unwrap();
+        let scout_off = sent
+            .iter()
+            .position(|p| p[2] == 0x26 && p[5] == GLOBAL_MODE_SCOUT && p[7] == 0x00)
+            .expect("must disable Scout before writing DSP");
+        let first_dsp = sent
+            .iter()
+            .position(|p| p[2] == 0x12 && p[5] == DSP_FAMILY_PLAYBACK)
+            .expect("DSP write");
+        let scout_on = sent
+            .iter()
+            .rposition(|p| p[2] == 0x26 && p[5] == GLOBAL_MODE_SCOUT && p[7] == 0x01)
+            .expect("must re-enable Scout after writing DSP");
+        assert!(scout_off < first_dsp && first_dsp < scout_on);
     }
 }

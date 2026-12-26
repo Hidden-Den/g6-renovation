@@ -351,9 +351,9 @@ export function App() {
     void runAction(() => g6Api.refreshState());
   }, [runAction]);
 
-  const runDspQuiet = useCallback((fn: () => Promise<AppStateSnapshot>) => {
+  const runDspQuiet = useCallback((fn: () => Promise<AppStateSnapshot>): Promise<void> => {
     const seq = ++dspSeqRef.current;
-    void fn()
+    return fn()
       .then((next) => {
         if (seq === dspSeqRef.current) {
           setState(next);
@@ -529,11 +529,15 @@ export function App() {
         label: t("palette.toggleDirect"),
         run: () => handleSetDirectMode(!state.hid.directMode),
       },
-      {
-        id: "act-scout",
-        label: t("palette.toggleScout"),
-        run: () => handleSetScoutMode(!state.hid.scoutActive),
-      },
+      ...(state.hid.connection === "connected" && !state.hid.directMode
+        ? [
+            {
+              id: "act-scout",
+              label: t("palette.toggleScout"),
+              run: () => handleSetScoutMode(!state.hid.scoutActive),
+            },
+          ]
+        : []),
       {
         id: "act-import",
         label: t("palette.openImport"),
