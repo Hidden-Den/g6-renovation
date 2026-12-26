@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use g6_probe::dsp_probe::probe_sbx_and_eq;
 use g6_probe::hid_transport::{G6HidDevice, HidApiTransport, TransportError};
+use g6_probe::win_audio::run_audio_probe;
 use g6_probe::protocol::{
     build_dac_filter_packets, build_dac_filter_read, build_decoder_mode_packets,
     build_device_flags_read, build_direct_mode_packets, build_dsp_write_and_read,
@@ -64,6 +65,11 @@ enum Cmd {
         aec: Option<OnOff>,
         #[arg(long)]
         mic_boost: Option<String>,
+    },
+    /// Probe Windows Core Audio endpoints, volume, balance, and IPolicyConfig format switching
+    AudioProbe {
+        #[arg(long)]
+        test_tone: bool,
     },
 }
 
@@ -400,6 +406,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = send_and_collect(&dev, &pkt, 600)?;
                 }
             }
+            Ok(())
+        }
+        Cmd::AudioProbe { test_tone } => {
+            let report = run_audio_probe(test_tone)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
     }

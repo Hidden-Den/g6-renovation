@@ -133,24 +133,32 @@ pub fn probe_sbx_and_eq(
         },
     ];
 
-    // 5. Restore baseline
+    // 5. Restore baseline (falls back to safe defaults if snapshot reads returned None)
     if restore {
-        if let Some(v) = orig_eq_b0 {
-            let _ = send_read(dev, &build_dsp_write(DSP_FAMILY_PLAYBACK, EQ_FIRST_BAND_ID, v))?;
-        }
-        if let Some(v) = orig_eq_on {
-            let _ = send_read(dev, &build_dsp_write(DSP_FAMILY_PLAYBACK, EQ_TOGGLE_ID, v))?;
-        }
-        if let Some(v) = orig_cryst_lvl {
-            let _ = send_read(dev, &build_dsp_write(DSP_FAMILY_PLAYBACK, cryst_level, v))?;
-        }
-        if let Some(v) = orig_cryst_on {
-            let _ = send_read(dev, &build_dsp_write(DSP_FAMILY_PLAYBACK, cryst_toggle, v))?;
-        }
-        if let Some(on) = orig_sbx {
-            let restore_sbx = build_global_mode_packets(GLOBAL_MODE_SBX, on);
-            let _ = send_read(dev, &restore_sbx[0])?;
-        }
+        let restore_b0 = orig_eq_b0.unwrap_or(0.0);
+        let restore_eq_on = orig_eq_on.unwrap_or(0.0);
+        let restore_cryst_lvl = orig_cryst_lvl.unwrap_or(0.0);
+        let restore_cryst_on = orig_cryst_on.unwrap_or(0.0);
+        let restore_sbx_on = orig_sbx.unwrap_or(false);
+
+        let _ = send_read(
+            dev,
+            &build_dsp_write(DSP_FAMILY_PLAYBACK, EQ_FIRST_BAND_ID, restore_b0),
+        )?;
+        let _ = send_read(
+            dev,
+            &build_dsp_write(DSP_FAMILY_PLAYBACK, EQ_TOGGLE_ID, restore_eq_on),
+        )?;
+        let _ = send_read(
+            dev,
+            &build_dsp_write(DSP_FAMILY_PLAYBACK, cryst_level, restore_cryst_lvl),
+        )?;
+        let _ = send_read(
+            dev,
+            &build_dsp_write(DSP_FAMILY_PLAYBACK, cryst_toggle, restore_cryst_on),
+        )?;
+        let restore_sbx = build_global_mode_packets(GLOBAL_MODE_SBX, restore_sbx_on);
+        let _ = send_read(dev, &restore_sbx[0])?;
     }
 
     Ok(entries)
@@ -190,11 +198,15 @@ mod tests {
 
     #[test]
     fn test_probe_sbx_and_eq_sends_both_and_restores() {
+        let mock_no_restore = MockHid::new();
+        let _ = probe_sbx_and_eq(&mock_no_restore, false).unwrap();
+
         let mock = MockHid::new();
         let entries = probe_sbx_and_eq(&mock, true).unwrap();
         assert!(!entries.is_empty());
 
         let writes = mock.writes.borrow();
+        let writes_no_restore = mock_no_restore.writes.borrow();
         let has_sbx_on = writes
             .iter()
             .any(|p| p[2] == FAMILY_GLOBAL_MODE && p[5] == GLOBAL_MODE_SBX && p[7] == 0x01);
@@ -231,8 +243,10 @@ mod tests {
             "must not disable SBX before enabling EQ"
         );
         assert!(
-            writes.len() >= 10,
-            "expected snapshot reads, enable writes, verify reads, and restore writes"
+            writes.len() == writes_no_restore.len() + 5,
+            "expected restore=true to append 5 baseline restore writes (got {} vs {})",
+            writes.len(),
+            writes_no_restore.len()
         );
     }
 }
