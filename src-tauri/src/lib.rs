@@ -90,32 +90,42 @@ pub fn run() {
 
             let app_handle_sys = app.handle().clone();
             let sys_backend = Arc::clone(&backend);
+            // Single persistent FIFO worker for ForegroundChanged events so rapid Alt-Tab
+            // never evaluates out of order or spawns unbounded threads during USB re-enum.
+            let (fg_tx, fg_rx) = std::sync::mpsc::channel::<Option<String>>();
+            let fg_app = app.handle().clone();
+            let fg_backend = Arc::clone(&backend);
+            let _ = std::thread::Builder::new()
+                .name("g6-auto-fg-worker".into())
+                .spawn(move || {
+                    while let Ok(mut exe) = fg_rx.recv() {
+                        // Coalesce burst Alt-Tab events to the most recent foreground window
+                        while let Ok(newer) = fg_rx.try_recv() {
+                            exe = newer;
+                        }
+                        let has_proc_rules = fg_backend
+                            .autoprofiles
+                            .lock()
+                            .unwrap()
+                            .rules
+                            .iter()
+                            .any(|r| r.enabled && r.match_mode == AutoMatchMode::RunningProcess);
+                        let running = if has_proc_rules {
+                            running_exe_names()
+                        } else {
+                            HashSet::new()
+                        };
+                        fg_backend.evaluate_autoprofiles(
+                            &fg_app,
+                            ForegroundUpdate::Changed(exe.as_deref()),
+                            &running,
+                        );
+                    }
+                });
             let (pump, hotkey_errors) =
                 SystemEventPump::start(autoprofiles_cfg.hotkeys, move |event| match event {
                     SystemEvent::ForegroundChanged(exe) => {
-                        let st = Arc::clone(&sys_backend);
-                        let ah = app_handle_sys.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("g6-auto-fg".into())
-                            .spawn(move || {
-                                let has_proc_rules = st
-                                    .autoprofiles
-                                    .lock()
-                                    .unwrap()
-                                    .rules
-                                    .iter()
-                                    .any(|r| r.enabled && r.match_mode == AutoMatchMode::RunningProcess);
-                                let running = if has_proc_rules {
-                                    running_exe_names()
-                                } else {
-                                    HashSet::new()
-                                };
-                                st.evaluate_autoprofiles(
-                                    &ah,
-                                    ForegroundUpdate::Changed(exe.as_deref()),
-                                    &running,
-                                );
-                            });
+                        let _ = fg_tx.send(exe);
                     }
                     SystemEvent::HotkeyPressed(action) => {
                         sys_backend.handle_hotkey(&app_handle_sys, action);

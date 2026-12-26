@@ -285,7 +285,9 @@ impl AutoProfileEngine {
         }
 
         let matched = config.rules.iter().find(|r| {
-            if !r.enabled {
+            if !r.enabled
+                || (r.profile_id.is_none() && r.output.is_none() && r.direct_mode.is_none())
+            {
                 return false;
             }
             match r.match_mode {

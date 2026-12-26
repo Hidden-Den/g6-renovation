@@ -252,7 +252,7 @@ export function DeviceView({
 
               <input
                 type="color"
-                value={hexDraft.toLowerCase()}
+                value={/^#[0-9a-fA-F]{6}$/.test(hexDraft) ? hexDraft.toLowerCase() : currentHex.toLowerCase()}
                 disabled={hidUnavailable}
                 aria-label={t("device.lightingColor")}
                 onChange={(e) => scheduleColor(e.target.value)}

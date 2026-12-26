@@ -393,6 +393,17 @@ impl BackendState {
                             .is_ok();
                     } else if !target_direct {
                         ok &= apply_dsp_snapshot(&baseline).is_ok();
+                    } else {
+                        let snap = {
+                            let mut store = self.profiles.lock().unwrap();
+                            store.active_profile_id = None;
+                            store.pending_direct_apply = false;
+                            let _ = store.save(&self.profiles_path);
+                            let mut guard = self.snapshot.lock().unwrap();
+                            guard.active_profile_id = None;
+                            guard.clone()
+                        };
+                        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
                     }
                 }
 
@@ -1371,8 +1382,9 @@ pub async fn delete_profile(
     profile_id: String,
 ) -> Result<AppStateSnapshot, CommandError> {
     let snap = {
-        // Lock order invariant: always lock `autoprofiles` before `profiles` before `snapshot`.
+        // Lock order invariant: `autoprofiles` -> `auto_engine` -> `profiles` -> `snapshot`.
         let mut auto_cfg = state.autoprofiles.lock().unwrap();
+        let mut engine = state.auto_engine.lock().unwrap();
         let mut store = state.profiles.lock().unwrap();
         store.delete_custom(&profile_id).map_err(|msg| CommandError {
             code: "ERR_PROFILE_DELETE".into(),
@@ -1383,11 +1395,24 @@ pub async fn delete_profile(
             message: msg,
         })?;
         let mut rules_changed = false;
-        for rule in &mut auto_cfg.rules {
+        let mut removed_ids = Vec::new();
+        auto_cfg.rules.retain_mut(|rule| {
             if rule.profile_id.as_deref() == Some(profile_id.as_str()) {
                 rule.profile_id = None;
                 rules_changed = true;
+                if rule.output.is_none() && rule.direct_mode.is_none() {
+                    removed_ids.push(rule.id.clone());
+                    return false;
+                }
             }
+            true
+        });
+        if engine
+            .active_rule_id
+            .as_deref()
+            .is_some_and(|id| removed_ids.iter().any(|r| r == id))
+        {
+            engine.clear_state();
         }
         if rules_changed {
             let _ = auto_cfg.save(&state.autoprofiles_path);
