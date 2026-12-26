@@ -1,0 +1,107 @@
+//! System tray with quick hardware actions and destroy-on-close window recreation.
+
+use crate::commands::BackendState;
+use crate::protocol::OutputTarget;
+use std::sync::Arc;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{App, AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+
+pub const MENU_OPEN: &str = "tray_open";
+pub const MENU_HP: &str = "tray_hp";
+pub const MENU_SPEAKERS: &str = "tray_speakers";
+pub const MENU_DIRECT: &str = "tray_direct";
+pub const MENU_QUIT: &str = "tray_quit";
+
+/// Show existing `"main"` window or recreate WebView2 window after destroy-on-close.
+pub fn show_or_recreate_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+
+    let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("G6 Renovation")
+        .inner_size(1020.0, 680.0)
+        .min_inner_size(640.0, 480.0)
+        .decorations(false)
+        .resizable(true)
+        .center()
+        .build();
+}
+
+pub fn setup_tray(app: &App) -> tauri::Result<()> {
+    let open_item = MenuItem::with_id(app, MENU_OPEN, "Open G6 Renovation", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let hp_item = MenuItem::with_id(app, MENU_HP, "Headphones", true, None::<&str>)?;
+    let spk_item = MenuItem::with_id(app, MENU_SPEAKERS, "Speakers", true, None::<&str>)?;
+    let direct_item = MenuItem::with_id(app, MENU_DIRECT, "Toggle Direct Mode", true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, MENU_QUIT, "Quit", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open_item,
+            &sep1,
+            &hp_item,
+            &spk_item,
+            &direct_item,
+            &sep2,
+            &quit_item,
+        ],
+    )?;
+
+    let mut builder = TrayIconBuilder::with_id("g6-tray")
+        .tooltip("G6 Renovation")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            MENU_OPEN => show_or_recreate_main_window(app),
+            MENU_HP => {
+                let app_handle = app.clone();
+                let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = st.switch_output_inner(&app_handle, OutputTarget::Headphones);
+                });
+            }
+            MENU_SPEAKERS => {
+                let app_handle = app.clone();
+                let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = st.switch_output_inner(&app_handle, OutputTarget::Speakers);
+                });
+            }
+            MENU_DIRECT => {
+                let app_handle = app.clone();
+                let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
+                tauri::async_runtime::spawn_blocking(move || {
+                    let next = !st.snapshot().hid.direct_mode;
+                    let _ = st.set_direct_mode_inner(&app_handle, next);
+                });
+            }
+            MENU_QUIT => {
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_or_recreate_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
