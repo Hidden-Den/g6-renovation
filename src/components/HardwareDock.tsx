@@ -150,17 +150,17 @@ export function HardwareDock({
   return (
     <section
       aria-label={statusLabel}
-      className="@container bg-paper border border-hairline rounded-[10px] p-2.5 flex flex-col gap-2.5 shrink-0"
+      className="bg-paper border border-hairline rounded-[10px] p-2.5 flex flex-col gap-2.5 shrink-0"
     >
       <div className="flex items-center gap-1.5 min-w-0">
         <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotClass}`} aria-hidden="true" />
-        <span className="text-[0.75rem] font-semibold text-ink truncate">{statusLabel}</span>
+        <span className="text-[0.75rem] font-semibold text-ink min-w-0 flex-1 truncate">{statusLabel}</span>
       </div>
 
       <div
         role="group"
         aria-label={t("dock.output")}
-        className="grid grid-cols-1 @[12.5rem]:grid-cols-2 p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+        className="grid grid-cols-2 p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
       >
         <button
           type="button"

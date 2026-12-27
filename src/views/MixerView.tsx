@@ -171,13 +171,13 @@ export function MixerView({
       </div>
 
       {/* Card 1: L/R Balance & Capture / Monitoring Inputs (NO playback master volume duplicate) */}
-      <div className="@container bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
+      <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
         {/* L / R Balance */}
-        <div className="grid grid-cols-[1fr_auto] @[30rem]:grid-cols-[minmax(9rem,12rem)_1fr_auto] items-center gap-x-3 gap-y-1.5 py-3 border-b border-subtle">
+        <div className="grid grid-cols-[12rem_minmax(0,1fr)_auto] items-center gap-3 py-3 border-b border-subtle">
           <label htmlFor="mixer-balance" className="text-[0.8125rem] font-medium text-ink min-w-0 truncate">
             {t("mixer.balance")}
           </label>
-          <div className="col-span-2 row-start-2 @[30rem]:col-span-1 @[30rem]:row-start-1 @[30rem]:col-start-2 relative flex items-center min-w-0">
+          <div className="relative flex items-center min-w-0">
             <span
               aria-hidden="true"
               className="pointer-events-none absolute left-1/2 -translate-x-1/2 w-px h-3 bg-control"
@@ -221,7 +221,7 @@ export function MixerView({
               className="g6-slider g6-slider-center w-full"
             />
           </div>
-          <div className="col-start-2 row-start-1 @[30rem]:col-start-3 flex items-center gap-2 shrink-0 justify-end">
+          <div className="flex items-center gap-2 shrink-0 justify-end">
             <span className="text-[0.75rem] text-ink-soft tabular-nums min-w-[2.5rem] text-right">
               {formatBalance(balanceDraft)}
             </span>
@@ -254,11 +254,11 @@ export function MixerView({
           return (
             <div
               key={inp.kind}
-              className={`flex flex-wrap items-center gap-3 py-3 ${
+              className={`grid grid-cols-[12rem_minmax(0,1fr)_auto] items-center gap-3 py-3 ${
                 !isLast ? "border-b border-subtle" : ""
               }`}
             >
-              <div className="min-w-[10rem] flex-1 max-w-[13rem]">
+              <div className="min-w-0">
                 <div className="text-[0.8125rem] font-medium text-ink truncate">{label}</div>
                 {inp.endpointName && (
                   <div className="text-[0.6875rem] text-ink-muted truncate mt-0.5">
@@ -269,62 +269,64 @@ export function MixerView({
 
               {active ? (
                 <>
-                  <button
-                    type="button"
-                    aria-label={inp.muted ? t("mixer.inputUnmute") : t("mixer.inputMute")}
-                    aria-pressed={inp.muted}
-                    onClick={() => onSetInputLevel(inp.kind, undefined, !inp.muted)}
-                    className={`w-7 h-7 inline-flex items-center justify-center rounded-md shrink-0 cursor-pointer pressable ${
-                      inp.muted
-                        ? "bg-ink text-panel"
-                        : "text-ink-muted hover:text-ink hover:bg-selection"
-                    }`}
-                  >
-                    {inp.muted ? (
-                      <VolumeX className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    ) : (
-                      <Volume2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    )}
-                  </button>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    step={1}
-                    value={val}
-                    aria-label={label}
-                    aria-valuetext={`${val}%`}
-                    onPointerDown={() => draggingRef.current.add(inp.kind)}
-                    onChange={(e) => {
-                      const next = Number(e.target.value);
-                      setInputDrafts((prev) => ({ ...prev, [inp.kind]: next }));
-                      schedule(inp.kind, () => onSetInputLevel(inp.kind, next, undefined));
-                    }}
-                    onPointerUp={() => {
-                      draggingRef.current.delete(inp.kind);
-                      cancelTimer(inp.kind);
-                      clearInputDraft(inp.kind);
-                      onSetInputLevel(inp.kind, val, undefined);
-                    }}
-                    onPointerCancel={() => {
-                      draggingRef.current.delete(inp.kind);
-                      cancelTimer(inp.kind);
-                      clearInputDraft(inp.kind);
-                    }}
-                    onBlur={() => {
-                      draggingRef.current.delete(inp.kind);
-                      cancelTimer(inp.kind);
-                      clearInputDraft(inp.kind);
-                    }}
-                    style={{ "--slider-pct": `${inp.muted ? 0 : val}%` } as React.CSSProperties}
-                    className={`g6-slider flex-1 min-w-[8rem] ${inp.muted ? "opacity-60" : ""}`}
-                  />
+                  <div className="flex items-center gap-2 min-w-0">
+                    <button
+                      type="button"
+                      aria-label={inp.muted ? t("mixer.inputUnmute") : t("mixer.inputMute")}
+                      aria-pressed={inp.muted}
+                      onClick={() => onSetInputLevel(inp.kind, undefined, !inp.muted)}
+                      className={`w-7 h-7 inline-flex items-center justify-center rounded-md shrink-0 cursor-pointer pressable ${
+                        inp.muted
+                          ? "bg-ink text-panel"
+                          : "text-ink-muted hover:text-ink hover:bg-selection"
+                      }`}
+                    >
+                      {inp.muted ? (
+                        <VolumeX className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      ) : (
+                        <Volume2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      )}
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={val}
+                      aria-label={label}
+                      aria-valuetext={`${val}%`}
+                      onPointerDown={() => draggingRef.current.add(inp.kind)}
+                      onChange={(e) => {
+                        const next = Number(e.target.value);
+                        setInputDrafts((prev) => ({ ...prev, [inp.kind]: next }));
+                        schedule(inp.kind, () => onSetInputLevel(inp.kind, next, undefined));
+                      }}
+                      onPointerUp={() => {
+                        draggingRef.current.delete(inp.kind);
+                        cancelTimer(inp.kind);
+                        clearInputDraft(inp.kind);
+                        onSetInputLevel(inp.kind, val, undefined);
+                      }}
+                      onPointerCancel={() => {
+                        draggingRef.current.delete(inp.kind);
+                        cancelTimer(inp.kind);
+                        clearInputDraft(inp.kind);
+                      }}
+                      onBlur={() => {
+                        draggingRef.current.delete(inp.kind);
+                        cancelTimer(inp.kind);
+                        clearInputDraft(inp.kind);
+                      }}
+                      style={{ "--slider-pct": `${inp.muted ? 0 : val}%` } as React.CSSProperties}
+                      className={`g6-slider flex-1 min-w-0 ${inp.muted ? "opacity-60" : ""}`}
+                    />
+                  </div>
                   <span className="text-[0.75rem] text-ink-soft tabular-nums min-w-[2.5rem] text-right shrink-0">
                     {`${val}%`}
                   </span>
                 </>
               ) : (
-                <div className="flex-1 flex items-center justify-end">
+                <div className="col-span-2 flex items-center justify-end">
                   <span className="px-2 py-0.5 text-[0.6875rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
                     {statusLabel(inp.status)}
                   </span>
@@ -336,7 +338,7 @@ export function MixerView({
 
         {/* Active hotkey mic mute quick row */}
         {audio.micControlAvailable && (
-          <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-t border-subtle">
+          <div className="flex items-center justify-between gap-4 py-3 border-t border-subtle">
             <div className="text-[0.8125rem] font-medium text-ink">
               {t("mixer.micMuteLabel")}
             </div>
@@ -449,15 +451,15 @@ export function MixerView({
         </div>
 
         {/* Mic Boost (0 / 10 / 20 / 30 dB) */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-4 py-3">
+          <div className="min-w-0 flex-1">
             <div className="text-[0.8125rem] font-medium text-ink">{t("mixer.micBoost")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">{t("mixer.micBoostDesc")}</div>
           </div>
           <div
             role="group"
             aria-label={t("mixer.micBoost")}
-            className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+            className="inline-flex p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5 shrink-0"
           >
             {MIC_BOOST_STEPS.map((db) => {
               const active = voice.micBoostDb === db;

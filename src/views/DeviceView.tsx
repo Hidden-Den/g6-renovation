@@ -100,8 +100,8 @@ export function DeviceView({
 
   return (
     <section aria-labelledby="device-heading" className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0 flex-1">
           <h1 id="device-heading" className="text-[1.25rem] font-semibold text-ink leading-[1.2] m-0">
             {t("device.title")}
           </h1>
@@ -121,15 +121,15 @@ export function DeviceView({
 
       {/* Hardware Controls: Dolby Decoder & X-Logo Lighting */}
       <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-4 py-3 border-b border-subtle">
+          <div className="min-w-0 flex-1">
             <div className="text-[0.8125rem] font-medium text-ink">{t("device.decoder")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">{t("device.decoderDesc")}</div>
           </div>
           <div
             role="group"
             aria-label={t("device.decoder")}
-            className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+            className="inline-flex p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5 shrink-0"
           >
             {DECODER_MODES.map((m) => {
               const active = hid.decoderMode === m.id;
@@ -152,8 +152,8 @@ export function DeviceView({
         </div>
 
         <div className="flex flex-col gap-3 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0">
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0 flex-1">
               <label
                 htmlFor="device-lighting-switch"
                 className="text-[0.8125rem] font-medium text-ink cursor-pointer"
@@ -165,7 +165,7 @@ export function DeviceView({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
               <div
                 role="group"
                 aria-label={t("device.lightingMode")}
@@ -227,12 +227,12 @@ export function DeviceView({
           </div>
 
           <div
-            className={`flex flex-wrap items-center justify-between gap-3 transition-opacity ${
+            className={`flex items-center justify-between gap-4 transition-opacity ${
               !hid.lighting.enabled ? "opacity-50" : ""
             }`}
           >
-            <span className="text-[0.75rem] text-ink-muted">{t("device.lightingColor")}</span>
-            <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[0.75rem] text-ink-muted shrink-0">{t("device.lightingColor")}</span>
+            <div className="flex items-center gap-2 shrink-0">
               {COLOR_SWATCHES.map((swatch) => {
                 const selected = currentHex.toUpperCase() === swatch;
                 return (
@@ -287,12 +287,12 @@ export function DeviceView({
         {rows.map((row, i) => (
           <div
             key={row.label}
-            className={`flex flex-wrap items-center justify-between gap-3 py-3 ${
+            className={`flex items-center justify-between gap-4 py-3 ${
               i < rows.length - 1 ? "border-b border-subtle" : ""
             }`}
           >
-            <span className="text-[0.8125rem] font-medium text-ink">{row.label}</span>
-            <span className="text-[0.75rem] text-ink-soft tabular-nums break-all text-right">
+            <span className="text-[0.8125rem] font-medium text-ink shrink-0">{row.label}</span>
+            <span className="text-[0.75rem] text-ink-soft tabular-nums truncate min-w-0 text-right">
               {row.value}
             </span>
           </div>

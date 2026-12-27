@@ -248,8 +248,7 @@ describe("M2 Sound & EQ, Scout Mode, Direct Mode bypass, and SB Command Importer
     const musicItem = scan.items.find((i) => i.name === "Музыка" || i.name === "Music");
     expect(musicItem).toBeDefined();
     const afterImport = await mock.importSbCommandItems([musicItem!]);
-    const imported = afterImport.profiles.find((p) => p.name.includes("· Импорт"));
-    expect(imported).toBeDefined();
+    expect(afterImport.profiles.filter((p) => p.name.startsWith("Музыка") || p.name.startsWith("Music")).length).toBeGreaterThanOrEqual(2);
   });
 });
 
@@ -714,6 +713,8 @@ describe("QA UI/UX polish regressions", () => {
       onApplyProfile: noop,
       onSaveCustomProfile: noop,
       onDeleteProfile: noop,
+      onRenameProfile: noop,
+      onReorderQuickProfiles: noop,
       onOpenCatalog: noop,
       eqMode: "hardware" as const,
       onSetEqMode: noop,
@@ -925,17 +926,19 @@ describe("M5 Sound & EQ Studio", () => {
   it("maintains separate active profiles and DSP snapshots for Headphones and Speakers", async () => {
     const mock = new MockG6Backend();
     const initial = await mock.getState();
-    expect(initial.headphonesProfileId).toBe("hd560s-harman");
-    expect(initial.speakersProfileId).toBe("speakers-21-balanced");
+    expect(initial.headphonesProfileId).toBe("music");
+    expect(initial.speakersProfileId).toBe("music");
+    expect(initial.profiles.find((p) => p.id === "hd560s-harman")).toBeUndefined();
+    expect(initial.profiles.find((p) => p.id === "hd560s-warm")).toBeUndefined();
 
-    await mock.applyProfile("hd560s-warm");
+    await mock.applyProfile("gaming");
     const spk = await mock.setOutput("speakers");
-    expect(spk.activeProfileId).toBe("speakers-21-balanced");
-    expect(spk.headphonesProfileId).toBe("hd560s-warm");
+    expect(spk.activeProfileId).toBe("music");
+    expect(spk.headphonesProfileId).toBe("gaming");
 
     await mock.applyProfile("speakers-21-night");
     const hpAgain = await mock.setOutput("headphones");
-    expect(hpAgain.activeProfileId).toBe("hd560s-warm");
+    expect(hpAgain.activeProfileId).toBe("gaming");
     expect(hpAgain.speakersProfileId).toBe("speakers-21-night");
   });
 
@@ -992,8 +995,9 @@ describe("M5 Sound & EQ Studio", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Каталог|Catalog/ }));
     const dialog = screen.getByRole("dialog");
 
-    // Curated presets tab shows HD 560S & 2.1 presets
-    expect(within(dialog).getByText(/HD 560S · Harman/)).toBeInTheDocument();
+    // Curated presets tab shows core presets and 2.1 presets (no forced HD 560S)
+    expect(within(dialog).queryByText(/HD 560S · Harman/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/HD 560S · Тёплый|HD 560S · Warm/)).not.toBeInTheDocument();
     expect(within(dialog).getByText(/2\.1 · Чистый баланс|2\.1 · Clean Balance/)).toBeInTheDocument();
 
     // AutoEQ tab searches 28 models
@@ -1101,6 +1105,8 @@ describe("M6 Advanced Software DSP", () => {
       onApplyProfile: noop,
       onSaveCustomProfile: noop,
       onDeleteProfile: noop,
+      onRenameProfile: noop,
+      onReorderQuickProfiles: noop,
       onOpenCatalog: noop,
       onRefreshApo: noop,
       onConnectApo: noop,
@@ -1214,5 +1220,118 @@ describe("M6 Advanced Software DSP", () => {
     expect(screen.getByText(en["dock.opticalApoHint"])).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: en["dock.mute"] }));
     expect(onSetOpticalVolume).toHaveBeenCalledWith(-14, true);
+  });
+});
+
+describe("M7 Fixed Layout Stability & Full Preset Management", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.history.replaceState({}, "", "/?tab=sound");
+  });
+
+  it("keeps HardwareDock output toggle unconditionally horizontal (grid-cols-2)", async () => {
+    const { HardwareDock } = await import("../components/HardwareDock");
+    const snap = await new MockG6Backend().getState();
+    const { container } = render(
+      <HardwareDock
+        t={(k) => en[k]}
+        state={snap}
+        busy={false}
+        onSetOutput={() => {}}
+        onSetDirectMode={() => {}}
+        onSetVolume={() => {}}
+        onSetMute={() => {}}
+        onSetOpticalVolume={() => {}}
+      />
+    );
+    const group = within(container).getByRole("group", { name: en["dock.output"] });
+    expect(group.className).toContain("grid-cols-2");
+    expect(group.className).not.toContain("grid-cols-1");
+  });
+
+  it("supports deleting built-in profiles, restoring defaults, renaming any profile, and pinning/reordering", async () => {
+    const mock = new MockG6Backend();
+    const afterDelete = await mock.deleteProfile("music");
+    expect(afterDelete.profiles.find((p) => p.id === "music")).toBeUndefined();
+    expect(afterDelete.deletedBuiltinCount).toBe(1);
+    expect(afterDelete.headphonesQuickIds).not.toContain("music");
+
+    const afterRestore = await mock.restoreBuiltinProfiles();
+    expect(afterRestore.profiles.find((p) => p.id === "music")).toBeDefined();
+    expect(afterRestore.deletedBuiltinCount).toBe(0);
+    expect(afterRestore.profiles.find((p) => p.id === "hd560s-harman")).toBeUndefined();
+
+    const renamed = await mock.renameProfile("gaming", "FPS Custom");
+    expect(renamed.profiles.find((p) => p.id === "gaming")?.name).toBe("FPS Custom");
+    expect(renamed.profiles.find((p) => p.id === "gaming")?.customName).toBe(true);
+
+    const pinned = await mock.setProfilePinned("headphones", "electronic", true);
+    expect(pinned.headphonesQuickIds).toContain("electronic");
+    const reordered = await mock.reorderQuickProfiles("headphones", [
+      "electronic",
+      "gaming",
+      "movie",
+    ]);
+    expect(reordered.headphonesQuickIds).toEqual(["electronic", "gaming", "movie"]);
+  });
+
+  it("prevents AutoEQ 'Импорт 2' bug when deleting and re-importing Sennheiser HD 560S", async () => {
+    const mock = new MockG6Backend();
+    const first = await mock.importAutoeqProfile("sennheiser-hd-560s", true);
+    const addedFirst = first.profiles.find((p) => p.id === first.activeProfileId)!;
+    expect(addedFirst.name).toBe("Sennheiser HD 560S");
+
+    await mock.deleteProfile(addedFirst.id);
+    const second = await mock.importAutoeqProfile("sennheiser-hd-560s", true);
+    const addedSecond = second.profiles.find((p) => p.id === second.activeProfileId)!;
+    expect(addedSecond.name).toBe("Sennheiser HD 560S");
+    expect(addedSecond.name).not.toContain("Импорт");
+  });
+
+  it("renders SoundView with fixed grid-cols-2, inline rename/delete for active profile, and Alt+ArrowRight reorder", async () => {
+    render(<App />);
+    const group = await screen.findByRole("group", { name: /Профили|Profiles/ });
+    const buttonsBefore = within(group).getAllByRole("button");
+    expect(buttonsBefore[0]).toHaveTextContent(/Музыка|Music/);
+
+    // Ensure Music profile is active first before testing inline Rename & Delete
+    fireEvent.click(buttonsBefore[0]);
+    const renameBtn = await screen.findByRole("button", {
+      name: /Переименовать профиль|Rename profile/,
+    });
+
+    // Alt+ArrowRight reorders Music past Gaming
+    fireEvent.keyDown(within(group).getAllByRole("button")[0], { key: "ArrowRight", altKey: true });
+    expect(await screen.findByText(/Порядок обновлён|Order updated/)).toBeInTheDocument();
+    const buttonsAfter = within(group).getAllByRole("button");
+    expect(buttonsAfter[1]).toHaveTextContent(/Музыка|Music/);
+
+    // Rename active built-in profile inline
+    fireEvent.click(renameBtn);
+    const renameInput = await screen.findByRole("textbox", {
+      name: /Переименовать профиль|Rename profile/,
+    });
+    fireEvent.change(renameInput, { target: { value: "My Daily" } });
+    fireEvent.click(screen.getByRole("button", { name: /Готово|Done/ }));
+    expect(await screen.findByRole("button", { name: "My Daily" })).toBeInTheDocument();
+
+    // Delete active built-in profile via inline confirmation
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Удалить профиль|Delete profile/ })
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^(Удалить|Delete)$/ }));
+    await screen.findByRole("button", { name: /Сохранить|Save/ });
+    expect(screen.queryByRole("button", { name: "My Daily" })).not.toBeInTheDocument();
+
+    // Double-clicking an inactive preset chip opens inline rename and persists cleanly
+    const inactiveChip = within(group).getByRole("button", { name: /Кино|Cinema/ });
+    await vi.waitFor(() => expect(inactiveChip).toBeEnabled());
+    fireEvent.doubleClick(inactiveChip);
+    const inactiveRenameInput = await screen.findByRole("textbox", {
+      name: /Переименовать профиль|Rename profile/,
+    });
+    fireEvent.change(inactiveRenameInput, { target: { value: "Late Night Movie" } });
+    fireEvent.click(screen.getByRole("button", { name: /Готово|Done/ }));
+    expect(await screen.findByRole("button", { name: "Late Night Movie" })).toBeInTheDocument();
   });
 });

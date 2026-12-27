@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DEFAULT_BUILTIN_PROFILES, g6Api, isTauriRuntime, normalizeCommandError } from "./api/g6";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import {
+  DEFAULT_BUILTIN_PROFILES,
+  DEFAULT_HEADPHONES_QUICK_IDS,
+  DEFAULT_SPEAKERS_QUICK_IDS,
+  g6Api,
+  isTauriRuntime,
+  normalizeCommandError,
+} from "./api/g6";
 import type {
   AppStateSnapshot,
   AutoEqEntry,
@@ -46,16 +54,19 @@ import { SettingsView } from "./views/SettingsView";
 import { SoundView, type EqViewMode } from "./views/SoundView";
 
 const SIDEBAR_STORAGE_KEY = "app_sidebar_width";
-const SIDEBAR_DEFAULT = 260;
-const SIDEBAR_MIN = 220;
-const SIDEBAR_MAX = 420;
+const SIDEBAR_DEFAULT = 264;
+const SIDEBAR_MIN = 252;
+const SIDEBAR_MAX = 340;
 
 function clampSidebarWidth(w: number): number {
   const maxAllowed =
     typeof window !== "undefined"
-      ? Math.min(SIDEBAR_MAX, Math.floor(window.innerWidth * 0.45))
+      ? Math.max(
+          SIDEBAR_MIN,
+          Math.min(SIDEBAR_MAX, window.innerWidth - 740, Math.floor(window.innerWidth * 0.38))
+        )
       : SIDEBAR_MAX;
-  return Math.round(Math.min(Math.max(SIDEBAR_MIN, maxAllowed), Math.max(SIDEBAR_MIN, w)));
+  return Math.round(Math.min(maxAllowed, Math.max(SIDEBAR_MIN, w)));
 }
 
 function readInitialSidebarWidth(): number {
@@ -174,8 +185,11 @@ const INITIAL_STATE: AppStateSnapshot = {
   sbCommandRunning: false,
   profiles: DEFAULT_BUILTIN_PROFILES,
   activeProfileId: null,
-  headphonesProfileId: "hd560s-harman",
-  speakersProfileId: "speakers-21-balanced",
+  headphonesProfileId: "music",
+  speakersProfileId: "music",
+  headphonesQuickIds: DEFAULT_HEADPHONES_QUICK_IDS,
+  speakersQuickIds: DEFAULT_SPEAKERS_QUICK_IDS,
+  deletedBuiltinCount: 0,
   autoprofiles: {
     enabled: true,
     rules: [],
@@ -324,6 +338,16 @@ export function App() {
 
   useEffect(() => {
     applyZoomValue(zoom, false);
+    if (!isTauriRuntime()) return;
+    try {
+      const availW = Math.max(1020, (window.screen?.availWidth ?? 1920) - 32);
+      const availH = Math.max(660, (window.screen?.availHeight ?? 1080) - 48);
+      const minW = Math.min(availW, Math.round(1020 * Math.max(1, zoom)));
+      const minH = Math.min(availH, Math.round(660 * Math.max(1, zoom)));
+      void getCurrentWindow().setMinSize(new LogicalSize(minW, minH));
+    } catch {
+      // ignore in non-Tauri or unsupported environments
+    }
   }, [zoom]);
 
   // Global keyboard shortcuts: zoom (Ctrl +/-/0) & Ctrl+K command palette
@@ -779,6 +803,42 @@ export function App() {
     [runAction]
   );
 
+  const handleRenameProfile = useCallback(
+    (profileId: string, name: string) =>
+      void runAction(() => g6Api.renameProfile(profileId, name)),
+    [runAction]
+  );
+
+  const handleTogglePinProfile = useCallback(
+    (output: OutputTarget, profileId: string, pinned: boolean) =>
+      void runAction(() => g6Api.setProfilePinned(output, profileId, pinned)),
+    [runAction]
+  );
+
+  const handleApplyAndPinProfile = useCallback(
+    (output: OutputTarget, profileId: string) =>
+      void runAction(async () => {
+        const list =
+          output === "speakers" ? state.speakersQuickIds : state.headphonesQuickIds;
+        if (!list.includes(profileId)) {
+          await g6Api.setProfilePinned(output, profileId, true);
+        }
+        return g6Api.applyProfile(profileId);
+      }),
+    [runAction, state.speakersQuickIds, state.headphonesQuickIds]
+  );
+
+  const handleReorderQuickProfiles = useCallback(
+    (output: OutputTarget, profileIds: string[]) =>
+      void runAction(() => g6Api.reorderQuickProfiles(output, profileIds)),
+    [runAction]
+  );
+
+  const handleRestoreBuiltinProfiles = useCallback(
+    () => void runAction(() => g6Api.restoreBuiltinProfiles()),
+    [runAction]
+  );
+
   const handleScanImports = useCallback((customDir?: string) => {
     setImportLoading(true);
     void g6Api
@@ -1166,6 +1226,8 @@ export function App() {
                   onApplyProfile={handleApplyProfile}
                   onSaveCustomProfile={handleSaveCustomProfile}
                   onDeleteProfile={handleDeleteProfile}
+                  onRenameProfile={handleRenameProfile}
+                  onReorderQuickProfiles={handleReorderQuickProfiles}
                   onOpenCatalog={handleOpenCatalog}
                   onRefreshApo={handleRefreshApo}
                   onConnectApo={handleConnectApo}
@@ -1318,6 +1380,13 @@ export function App() {
         initialTab={catalogTab}
         profiles={state.profiles}
         activeProfileId={state.activeProfileId}
+        currentOutput={state.hid.output}
+        quickProfileIds={
+          state.hid.output === "speakers"
+            ? state.speakersQuickIds
+            : state.headphonesQuickIds
+        }
+        deletedBuiltinCount={state.deletedBuiltinCount}
         autoeqCatalog={autoeqCatalog}
         sbLoading={importLoading}
         sbImporting={importing}
@@ -1325,7 +1394,11 @@ export function App() {
         onScanSb={handleScanImports}
         onImportSb={handleImportItems}
         onApplyProfile={handleApplyProfile}
+        onApplyAndPinProfile={handleApplyAndPinProfile}
         onDeleteProfile={handleDeleteProfile}
+        onRenameProfile={handleRenameProfile}
+        onTogglePinProfile={handleTogglePinProfile}
+        onRestoreBuiltinProfiles={handleRestoreBuiltinProfiles}
         onImportAutoeq={handleImportAutoeq}
         onPreviewTxt={handlePreviewTxt}
         onImportTxt={handleImportTxt}

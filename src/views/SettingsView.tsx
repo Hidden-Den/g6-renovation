@@ -98,8 +98,8 @@ export function SettingsView({
 
       <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
         {/* Theme */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-4 py-3 border-b border-subtle">
+          <div className="min-w-0 flex-1">
             <div className="text-[0.8125rem] font-medium text-ink">{t("settings.theme")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">{t("settings.themeDesc")}</div>
           </div>
@@ -128,8 +128,8 @@ export function SettingsView({
         </div>
 
         {/* Language */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-4 py-3 border-b border-subtle">
+          <div className="min-w-0 flex-1">
             <div className="text-[0.8125rem] font-medium text-ink">{t("settings.language")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
               {t("settings.languageDesc")}
@@ -168,8 +168,8 @@ export function SettingsView({
         </div>
 
         {/* Smart rem Zoom */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-4 py-3 border-b border-subtle">
+          <div className="min-w-0 flex-1">
             <div className="text-[0.8125rem] font-medium text-ink">{t("settings.zoom")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">{t("settings.zoomDesc")}</div>
           </div>
@@ -208,8 +208,8 @@ export function SettingsView({
         </div>
 
         {/* Destroy-on-close tray toggle */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-4 py-3 border-b border-subtle">
+          <div className="min-w-0 flex-1">
             <label
               htmlFor="settings-destroy-on-close"
               className="text-[0.8125rem] font-medium text-ink cursor-pointer"
@@ -242,8 +242,8 @@ export function SettingsView({
         </div>
 
         {/* Autostart with Windows (HKCU\...\Run) */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-4 py-3 border-b border-subtle">
+          <div className="min-w-0 flex-1">
             <label
               htmlFor="settings-autostart"
               className="text-[0.8125rem] font-medium text-ink cursor-pointer"
@@ -276,8 +276,8 @@ export function SettingsView({
         </div>
 
         {/* Native Windows Toast Notifications */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-4 py-3">
+          <div className="min-w-0 flex-1">
             <label
               htmlFor="settings-notifications"
               className="text-[0.8125rem] font-medium text-ink cursor-pointer"
@@ -312,8 +312,8 @@ export function SettingsView({
 
       {/* Diagnostics */}
       <div className="bg-paper border border-hairline rounded-[10px] px-4 py-3 flex flex-col gap-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[0.8125rem] font-medium text-ink">
                 {t("settings.diagnostics")}
@@ -336,7 +336,7 @@ export function SettingsView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={onOpenLogs}

@@ -71,8 +71,8 @@ export function SoftwareDspPanel({
       aria-labelledby="apo-heading"
       className="bg-paper border border-hairline rounded-[10px] p-3.5 flex flex-col gap-3 min-w-0"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-subtle">
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
+      <div className="flex items-center justify-between gap-3 pb-2 border-b border-subtle">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           <h2 id="apo-heading" className="text-[0.8125rem] font-semibold text-ink m-0 truncate">
             {t("sound.apoTitle")}
           </h2>
@@ -121,8 +121,8 @@ export function SoftwareDspPanel({
       </div>
 
       {!isInstalled && (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-[0.75rem] text-ink-muted m-0 min-w-0 break-all">
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-[0.75rem] text-ink-muted m-0 min-w-0 flex-1 truncate">
             {t("sound.apoMissingDesc")}
           </p>
           <button
@@ -137,8 +137,8 @@ export function SoftwareDspPanel({
       )}
 
       {isInstalled && !isConnected && (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-[0.75rem] text-ink-muted m-0 min-w-0">
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-[0.75rem] text-ink-muted m-0 min-w-0 flex-1">
             {t("sound.apoReadyDesc")}
           </p>
           <button
@@ -168,12 +168,12 @@ export function SoftwareDspPanel({
           </div>
 
           <div
-            className={`flex flex-wrap items-center justify-between gap-2.5 transition-opacity duration-150 ${
+            className={`flex items-center justify-between gap-3 transition-opacity duration-150 ${
               !settings.enabled ? "opacity-55" : ""
             }`}
           >
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <span className="text-[0.75rem] font-medium text-ink">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <span className="text-[0.75rem] font-medium text-ink truncate">
                 {t("sound.apoCrossfeed")}
               </span>
               {onSpeakers && (
@@ -185,7 +185,7 @@ export function SoftwareDspPanel({
             <div
               role="group"
               aria-label={t("sound.apoCrossfeed")}
-              className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+              className="inline-flex p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5 shrink-0"
             >
               {CROSSFEED_OPTIONS.map((opt) => {
                 const active = settings.crossfeed === opt.id;
@@ -249,8 +249,8 @@ export function SoftwareDspPanel({
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-subtle">
-            <span className="text-[0.6875rem] text-ink-muted">
+          <div className="flex items-center justify-between gap-3 pt-2 border-t border-subtle">
+            <span className="text-[0.6875rem] text-ink-muted min-w-0 flex-1 truncate">
               {t("sound.apoDisconnectHint")}
             </span>
             <button

@@ -126,12 +126,12 @@ export function OutputView({
 
       <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
         {/* 1. DAC Filter — all 5 verified Cirrus Logic CS43131 filters (Direct Mode only) */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
+        <div className="flex flex-col gap-2 py-3 border-b border-subtle">
           <div className="min-w-0">
             <div className="text-[0.8125rem] font-medium text-ink">{t("output.dacFilter")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">{dacFilterHint}</div>
           </div>
-          <div role="group" aria-label={t("output.dacFilter")} className="flex flex-wrap gap-1.5">
+          <div role="group" aria-label={t("output.dacFilter")} className="flex items-center gap-1.5 flex-wrap">
             {DAC_FILTERS.map((f) => {
               const active = hid.dacFilter === f.id;
               return (
@@ -157,8 +157,8 @@ export function OutputView({
         </div>
 
         {/* 2. Audio Format — dynamic driver-supported formats for active mode & layout */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-4 py-3 border-b border-subtle">
+          <div className="min-w-0 flex-1">
             <div className="text-[0.8125rem] font-medium text-ink">{t("output.audioFormat")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
               {opticalActive
@@ -194,12 +194,12 @@ export function OutputView({
         </div>
 
         {/* 3. Channels + Test Tone */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-4 py-3 border-b border-subtle">
+          <div className="min-w-0 flex-1">
             <div className="text-[0.8125rem] font-medium text-ink">{t("output.channels")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">{channelsHint}</div>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <div
               role="group"
               aria-label={t("output.channels")}
@@ -244,7 +244,7 @@ export function OutputView({
 
         {/* 4. Speaker Connection (Line-Out vs Optical S/PDIF) */}
         <div
-          className={`flex flex-wrap items-center justify-between gap-3 py-3 ${
+          className={`flex items-center justify-between gap-4 py-3 ${
             opticalConfigured ? "border-b border-subtle" : ""
           }`}
         >
@@ -259,7 +259,7 @@ export function OutputView({
           <div
             role="group"
             aria-label={t("output.speakerConn")}
-            className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+            className="inline-flex p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5 shrink-0"
           >
             <button
               type="button"
@@ -296,7 +296,7 @@ export function OutputView({
 
         {/* 5. Optical S/PDIF Out (DSP vs Direct bypass) — shown when Optical is selected */}
         {opticalConfigured && (
-          <div className="flex flex-wrap items-center justify-between gap-3 py-3">
+          <div className="flex items-center justify-between gap-4 py-3">
             <div className="min-w-0 flex-1">
               <div className="text-[0.8125rem] font-medium text-ink">{t("output.spdif")}</div>
               <div className="text-[0.6875rem] text-ink-muted mt-0.5">
@@ -310,7 +310,7 @@ export function OutputView({
             <div
               role="group"
               aria-label={t("output.spdif")}
-              className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+              className="inline-flex p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5 shrink-0"
             >
               <button
                 type="button"

@@ -174,7 +174,7 @@ export function AutoRuleDialog({
             </select>
           </label>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-3 gap-2.5">
             <label className="flex flex-col gap-1">
               <span className="text-[0.75rem] font-medium text-ink">{t("auto.fieldProfile")}</span>
               <select

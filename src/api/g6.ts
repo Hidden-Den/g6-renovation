@@ -156,32 +156,10 @@ function mkSbx(
 const FLAT_SBX = mkSbx(null, null, null, null, null);
 const HD560S_ENTRY = MOCK_AUTOEQ_CATALOG.find((e) => e.id === "sennheiser-hd-560s")!;
 
+export const DEFAULT_HEADPHONES_QUICK_IDS = ["music", "gaming", "movie", "monitor-flat"];
+export const DEFAULT_SPEAKERS_QUICK_IDS = ["music", "movie", "gaming", "night-mode"];
+
 export const DEFAULT_BUILTIN_PROFILES: SoundProfile[] = [
-  {
-    id: "hd560s-harman",
-    name: "Sennheiser HD 560S · Harman",
-    builtin: true,
-    category: "gear",
-    sbxMaster: false,
-    scoutMode: false,
-    sbx: structuredClone(FLAT_SBX),
-    eq: structuredClone(HD560S_ENTRY.eq),
-    parametricEq: structuredClone(HD560S_ENTRY.parametricEq),
-    recommendedOutput: "headphones",
-    source: "oratory1990",
-  },
-  {
-    id: "hd560s-warm",
-    name: "Sennheiser HD 560S · Тёплый",
-    builtin: true,
-    category: "gear",
-    sbxMaster: false,
-    scoutMode: false,
-    sbx: structuredClone(FLAT_SBX),
-    eq: { enabled: true, preamp: -4, bands: [4, 3.5, 1.5, 0.5, 0, -0.5, -1, -3, -1, 0.5] },
-    recommendedOutput: "headphones",
-    source: "curated",
-  },
   {
     id: "speakers-21-balanced",
     name: "Колонки 2.1 · Чистый баланс",
@@ -495,6 +473,7 @@ export class MockG6Backend {
   private state: AppStateSnapshot;
   private listeners = new Set<(snap: AppStateSnapshot) => void>();
   private channelTestListeners = new Set<(ch: string | null) => void>();
+  private deletedBuiltinIds = new Set<string>();
 
   constructor(initial?: Partial<AppStateSnapshot>) {
     const params =
@@ -515,7 +494,7 @@ export class MockG6Backend {
     const apoConnected = apoParam === "connected" || doubleEqParam;
 
     const initialProfile = structuredClone(
-      opticalParam ? DEFAULT_BUILTIN_PROFILES[2] : DEFAULT_BUILTIN_PROFILES[0]
+      DEFAULT_BUILTIN_PROFILES.find((p) => p.id === "music") ?? DEFAULT_BUILTIN_PROFILES[0]
     );
     const defaultPeq = padPeqBands(structuredClone(HD560S_ENTRY.parametricEq));
 
@@ -616,9 +595,12 @@ export class MockG6Backend {
       },
       sbCommandRunning: sbConflict,
       profiles: structuredClone(DEFAULT_BUILTIN_PROFILES),
-      activeProfileId: opticalParam ? "speakers-21-balanced" : "hd560s-harman",
-      headphonesProfileId: "hd560s-harman",
-      speakersProfileId: "speakers-21-balanced",
+      activeProfileId: "music",
+      headphonesProfileId: "music",
+      speakersProfileId: "music",
+      headphonesQuickIds: [...DEFAULT_HEADPHONES_QUICK_IDS],
+      speakersQuickIds: [...DEFAULT_SPEAKERS_QUICK_IDS],
+      deletedBuiltinCount: 0,
       autoprofiles: {
         enabled: true,
         rules: emptyRules
@@ -1091,15 +1073,26 @@ export class MockG6Backend {
       source: "user",
     });
     this.setActiveProfileForOutput(this.state.hid.output, id);
+    const listKey =
+      this.state.hid.output === "speakers" ? "speakersQuickIds" : "headphonesQuickIds";
+    if (!this.state[listKey].includes(id)) {
+      this.state[listKey].push(id);
+    }
     return this.emit();
   }
 
   async deleteProfile(profileId: string): Promise<AppStateSnapshot> {
-    const idx = this.state.profiles.findIndex((p) => p.id === profileId && !p.builtin);
+    const idx = this.state.profiles.findIndex((p) => p.id === profileId);
     if (idx < 0) {
-      throw { code: "ERR_PROFILE_DELETE", message: "Cannot delete profile" } satisfies CommandError;
+      throw { code: "ERR_PROFILE_DELETE", message: "Profile not found" } satisfies CommandError;
     }
-    this.state.profiles.splice(idx, 1);
+    const [removed] = this.state.profiles.splice(idx, 1);
+    if (removed.builtin) {
+      this.deletedBuiltinIds.add(removed.id);
+      this.state.deletedBuiltinCount = this.deletedBuiltinIds.size;
+    }
+    this.state.headphonesQuickIds = this.state.headphonesQuickIds.filter((id) => id !== profileId);
+    this.state.speakersQuickIds = this.state.speakersQuickIds.filter((id) => id !== profileId);
     if (this.state.activeProfileId === profileId) {
       this.state.activeProfileId = null;
     }
@@ -1108,6 +1101,83 @@ export class MockG6Backend {
     }
     if (this.state.speakersProfileId === profileId) {
       this.state.speakersProfileId = null;
+    }
+    return this.emit();
+  }
+
+  async renameProfile(profileId: string, name: string): Promise<AppStateSnapshot> {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      throw { code: "ERR_PROFILE_RENAME", message: "Profile name cannot be empty" } satisfies CommandError;
+    }
+    if (trimmed.length > 64) {
+      throw { code: "ERR_PROFILE_RENAME", message: "Profile name is too long" } satisfies CommandError;
+    }
+    const lower = trimmed.toLowerCase();
+    if (
+      this.state.profiles.some(
+        (p) => p.id !== profileId && p.name.trim().toLowerCase() === lower
+      )
+    ) {
+      throw {
+        code: "ERR_PROFILE_RENAME",
+        message: "A profile with this name already exists",
+      } satisfies CommandError;
+    }
+    const target = this.state.profiles.find((p) => p.id === profileId);
+    if (!target) {
+      throw { code: "ERR_PROFILE_RENAME", message: "Profile not found" } satisfies CommandError;
+    }
+    target.name = trimmed;
+    target.customName = true;
+    return this.emit();
+  }
+
+  async setProfilePinned(
+    output: OutputTarget,
+    profileId: string,
+    pinned: boolean
+  ): Promise<AppStateSnapshot> {
+    if (!this.state.profiles.some((p) => p.id === profileId)) {
+      throw { code: "ERR_PROFILE_PIN", message: "Profile not found" } satisfies CommandError;
+    }
+    const listKey = output === "speakers" ? "speakersQuickIds" : "headphonesQuickIds";
+    const list = this.state[listKey];
+    if (pinned) {
+      if (!list.includes(profileId)) list.push(profileId);
+    } else {
+      this.state[listKey] = list.filter((id) => id !== profileId);
+    }
+    return this.emit();
+  }
+
+  async reorderQuickProfiles(
+    output: OutputTarget,
+    profileIds: string[]
+  ): Promise<AppStateSnapshot> {
+    const seen = new Set<string>();
+    const next: string[] = [];
+    for (const id of profileIds) {
+      if (!this.state.profiles.some((p) => p.id === id)) {
+        throw { code: "ERR_PROFILE_REORDER", message: "Profile not found" } satisfies CommandError;
+      }
+      if (!seen.has(id)) {
+        seen.add(id);
+        next.push(id);
+      }
+    }
+    const listKey = output === "speakers" ? "speakersQuickIds" : "headphonesQuickIds";
+    this.state[listKey] = next;
+    return this.emit();
+  }
+
+  async restoreBuiltinProfiles(): Promise<AppStateSnapshot> {
+    this.deletedBuiltinIds.clear();
+    this.state.deletedBuiltinCount = 0;
+    for (const builtin of DEFAULT_BUILTIN_PROFILES) {
+      if (!this.state.profiles.some((p) => p.id === builtin.id)) {
+        this.state.profiles.push(structuredClone(builtin));
+      }
     }
     return this.emit();
   }
@@ -1139,6 +1209,11 @@ export class MockG6Backend {
       recommendedOutput: "headphones",
       source: entry.source,
     });
+    const listKey =
+      this.state.hid.output === "speakers" ? "speakersQuickIds" : "headphonesQuickIds";
+    if (!this.state[listKey].includes(id)) {
+      this.state[listKey].push(id);
+    }
     if (applyNow) {
       return this.applyProfile(id);
     }
@@ -1176,6 +1251,11 @@ export class MockG6Backend {
       recommendedOutput: "headphones",
       source: "txt_import",
     });
+    const listKey =
+      this.state.hid.output === "speakers" ? "speakersQuickIds" : "headphonesQuickIds";
+    if (!this.state[listKey].includes(id)) {
+      this.state[listKey].push(id);
+    }
     if (applyNow) {
       return this.applyProfile(id);
     }
@@ -1191,19 +1271,14 @@ export class MockG6Backend {
   }
 
   async importSbCommandItems(items: SbImportCandidate[]): Promise<AppStateSnapshot> {
+    const listKey =
+      this.state.hid.output === "speakers" ? "speakersQuickIds" : "headphonesQuickIds";
     for (const item of items) {
-      const existing = [
-        ...this.state.profiles.map((p) => p.name),
-        "Музыка",
-        "Music",
-        "Игры",
-        "Gaming",
-        "Кино",
-        "Movie",
-      ];
+      const existing = this.state.profiles.map((p) => p.name);
       const finalName = resolveImportName(existing, item.name);
+      const id = `import-${this.state.profiles.length + 1}`;
       this.state.profiles.push({
-        id: `import-${this.state.profiles.length + 1}`,
+        id,
         name: finalName,
         builtin: false,
         category: "custom",
@@ -1215,6 +1290,9 @@ export class MockG6Backend {
           : { enabled: false, preamp: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
         source: "sb_command",
       });
+      if (!this.state[listKey].includes(id)) {
+        this.state[listKey].push(id);
+      }
     }
     return this.emit();
   }
@@ -1617,6 +1695,33 @@ export const g6Api = {
     return isTauriRuntime()
       ? invoke("delete_profile", { profileId })
       : mockBackend.deleteProfile(profileId);
+  },
+  async renameProfile(profileId: string, name: string): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("rename_profile", { profileId, name })
+      : mockBackend.renameProfile(profileId, name);
+  },
+  async setProfilePinned(
+    output: OutputTarget,
+    profileId: string,
+    pinned: boolean
+  ): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_profile_pinned", { output, profileId, pinned })
+      : mockBackend.setProfilePinned(output, profileId, pinned);
+  },
+  async reorderQuickProfiles(
+    output: OutputTarget,
+    profileIds: string[]
+  ): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("reorder_quick_profiles", { output, profileIds })
+      : mockBackend.reorderQuickProfiles(output, profileIds);
+  },
+  async restoreBuiltinProfiles(): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("restore_builtin_profiles")
+      : mockBackend.restoreBuiltinProfiles();
   },
   async getAutoeqCatalog(): Promise<AutoEqEntry[]> {
     return isTauriRuntime() ? invoke("get_autoeq_catalog") : mockBackend.getAutoeqCatalog();

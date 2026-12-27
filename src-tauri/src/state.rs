@@ -160,6 +160,12 @@ pub struct AppStateSnapshot {
     pub headphones_profile_id: Option<String>,
     #[serde(default)]
     pub speakers_profile_id: Option<String>,
+    #[serde(default)]
+    pub headphones_quick_ids: Vec<String>,
+    #[serde(default)]
+    pub speakers_quick_ids: Vec<String>,
+    #[serde(default)]
+    pub deleted_builtin_count: usize,
     pub autoprofiles: AutoProfilesConfig,
     pub autostart_enabled: bool,
     pub hotkey_errors: Vec<String>,
