@@ -1453,4 +1453,38 @@ describe("M8 Mode Coherence, Optical Direct Guard, Per-Output PEQ & Reset All De
     fireEvent.click(screen.getByRole("button", { name: /Подтвердить сброс|Confirm reset/ }));
     expect(await screen.findByText(/Сброшено|Reset complete/)).toBeInTheDocument();
   });
+
+  it("switches window close behavior modes and resets back to hide_to_tray", async () => {
+    window.history.replaceState({}, "", "/?tab=settings");
+    render(<App />);
+    const group = await screen.findByRole("group", { name: /При закрытии окна|On window close/ });
+    const toTrayBtn = within(group).getByRole("button", { name: /В трей|To tray/ });
+    const unloadBtn = within(group).getByRole("button", { name: /Выгружать UI|Unload UI/ });
+    const quitBtn = within(group).getByRole("button", { name: /Выход|Quit/ });
+
+    expect(toTrayBtn).toHaveAttribute("aria-pressed", "true");
+    expect(unloadBtn).toHaveAttribute("aria-pressed", "false");
+    expect(quitBtn).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(unloadBtn);
+    expect(await within(group).findByRole("button", { name: /Выгружать UI|Unload UI/ })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    expect(screen.getByText(/WebView2/)).toBeInTheDocument();
+
+    fireEvent.click(quitBtn);
+    expect(await within(group).findByRole("button", { name: /Выход|Quit/ })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Сбросить всё|Reset all/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Подтвердить сброс|Confirm reset/ }));
+    expect(await screen.findByText(/Сброшено|Reset complete/)).toBeInTheDocument();
+    expect(within(group).getByRole("button", { name: /В трей|To tray/ })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+  });
 });

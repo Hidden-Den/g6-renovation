@@ -270,9 +270,12 @@ export interface SoftwareDspStatus {
   opticalVolumeActive: boolean;
 }
 
+export type CloseBehavior = "hide_to_tray" | "unload_ui" | "quit";
+
 export interface PersistedState {
   headphones: OutputVolumeMemory;
   speakers: OutputVolumeMemory;
+  closeBehavior: CloseBehavior;
   destroyOnClose: boolean;
   balance: number;
   notificationsEnabled: boolean;

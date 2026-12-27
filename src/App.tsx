@@ -13,6 +13,7 @@ import type {
   AutoEqEntry,
   AutoProfileRule,
   ChannelLayout,
+  CloseBehavior,
   CommandError,
   CrossfeedMode,
   DacFilter,
@@ -168,7 +169,8 @@ const INITIAL_STATE: AppStateSnapshot = {
   outputMemory: {
     headphones: { volume: 30, muted: false },
     speakers: { volume: 40, muted: false },
-    destroyOnClose: true,
+    closeBehavior: "hide_to_tray",
+    destroyOnClose: false,
     balance: 0,
     notificationsEnabled: true,
     speakerConnection: "line_out",
@@ -344,15 +346,25 @@ export function App() {
   useEffect(() => {
     applyZoomValue(zoom, false);
     if (!isTauriRuntime()) return;
-    try {
-      const availW = Math.max(1020, (window.screen?.availWidth ?? 1920) - 32);
-      const availH = Math.max(660, (window.screen?.availHeight ?? 1080) - 48);
-      const minW = Math.min(availW, Math.round(1020 * Math.max(1, zoom)));
-      const minH = Math.min(availH, Math.round(660 * Math.max(1, zoom)));
-      void getCurrentWindow().setMinSize(new LogicalSize(minW, minH));
-    } catch {
-      // ignore in non-Tauri or unsupported environments
-    }
+    let cancelled = false;
+    const syncMinSize = async () => {
+      try {
+        const win = getCurrentWindow();
+        if (await win.isMaximized()) return;
+        if (cancelled) return;
+        const availW = Math.max(1020, (window.screen?.availWidth ?? 1920) - 32);
+        const availH = Math.max(660, (window.screen?.availHeight ?? 1080) - 48);
+        const minW = Math.min(availW, Math.round(1020 * Math.max(1, zoom)));
+        const minH = Math.min(availH, Math.round(660 * Math.max(1, zoom)));
+        await win.setMinSize(new LogicalSize(minW, minH));
+      } catch {
+        // ignore in non-Tauri or unsupported environments
+      }
+    };
+    void syncMinSize();
+    return () => {
+      cancelled = true;
+    };
   }, [zoom]);
 
   // Global keyboard shortcuts: zoom (Ctrl +/-/0) & Ctrl+K command palette
@@ -539,8 +551,8 @@ export function App() {
       });
   }, []);
 
-  const handleSetDestroyOnClose = useCallback(
-    (enabled: boolean) => void runAction(() => g6Api.setDestroyOnClose(enabled)),
+  const handleSetCloseBehavior = useCallback(
+    (behavior: CloseBehavior) => void runAction(() => g6Api.setCloseBehavior(behavior)),
     [runAction]
   );
 
@@ -1367,8 +1379,8 @@ export function App() {
                   onZoomIn={() => updateZoom(zoom + ZOOM_STEP_BUTTON)}
                   onZoomOut={() => updateZoom(zoom - ZOOM_STEP_BUTTON)}
                   onZoomReset={() => updateZoom(1.0)}
-                  destroyOnClose={state.outputMemory.destroyOnClose}
-                  onSetDestroyOnClose={handleSetDestroyOnClose}
+                  closeBehavior={state.outputMemory.closeBehavior}
+                  onSetCloseBehavior={handleSetCloseBehavior}
                   autostartEnabled={state.autostartEnabled}
                   onSetAutostart={handleSetAutostart}
                   notificationsEnabled={state.outputMemory.notificationsEnabled}

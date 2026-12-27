@@ -7,6 +7,7 @@ import type {
   AutoEqEntry,
   AutoProfileRule,
   ChannelLayout,
+  CloseBehavior,
   CommandError,
   CrossfeedMode,
   DacFilter,
@@ -581,7 +582,8 @@ export class MockG6Backend {
       outputMemory: {
         headphones: { volume: 68, muted: false },
         speakers: { volume: 42, muted: false },
-        destroyOnClose: true,
+        closeBehavior: "hide_to_tray",
+        destroyOnClose: false,
         balance: 0,
         notificationsEnabled: true,
         speakerConnection: opticalParam ? "optical" : "line_out",
@@ -989,8 +991,9 @@ export class MockG6Backend {
     }
   }
 
-  async setDestroyOnClose(enabled: boolean): Promise<AppStateSnapshot> {
-    this.state.outputMemory.destroyOnClose = enabled;
+  async setCloseBehavior(behavior: CloseBehavior): Promise<AppStateSnapshot> {
+    this.state.outputMemory.closeBehavior = behavior;
+    this.state.outputMemory.destroyOnClose = behavior === "unload_ui";
     return this.emit();
   }
 
@@ -1664,7 +1667,8 @@ export class MockG6Backend {
     this.state.outputMemory = {
       headphones: { volume: 30, muted: false },
       speakers: { volume: 40, muted: false },
-      destroyOnClose: true,
+      closeBehavior: "hide_to_tray",
+      destroyOnClose: false,
       balance: 0,
       notificationsEnabled: true,
       speakerConnection: "line_out",
@@ -1776,10 +1780,10 @@ export const g6Api = {
   async playChannelTest(): Promise<void> {
     return isTauriRuntime() ? invoke("play_channel_test") : mockBackend.playChannelTest();
   },
-  async setDestroyOnClose(enabled: boolean): Promise<AppStateSnapshot> {
+  async setCloseBehavior(behavior: CloseBehavior): Promise<AppStateSnapshot> {
     return isTauriRuntime()
-      ? invoke("set_destroy_on_close", { enabled })
-      : mockBackend.setDestroyOnClose(enabled);
+      ? invoke("set_close_behavior", { behavior })
+      : mockBackend.setCloseBehavior(behavior);
   },
   async setSbxMaster(enabled: boolean): Promise<AppStateSnapshot> {
     return isTauriRuntime()

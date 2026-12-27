@@ -130,6 +130,10 @@ pub fn format_diagnostic_report(
     out.push_str(&format!("autoprofile_rules: {}\n", snapshot.autoprofiles.rules.len()));
     out.push_str(&format!("autostart_enabled: {}\n", autostart_enabled));
     out.push_str(&format!(
+        "close_behavior: {:?}\n",
+        snapshot.output_memory.close_behavior
+    ));
+    out.push_str(&format!(
         "notifications_enabled: {}\n",
         snapshot.output_memory.notifications_enabled
     ));
