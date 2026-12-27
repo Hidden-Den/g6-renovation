@@ -271,7 +271,7 @@ pub fn add_include_line(content: &str, active_dsp_path: &Path) -> String {
     }
     let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = content.to_string();
-    if !out.is_empty() && !out.ends_with('\n') {
+    if !out.trim_start_matches('\u{feff}').is_empty() && !out.ends_with('\n') {
         out.push_str(nl);
     }
     out.push_str(&format!("Include: {}{nl}", active_dsp_path.to_string_lossy()));
@@ -293,11 +293,64 @@ fn add_include_line_with_nl(
     }
     let nl = preferred_nl.unwrap_or_else(|| if content.contains("\r\n") { "\r\n" } else { "\n" });
     let mut out = content.to_string();
-    if !out.is_empty() && !out.ends_with('\n') {
+    if !out.trim_start_matches('\u{feff}').is_empty() && !out.ends_with('\n') {
         out.push_str(nl);
     }
     let target = include_directive_target(config_path, active_dsp_path);
     out.push_str(&format!("Include: {target}{nl}"));
+    out
+}
+
+fn replace_legacy_or_add_include_for(
+    content: &str,
+    config_path: &Path,
+    active_dsp_path: &Path,
+    legacy_path: Option<&Path>,
+) -> String {
+    let active_keys = include_match_keys(config_path, active_dsp_path);
+    let legacy_keys = legacy_path
+        .filter(|lp| {
+            normalize_path_key(&lp.to_string_lossy())
+                != normalize_path_key(&active_dsp_path.to_string_lossy())
+        })
+        .map(|lp| include_match_keys(config_path, lp))
+        .unwrap_or_default();
+
+    let has_bom = content.starts_with('\u{feff}');
+    let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let body = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let had_trailing_nl = body.ends_with('\n');
+    let has_active = body
+        .lines()
+        .any(|line| is_matching_include_any(line, &active_keys));
+
+    let inc_line = format!("Include: {}", include_directive_target(config_path, active_dsp_path));
+    let mut kept: Vec<String> = Vec::new();
+    let mut inserted = has_active;
+    for line in body.lines() {
+        if !legacy_keys.is_empty() && is_matching_include_any(line, &legacy_keys) {
+            if !inserted {
+                kept.push(inc_line.clone());
+                inserted = true;
+            }
+            continue;
+        }
+        kept.push(line.to_string());
+    }
+    let mut out_trail = had_trailing_nl;
+    if !inserted {
+        kept.push(inc_line);
+        out_trail = true;
+    }
+
+    let mut out = String::new();
+    if has_bom {
+        out.push('\u{feff}');
+    }
+    out.push_str(&kept.join(nl));
+    if out_trail && !kept.is_empty() {
+        out.push_str(nl);
+    }
     out
 }
 
@@ -491,15 +544,36 @@ pub fn render_dsp_config(
 pub fn write_active_dsp_atomic(active_dsp_path: &Path, content: &str) -> Result<(), ApoError> {
     let _ = validate_path(active_dsp_path)?;
     if let Some(parent) = active_dsp_path.parent() {
-        fs::create_dir_all(parent).map_err(map_io_err)?;
+        if let Err(err) = fs::create_dir_all(parent) {
+            let mapped = map_io_err(err);
+            if mapped != ApoError::PermissionDenied || !active_dsp_path.is_file() {
+                return Err(mapped);
+            }
+        }
     }
     let tmp = active_dsp_path.with_extension("txt.tmp");
-    fs::write(&tmp, content.as_bytes()).map_err(map_io_err)?;
-    if let Err(err) = fs::rename(&tmp, active_dsp_path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(map_io_err(err));
+    match fs::write(&tmp, content.as_bytes()) {
+        Ok(()) => {
+            if let Err(err) = fs::rename(&tmp, active_dsp_path) {
+                let _ = fs::remove_file(&tmp);
+                let mapped = map_io_err(err);
+                if mapped == ApoError::PermissionDenied && active_dsp_path.is_file() {
+                    return fs::write(active_dsp_path, content.as_bytes()).map_err(map_io_err);
+                }
+                return Err(mapped);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let mapped = map_io_err(err);
+            // Fall back to direct overwrite when the directory blocks creating a sibling .tmp file
+            // but the active DSP file itself is writable.
+            if mapped == ApoError::PermissionDenied && active_dsp_path.is_file() {
+                return fs::write(active_dsp_path, content.as_bytes()).map_err(map_io_err);
+            }
+            Err(mapped)
+        }
     }
-    Ok(())
 }
 
 pub fn connect_apo_files(config_path: &Path, active_dsp_path: &Path) -> Result<bool, ApoError> {
@@ -527,19 +601,16 @@ pub fn connect_apo_files_with_legacy(
         backup_created = true;
     }
     let raw = fs::read_to_string(config_path).map_err(map_io_err)?;
-    let preferred_nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut next = raw.clone();
+    let next = replace_legacy_or_add_include_for(&raw, config_path, active_dsp_path, legacy_path);
+    if next != raw {
+        fs::write(config_path, next.as_bytes()).map_err(map_io_err)?;
+    }
     if let Some(legacy) = legacy_path {
         if normalize_path_key(&legacy.to_string_lossy())
             != normalize_path_key(&active_dsp_path.to_string_lossy())
         {
-            next = remove_include_lines_for(&next, config_path, legacy);
             let _ = fs::remove_file(legacy);
         }
-    }
-    next = add_include_line_with_nl(&next, config_path, active_dsp_path, Some(preferred_nl));
-    if next != raw {
-        fs::write(config_path, next.as_bytes()).map_err(map_io_err)?;
     }
     Ok(backup_created)
 }
@@ -606,10 +677,8 @@ pub fn migrate_legacy_apo_include_if_needed(
     {
         return false;
     }
-    let preferred_nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let without_legacy = remove_include_lines_for(&raw, config_path, legacy_path);
     let migrated =
-        add_include_line_with_nl(&without_legacy, config_path, active_dsp_path, Some(preferred_nl));
+        replace_legacy_or_add_include_for(&raw, config_path, active_dsp_path, Some(legacy_path));
     if migrated != raw && fs::write(config_path, migrated.as_bytes()).is_err() {
         return false;
     }
@@ -717,7 +786,7 @@ fn build_elevated_ps_script(
             "$ErrorActionPreference='Stop';$cfg={cfg};$bak={bak};$dsp={dsp};$inc=('Include: '+{inc_target});\
 $activeKeys=@({active_keys_expr});$legacyKeys=@({legacy_keys_expr});\
 if(-not (Test-Path -LiteralPath $cfg)){{exit 2}};\
-if(-not (Test-Path -LiteralPath $dsp)){{$d=Split-Path -Parent $dsp;if($d -and -not (Test-Path -LiteralPath $d)){{[void](New-Item -ItemType Directory -Force -Path $d)}};[System.IO.File]::WriteAllText($dsp,\"# G6 Renovation DSP idle`n\",(New-Object System.Text.UTF8Encoding($false)))}};\
+if(-not (Test-Path -LiteralPath $dsp)){{$d=Split-Path -Parent $dsp;if($d -and -not (Test-Path -LiteralPath $d)){{[void](New-Item -ItemType Directory -Force -Path $d)}};[System.IO.File]::WriteAllText($dsp,\"# G6 Renovation DSP idle`n\",(New-Object System.Text.UTF8Encoding($false)));& icacls.exe $dsp /grant '*S-1-5-32-545:(M)' | Out-Null}};\
 if(-not (Test-Path -LiteralPath $bak)){{Copy-Item -LiteralPath $cfg -Destination $bak -Force}};\
 $bytes=[System.IO.File]::ReadAllBytes($cfg);\
 $bom=($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF);\
@@ -726,8 +795,12 @@ $body=[System.Text.Encoding]::UTF8.GetString($bytes,$off,$bytes.Length-$off);\
 $nl=if($body.Contains(\"`r`n\")){{\"`r`n\"}}else{{\"`n\"}};\
 $trail=$body.EndsWith(\"`n\");\
 $kept=New-Object System.Collections.Generic.List[string];$has=$false;\
-foreach($line in ($body -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();$drop=$false;if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\','/').Replace('/','\\').ToLowerInvariant();if($activeKeys -contains $p){{$has=$true}}elseif($legacyKeys -contains $p){{$drop=$true}}}};if(-not $drop){{[void]$kept.Add($line)}}}};\
+if($body.Length -gt 0){{\
+foreach($line in ($body -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\','/').Replace('/','\\').ToLowerInvariant();if($activeKeys -contains $p){{$has=$true}}}}}};\
+$inserted=$has;\
+foreach($line in ($body -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\','/').Replace('/','\\').ToLowerInvariant();if($legacyKeys -contains $p){{if(-not $inserted){{[void]$kept.Add($inc);$inserted=$true}};continue}}}};[void]$kept.Add($line)}};\
 if($kept.Count -gt 0 -and $kept[$kept.Count-1] -eq '' -and $trail){{$kept.RemoveAt($kept.Count-1)}};\
+$has=$inserted}};\
 if(-not $has){{[void]$kept.Add($inc);$trail=$true}};\
 $out=($kept -join $nl);if($trail -and $kept.Count -gt 0){{$out+=$nl}};\
 [System.IO.File]::WriteAllText($cfg,$out,(New-Object System.Text.UTF8Encoding($bom)))"
@@ -756,8 +829,9 @@ $body=[System.Text.Encoding]::UTF8.GetString($bytes,$off,$bytes.Length-$off);\
 $nl=if($body.Contains(\"`r`n\")){{\"`r`n\"}}else{{\"`n\"}};\
 $trail=$body.EndsWith(\"`n\");\
 $kept=New-Object System.Collections.Generic.List[string];\
+if($body.Length -gt 0){{\
 foreach($line in ($body -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();$drop=$false;if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\','/').Replace('/','\\').ToLowerInvariant();if($dropKeys -contains $p){{$drop=$true}}}};if(-not $drop){{[void]$kept.Add($line)}}}};\
-if($kept.Count -gt 0 -and $kept[$kept.Count-1] -eq '' -and $trail){{$kept.RemoveAt($kept.Count-1)}};\
+if($kept.Count -gt 0 -and $kept[$kept.Count-1] -eq '' -and $trail){{$kept.RemoveAt($kept.Count-1)}}}};\
 $out=($kept -join $nl);if($trail -and $kept.Count -gt 0){{$out+=$nl}};\
 [System.IO.File]::WriteAllText($cfg,$out,(New-Object System.Text.UTF8Encoding($bom)));\
 if(Test-Path -LiteralPath $dsp){{[System.IO.File]::WriteAllText($dsp,\"# G6 Renovation DSP disconnected`n\",(New-Object System.Text.UTF8Encoding($false)))}}"
@@ -1090,6 +1164,25 @@ mod tests {
         disconnect_apo_files_with_legacy(&cfg, &dsp, Some(&legacy)).unwrap();
         assert_eq!(fs::read_to_string(&cfg).unwrap(), "");
         assert!(bak.is_file());
+
+        // In-place replacement preserves Device: scoping and drops duplicate legacy lines
+        let scoped = format!(
+            "\u{feff}Device: G6\r\nInclude: {}\r\nInclude: {}\r\nDevice: Other\r\nPreamp: -2 dB\r\n",
+            legacy.to_string_lossy(),
+            legacy.to_string_lossy()
+        );
+        let replaced = replace_legacy_or_add_include_for(&scoped, &cfg, &dsp, Some(&legacy));
+        assert_eq!(
+            replaced,
+            "\u{feff}Device: G6\r\nInclude: g6-renovation-dsp.txt\r\nDevice: Other\r\nPreamp: -2 dB\r\n"
+        );
+
+        // BOM-only config.txt must not gain a leading blank line after BOM
+        let bom_only = format!("\u{feff}Include: {}\r\n", legacy.to_string_lossy());
+        assert_eq!(
+            replace_legacy_or_add_include_for(&bom_only, &cfg, &dsp, Some(&legacy)),
+            "\u{feff}Include: g6-renovation-dsp.txt\r\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
