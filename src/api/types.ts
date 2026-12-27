@@ -77,6 +77,11 @@ export type HidConnectionState = "connected" | "reconnecting" | "disconnected";
 
 export type AudioFormatPreset = "pcm32_384" | "pcm24_96" | "pcm24_48";
 
+export interface AudioFormatOption {
+  sampleRate: number;
+  bitsPerSample: number;
+}
+
 export type ChannelLayout = "stereo" | "surround51" | "surround71";
 
 export type SbxEffect =
@@ -171,6 +176,8 @@ export interface AudioSnapshot {
   sampleRate: number;
   bitsPerSample: number;
   channels: number;
+  supportedFormats: AudioFormatOption[];
+  supportedChannelLayouts: ChannelLayout[];
   inputs: InputEndpointSnapshot[];
   micMuted: boolean;
   micControlAvailable: boolean;

@@ -29,9 +29,9 @@ use crate::g6_hid::G6WorkerHandle;
 use crate::state::AppStateSnapshot;
 use crate::system::{get_autostart_enabled, is_system_taskbar_light, log_info, SystemEvent, SystemEventPump};
 use crate::tray::{setup_tray, update_tray_icon_for_theme};
-use crate::win_audio::{read_audio_snapshot, running_exe_names};
+use crate::win_audio::{read_audio_snapshot_for_mode, running_exe_names};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, RunEvent};
@@ -44,7 +44,7 @@ pub fn run() {
             let (autoprofiles_path, autoprofiles_cfg) = initial_autoprofiles_config();
             let running_init = running_exe_names();
             let snapshot = Arc::new(Mutex::new(AppStateSnapshot {
-                audio: read_audio_snapshot().unwrap_or_default(),
+                audio: read_audio_snapshot_for_mode(false).unwrap_or_default(),
                 output_memory: persisted,
                 sb_command_running: running_init.contains("creative.sbcommand.exe"),
                 profiles: profile_store.profiles.clone(),
@@ -80,6 +80,9 @@ pub fn run() {
                     auto_eval_lock: Mutex::new(()),
                     system_pump: Mutex::new(None),
                     flushing_pending_profile: AtomicBool::new(false),
+                    direct_mode_in_flight: AtomicUsize::new(0),
+                    direct_audio_syncing: AtomicBool::new(false),
+                    direct_audio_sync_gen: AtomicU64::new(0),
                     dsp_param_seq: Mutex::new(HashMap::new()),
                     audio_write_lock: Arc::new(Mutex::new(())),
                     volume_seq: AtomicU64::new(0),

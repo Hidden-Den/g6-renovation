@@ -75,6 +75,192 @@ pub enum PolicyErrorKind {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioFormatOption {
+    pub sample_rate: u32,
+    pub bits_per_sample: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SupportedAudioMatrix {
+    pub stereo: Vec<AudioFormatOption>,
+    pub surround51: Vec<AudioFormatOption>,
+    pub surround71: Vec<AudioFormatOption>,
+}
+
+impl SupportedAudioMatrix {
+    pub fn for_layout(&self, layout: ChannelLayout) -> &[AudioFormatOption] {
+        match layout {
+            ChannelLayout::Stereo => &self.stereo,
+            ChannelLayout::Surround51 => &self.surround51,
+            ChannelLayout::Surround71 => &self.surround71,
+        }
+    }
+}
+
+/// SB-Axx1 DSP hardware path on G6 is capped at 96 kHz (higher rates require Direct Mode).
+pub const DSP_MODE_MAX_SAMPLE_RATE: u32 = 96_000;
+
+pub const CANDIDATE_SAMPLE_RATES: [u32; 6] = [384_000, 192_000, 96_000, 88_200, 48_000, 44_100];
+pub const CANDIDATE_BIT_DEPTHS: [u16; 3] = [32, 24, 16];
+pub const CHANNEL_TEST_LABELS: [&str; 8] = ["fl", "fr", "fc", "lfe", "bl", "br", "sl", "sr"];
+pub const CHANNEL_TEST_FREQS: [f64; 8] = [440.0, 523.25, 587.33, 110.0, 493.88, 659.25, 392.0, 698.46];
+
+fn sort_formats_desc(mut list: Vec<AudioFormatOption>) -> Vec<AudioFormatOption> {
+    list.sort_by(|a, b| {
+        b.bits_per_sample
+            .cmp(&a.bits_per_sample)
+            .then_with(|| b.sample_rate.cmp(&a.sample_rate))
+    });
+    list.dedup();
+    list
+}
+
+/// Filter hardware-supported formats & channel layouts for the active G6 operating mode.
+/// - Direct Mode: Stereo only, full driver sample-rate range (up to 384 kHz).
+/// - DSP Mode (SB-Axx1 active): Stereo / 5.1 / 7.1 capped at `DSP_MODE_MAX_SAMPLE_RATE` (96 kHz).
+pub fn filter_capabilities_for_mode(
+    matrix: &SupportedAudioMatrix,
+    current_layout: ChannelLayout,
+    direct_mode: bool,
+) -> (Vec<ChannelLayout>, Vec<AudioFormatOption>) {
+    if direct_mode {
+        let layouts = if matrix.stereo.is_empty() {
+            Vec::new()
+        } else {
+            vec![ChannelLayout::Stereo]
+        };
+        let formats = sort_formats_desc(matrix.stereo.clone());
+        return (layouts, formats);
+    }
+
+    let mut layouts = Vec::new();
+    for layout in [
+        ChannelLayout::Stereo,
+        ChannelLayout::Surround51,
+        ChannelLayout::Surround71,
+    ] {
+        if matrix
+            .for_layout(layout)
+            .iter()
+            .any(|f| f.sample_rate <= DSP_MODE_MAX_SAMPLE_RATE)
+        {
+            layouts.push(layout);
+        }
+    }
+
+    let raw_for_layout = if matrix
+        .for_layout(current_layout)
+        .iter()
+        .any(|f| f.sample_rate <= DSP_MODE_MAX_SAMPLE_RATE)
+    {
+        matrix.for_layout(current_layout)
+    } else {
+        &matrix.stereo
+    };
+    let formats = sort_formats_desc(
+        raw_for_layout
+            .iter()
+            .copied()
+            .filter(|f| f.sample_rate <= DSP_MODE_MAX_SAMPLE_RATE)
+            .collect(),
+    );
+    (layouts, formats)
+}
+
+/// Pick the best compatible format from `formats` preserving user preference when possible:
+/// 1. Exact `(preferred_bits, preferred_rate)` match.
+/// 2. Same `preferred_bits`, highest `sample_rate <= preferred_rate`, else highest rate for that bit depth.
+/// 3. Across all formats, highest `sample_rate <= preferred_rate` (tie-break highest bits), else highest quality entry.
+pub fn pick_compatible_format(
+    formats: &[AudioFormatOption],
+    preferred_bits: u16,
+    preferred_rate: u32,
+) -> Option<AudioFormatOption> {
+    if formats.is_empty() {
+        return None;
+    }
+    if let Some(&exact) = formats
+        .iter()
+        .find(|f| f.bits_per_sample == preferred_bits && f.sample_rate == preferred_rate)
+    {
+        return Some(exact);
+    }
+
+    let same_bits: Vec<AudioFormatOption> = formats
+        .iter()
+        .copied()
+        .filter(|f| f.bits_per_sample == preferred_bits)
+        .collect();
+    if !same_bits.is_empty() {
+        if let Some(best_le) = same_bits
+            .iter()
+            .copied()
+            .filter(|f| f.sample_rate <= preferred_rate)
+            .max_by_key(|f| f.sample_rate)
+        {
+            return Some(best_le);
+        }
+        return same_bits.into_iter().max_by_key(|f| f.sample_rate);
+    }
+
+    if let Some(best_any_le) = formats
+        .iter()
+        .copied()
+        .filter(|f| f.sample_rate <= preferred_rate)
+        .max_by_key(|f| (f.sample_rate, f.bits_per_sample))
+    {
+        return Some(best_any_le);
+    }
+
+    formats
+        .iter()
+        .copied()
+        .max_by_key(|f| (f.bits_per_sample, f.sample_rate))
+}
+
+/// Compute a gentle, clearly audible chime sample in `-1.0..=1.0` for channel `ch`.
+pub fn channel_test_sample(
+    ch: usize,
+    channels: usize,
+    pos: usize,
+    tone_frames: usize,
+    sample_rate: u32,
+) -> f32 {
+    if pos >= tone_frames || tone_frames == 0 || sample_rate == 0 {
+        return 0.0;
+    }
+    let attack_frames = ((sample_rate as f64) * 0.020) as usize;
+    let release_frames = ((sample_rate as f64) * 0.025) as usize;
+    let attack_env = if attack_frames > 0 && pos < attack_frames {
+        let p = pos as f64 / attack_frames as f64;
+        0.5 * (1.0 - (std::f64::consts::PI * p).cos())
+    } else {
+        1.0
+    };
+    let release_env = if release_frames > 0 && pos + release_frames > tone_frames {
+        let rem = tone_frames.saturating_sub(pos) as f64;
+        (rem / release_frames as f64).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let progress = pos as f64 / tone_frames as f64;
+    let decay = (-1.6 * progress).exp();
+    let env = (attack_env * release_env * decay) as f32;
+    let t = pos as f64 / sample_rate as f64;
+    let freq = CHANNEL_TEST_FREQS[ch % CHANNEL_TEST_FREQS.len()];
+    let is_lfe = ch == 3 && channels >= 6;
+    let wave = if is_lfe {
+        (t * freq * std::f64::consts::TAU).sin()
+    } else {
+        0.8 * (t * freq * std::f64::consts::TAU).sin()
+            + 0.2 * (t * freq * 2.0 * std::f64::consts::TAU).sin()
+    };
+    (wave as f32 * 0.22 * env).clamp(-1.0, 1.0)
+}
+
 #[derive(Debug, Error, Clone)]
 pub enum AudioError {
     #[error("Active G6 Windows audio endpoint not found")]
@@ -83,6 +269,8 @@ pub enum AudioError {
     ElevationRequired,
     #[error("Selected audio format is not supported by the device")]
     UnsupportedFormat,
+    #[error("Audio output is muted")]
+    AudioMuted,
     #[error("Channel test tone is already playing")]
     TestToneBusy,
     #[error("Windows Core Audio error: {0}")]
@@ -203,6 +391,10 @@ pub struct AudioSnapshot {
     pub sample_rate: u32,
     pub bits_per_sample: u16,
     pub channels: u16,
+    #[serde(default)]
+    pub supported_formats: Vec<AudioFormatOption>,
+    #[serde(default)]
+    pub supported_channel_layouts: Vec<ChannelLayout>,
     #[serde(default = "default_inputs_snapshot")]
     pub inputs: Vec<InputEndpointSnapshot>,
     #[serde(default)]
@@ -265,7 +457,8 @@ mod platform {
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
         eCapture, eConsole, eRender, EDataFlow, IAudioClient, IAudioRenderClient, IMMDevice,
-        IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE,
+        IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+        AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE,
         DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
         WAVEFORMATEXTENSIBLE_0,
     };
@@ -287,6 +480,14 @@ mod platform {
     const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
         fmtid: GUID::from_u128(0x026e516e_b814_414b_83cd_856d6fef4822),
         pid: 2,
+    };
+    const PKEY_AUDIO_ENDPOINT_PHYSICAL_SPEAKERS: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
+        pid: 3,
+    };
+    const PKEY_AUDIO_ENDPOINT_FULL_RANGE_SPEAKERS: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
+        pid: 6,
     };
 
     #[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
@@ -588,7 +789,67 @@ mod platform {
         }
     }
 
-    pub fn read_audio_snapshot() -> Result<AudioSnapshot, AudioError> {
+    unsafe fn supports_pcm_format(
+        client: &IAudioClient,
+        channels: u16,
+        mask: u32,
+        sample_rate: u32,
+        container_bits: u16,
+        valid_bits: u16,
+    ) -> bool {
+        let ext = build_pcm_extensible(channels, sample_rate, container_bits, valid_bits, mask);
+        let fmt_ptr = &ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
+        // Exclusive-mode IsFormatSupported requires ppClosestMatch == NULL and strictly S_OK (0);
+        // S_FALSE (1) satisfies HRESULT::is_ok() but means unsupported.
+        let hr = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, fmt_ptr, None);
+        hr.0 == 0
+    }
+
+    unsafe fn probe_layout_formats(
+        client: &IAudioClient,
+        layout: ChannelLayout,
+    ) -> Vec<AudioFormatOption> {
+        let (channels, mask) = layout.params();
+        let mut out = Vec::new();
+        for &rate in &CANDIDATE_SAMPLE_RATES {
+            for &bits in &CANDIDATE_BIT_DEPTHS {
+                let ok = if bits == 24 {
+                    supports_pcm_format(client, channels, mask, rate, 24, 24)
+                        || supports_pcm_format(client, channels, mask, rate, 32, 24)
+                } else {
+                    supports_pcm_format(client, channels, mask, rate, bits, bits)
+                };
+                if ok {
+                    out.push(AudioFormatOption {
+                        sample_rate: rate,
+                        bits_per_sample: bits,
+                    });
+                }
+            }
+        }
+        sort_formats_desc(out)
+    }
+
+    unsafe fn probe_supported_audio_matrix_on_dev(dev: &IMMDevice) -> SupportedAudioMatrix {
+        let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+            return SupportedAudioMatrix::default();
+        };
+        SupportedAudioMatrix {
+            stereo: probe_layout_formats(&client, ChannelLayout::Stereo),
+            surround51: probe_layout_formats(&client, ChannelLayout::Surround51),
+            surround71: probe_layout_formats(&client, ChannelLayout::Surround71),
+        }
+    }
+
+    pub fn probe_supported_audio_matrix() -> Result<SupportedAudioMatrix, AudioError> {
+        let _com = ComGuard::init()?;
+        unsafe {
+            let (_cand, dev) = find_g6_render_device()?;
+            Ok(probe_supported_audio_matrix_on_dev(&dev))
+        }
+    }
+
+    pub fn read_audio_snapshot_for_mode(direct_mode: bool) -> Result<AudioSnapshot, AudioError> {
         let _com = ComGuard::init()?;
         unsafe {
             let (inputs, mic_muted, mic_control_available) = read_g6_capture_inputs();
@@ -621,9 +882,23 @@ mod platform {
                     sample_rate = base.nSamplesPerSec;
                     bits = base.wBitsPerSample;
                     channels = base.nChannels;
+                    if base.wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16 && usize::from(base.cbSize) >= 22 {
+                        let valid_bits = std::ptr::addr_of!(
+                            (*(fmt_ptr as *const WAVEFORMATEXTENSIBLE)).Samples.wValidBitsPerSample
+                        )
+                        .read_unaligned();
+                        if valid_bits != 0 {
+                            bits = valid_bits;
+                        }
+                    }
                     CoTaskMemFree(Some(fmt_ptr as *const c_void));
                 }
             }
+
+            let channel_layout = ChannelLayout::from_channels(channels);
+            let matrix = probe_supported_audio_matrix_on_dev(&dev);
+            let (supported_channel_layouts, supported_formats) =
+                filter_capabilities_for_mode(&matrix, channel_layout, direct_mode);
 
             Ok(AudioSnapshot {
                 endpoint_found: true,
@@ -632,15 +907,21 @@ mod platform {
                 muted,
                 balance,
                 format: AudioFormatPreset::from_params(sample_rate, bits).unwrap_or_default(),
-                channel_layout: ChannelLayout::from_channels(channels),
+                channel_layout,
                 sample_rate,
                 bits_per_sample: bits,
                 channels,
+                supported_formats,
+                supported_channel_layouts,
                 inputs,
                 mic_muted,
                 mic_control_available,
             })
         }
+    }
+
+    pub fn read_audio_snapshot() -> Result<AudioSnapshot, AudioError> {
+        read_audio_snapshot_for_mode(false)
     }
 
     pub fn set_volume_and_mute_balanced(
@@ -773,18 +1054,32 @@ mod platform {
         }
     }
 
-    pub fn set_format_and_channels(
-        format: AudioFormatPreset,
+    pub fn set_format_and_channels_raw(
+        sample_rate: u32,
+        bits_per_sample: u16,
         layout: ChannelLayout,
     ) -> Result<(), AudioError> {
         let _com = ComGuard::init()?;
         unsafe {
-            let (cand, _dev) = find_g6_render_device()?;
+            let (cand, dev) = find_g6_render_device()?;
             let policy: IPolicyConfig = CoCreateInstance(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL)
                 .map_err(|e| AudioError::Com(e.to_string()))?;
             let dev_id = HSTRING::from(cand.id.as_str());
-            let (sample_rate, container_bits, valid_bits) = format.params();
             let (channels, mask) = layout.params();
+            let (container_bits, valid_bits) = if bits_per_sample == 24 {
+                let packed_ok = dev
+                    .Activate::<IAudioClient>(CLSCTX_ALL, None)
+                    .ok()
+                    .map(|client| supports_pcm_format(&client, channels, mask, sample_rate, 24, 24))
+                    .unwrap_or(true);
+                if packed_ok {
+                    (24, 24)
+                } else {
+                    (32, 24)
+                }
+            } else {
+                (bits_per_sample, bits_per_sample)
+            };
             let endpoint_ext =
                 build_pcm_extensible(channels, sample_rate, container_bits, valid_bits, mask);
             let mix_ext = build_float32_mix_extensible(channels, sample_rate, mask);
@@ -792,6 +1087,26 @@ mod platform {
             let mix_ptr = &mix_ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
             let hr = policy.set_device_format(PCWSTR(dev_id.as_ptr()), endpoint_ptr, mix_ptr);
             if hr.is_ok() {
+                // Keep PhysicalSpeakers & FullRangeSpeakers aligned with the new channel mask
+                // so Windows Audio Engine and Creative APO never route channels with stale masks.
+                let pv = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(mask);
+                for (label, pkey) in [
+                    ("PhysicalSpeakers", PKEY_AUDIO_ENDPOINT_PHYSICAL_SPEAKERS),
+                    ("FullRangeSpeakers", PKEY_AUDIO_ENDPOINT_FULL_RANGE_SPEAKERS),
+                ] {
+                    let p_hr = policy.set_property_value(
+                        PCWSTR(dev_id.as_ptr()),
+                        0,
+                        &pkey as *const _ as *const c_void,
+                        &pv as *const _ as *const c_void,
+                    );
+                    if !p_hr.is_ok() {
+                        crate::system::log_warn(&format!(
+                            "set_property_value({label}, mask=0x{mask:X}) failed: 0x{:08X}",
+                            p_hr.0 as u32
+                        ));
+                    }
+                }
                 return Ok(());
             }
             match classify_policy_hresult(hr.0) {
@@ -805,11 +1120,30 @@ mod platform {
         }
     }
 
-    pub fn play_channel_test_tone() -> Result<(), AudioError> {
+    pub fn set_format_and_channels(
+        format: AudioFormatPreset,
+        layout: ChannelLayout,
+    ) -> Result<(), AudioError> {
+        let (sample_rate, _container_bits, valid_bits) = format.params();
+        set_format_and_channels_raw(sample_rate, valid_bits, layout)
+    }
+
+    pub fn play_channel_test_tone_with_progress<F>(mut on_channel: F) -> Result<(), AudioError>
+    where
+        F: FnMut(Option<&'static str>),
+    {
         let _guard = TestToneGuard::acquire()?;
         let _com = ComGuard::init()?;
-        unsafe {
+
+        let result = (|| -> Result<(), AudioError> {
+            unsafe {
             let (_cand, dev) = find_g6_render_device()?;
+            if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                if vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+                    return Err(AudioError::AudioMuted);
+                }
+            }
+
             let client: IAudioClient = dev
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| AudioError::Com(e.to_string()))?;
@@ -828,13 +1162,22 @@ mod platform {
                         .read_unaligned()
                         == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
 
-            if sample_rate == 0 || channels == 0 || block_align == 0 || (bits != 32 && bits != 16) {
+            if sample_rate == 0
+                || channels == 0
+                || block_align == 0
+                || (bits != 32 && bits != 24 && bits != 16)
+            {
                 CoTaskMemFree(Some(mix_ptr as *const c_void));
                 return Err(AudioError::UnsupportedFormat);
             }
 
+            let mut default_period: i64 = 100_000; // 10 ms fallback
+            let mut min_period: i64 = 0;
+            let _ = client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period));
+            let hns_buf = (default_period.max(100_000) * 4).clamp(400_000, 1_200_000);
+
             let init_res =
-                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 5_000_000, 0, mix_ptr, None);
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns_buf, 0, mix_ptr, None);
             CoTaskMemFree(Some(mix_ptr as *const c_void));
             init_res.map_err(|e| AudioError::Com(e.to_string()))?;
 
@@ -845,80 +1188,138 @@ mod platform {
                 .GetService()
                 .map_err(|e| AudioError::Com(e.to_string()))?;
 
-            let frames_per_ch = ((sample_rate as f64) * 0.22) as usize;
-            let total_frames = frames_per_ch * channels;
-            let freqs = [440.0, 554.37, 659.25, 220.0, 493.88, 587.33, 523.25, 698.46];
-            let amplitude = 0.06f32;
+            let tone_frames = ((sample_rate as f64) * 0.36) as usize;
+            let gap_frames = ((sample_rate as f64) * 0.18) as usize;
+            let slot_frames = tone_frames + gap_frames;
+            let signal_frames = slot_frames * channels;
+            let tail_silence_frames = ((sample_rate as f64) * 0.25) as usize;
+            let total_frames = signal_frames + tail_silence_frames;
             let bytes_per_sample = usize::from(bits / 8);
 
+            let write_frames = |start_frame: usize, count: usize| -> Result<(), AudioError> {
+                let ptr = render
+                    .GetBuffer(count as u32)
+                    .map_err(|e| AudioError::Com(e.to_string()))?;
+                let slice = std::slice::from_raw_parts_mut(ptr, count * block_align);
+                slice.fill(0);
+
+                let all_silent = start_frame >= signal_frames;
+                if !all_silent {
+                    for i in 0..count {
+                        let f = start_frame + i;
+                        if f >= signal_frames {
+                            break;
+                        }
+                        let ch = (f / slot_frames).min(channels - 1);
+                        let pos = f % slot_frames;
+                        if pos >= tone_frames {
+                            continue;
+                        }
+                        let sample =
+                            channel_test_sample(ch, channels, pos, tone_frames, sample_rate);
+                        let off = i * block_align + ch * bytes_per_sample;
+                        if let Some(dest) = slice.get_mut(off..off + bytes_per_sample) {
+                            if is_float && bytes_per_sample == 4 {
+                                dest.copy_from_slice(&sample.to_le_bytes());
+                            } else if bytes_per_sample == 4 {
+                                let v = (sample.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
+                                dest.copy_from_slice(&v.to_le_bytes());
+                            } else if bytes_per_sample == 3 {
+                                let v = (sample.clamp(-1.0, 1.0) * 8_388_607.0) as i32;
+                                let le = v.to_le_bytes();
+                                dest.copy_from_slice(&le[..3]);
+                            } else if bytes_per_sample == 2 {
+                                let v = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                                dest.copy_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                let flags = if all_silent {
+                    AUDCLNT_BUFFERFLAGS_SILENT.0 as u32
+                } else {
+                    0
+                };
+                render
+                    .ReleaseBuffer(count as u32, flags)
+                    .map_err(|e| AudioError::Com(e.to_string()))?;
+                Ok(())
+            };
+
             let mut frame_idx = 0usize;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let prefill = buf_frames.min(total_frames);
+            if prefill > 0 {
+                write_frames(0, prefill)?;
+                frame_idx = prefill;
+            }
+
+            let sleep_ms = ((default_period / 10_000) / 2).clamp(4, 12) as u64;
+            let total_secs = total_frames as f64 / sample_rate as f64;
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs_f64(total_secs + 4.0);
+            let mut active_step: Option<&'static str> = None;
+
             client.Start().map_err(|e| AudioError::Com(e.to_string()))?;
+
+            let mut emit_progress = |queued: usize, padding: usize| {
+                let played = queued.saturating_sub(padding);
+                let next_step = if played < signal_frames {
+                    let ch = (played / slot_frames).min(CHANNEL_TEST_LABELS.len() - 1);
+                    Some(CHANNEL_TEST_LABELS[ch])
+                } else {
+                    None
+                };
+                if next_step != active_step {
+                    active_step = next_step;
+                    on_channel(active_step);
+                }
+            };
 
             while frame_idx < total_frames {
                 if std::time::Instant::now() >= deadline {
                     let _ = client.Stop();
+                    let _ = client.Reset();
                     return Err(AudioError::Com("WASAPI render timeout".into()));
                 }
                 let padding = client.GetCurrentPadding().unwrap_or(0) as usize;
+                emit_progress(frame_idx, padding);
                 let available = buf_frames.saturating_sub(padding);
                 if available == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
                     continue;
                 }
                 let to_write = available.min(total_frames - frame_idx);
-                let ptr = render
-                    .GetBuffer(to_write as u32)
-                    .map_err(|e| AudioError::Com(e.to_string()))?;
-                let slice = std::slice::from_raw_parts_mut(ptr, to_write * block_align);
-                slice.fill(0);
-
-                for i in 0..to_write {
-                    let f = frame_idx + i;
-                    let ch = (f / frames_per_ch).min(channels - 1);
-                    let pos = f % frames_per_ch;
-                    // Smooth 15 ms fade in/out to eliminate clicks
-                    let fade_frames = ((sample_rate as f64) * 0.015) as usize;
-                    let env = if pos < fade_frames {
-                        pos as f32 / fade_frames.max(1) as f32
-                    } else if pos + fade_frames > frames_per_ch {
-                        (frames_per_ch - pos) as f32 / fade_frames.max(1) as f32
-                    } else {
-                        1.0
-                    };
-                    let t = pos as f64 / sample_rate as f64;
-                    let freq = freqs[ch % freqs.len()];
-                    let sample = ((t * freq * std::f64::consts::TAU).sin() as f32) * amplitude * env;
-                    let off = i * block_align + ch * bytes_per_sample;
-                    if let Some(dest) = slice.get_mut(off..off + bytes_per_sample) {
-                        if is_float && bytes_per_sample == 4 {
-                            dest.copy_from_slice(&sample.to_le_bytes());
-                        } else if bytes_per_sample == 4 {
-                            let v = (sample.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
-                            dest.copy_from_slice(&v.to_le_bytes());
-                        } else if bytes_per_sample == 2 {
-                            let v = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                            dest.copy_from_slice(&v.to_le_bytes());
-                        }
-                    }
+                if let Err(err) = write_frames(frame_idx, to_write) {
+                    let _ = client.Stop();
+                    let _ = client.Reset();
+                    return Err(err);
                 }
-                render
-                    .ReleaseBuffer(to_write as u32, 0)
-                    .map_err(|e| AudioError::Com(e.to_string()))?;
                 frame_idx += to_write;
             }
 
-            // Wait until the WASAPI render buffer fully drains so the final channel is never clipped
             while std::time::Instant::now() < deadline {
-                let padding = client.GetCurrentPadding().unwrap_or(0);
+                let padding = client.GetCurrentPadding().unwrap_or(0) as usize;
+                emit_progress(frame_idx, padding);
                 if padding == 0 {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(15));
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
             }
+            // Extra device period while silence plays so Creative APO & USB FIFO drain cleanly.
+            let flush_ms = (default_period / 10_000).clamp(20, 40) as u64;
+            std::thread::sleep(std::time::Duration::from_millis(flush_ms));
             let _ = client.Stop();
+            let _ = client.Reset();
             Ok(())
-        }
+            }
+        })();
+
+        on_channel(None);
+        result
+    }
+
+    pub fn play_channel_test_tone() -> Result<(), AudioError> {
+        play_channel_test_tone_with_progress(|_| {})
     }
 
     pub fn running_exe_names() -> HashSet<String> {
@@ -960,6 +1361,12 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::*;
+    pub fn probe_supported_audio_matrix() -> Result<SupportedAudioMatrix, AudioError> {
+        Err(AudioError::EndpointNotFound)
+    }
+    pub fn read_audio_snapshot_for_mode(_direct_mode: bool) -> Result<AudioSnapshot, AudioError> {
+        Err(AudioError::EndpointNotFound)
+    }
     pub fn read_audio_snapshot() -> Result<AudioSnapshot, AudioError> {
         Err(AudioError::EndpointNotFound)
     }
@@ -986,7 +1393,19 @@ mod platform {
     pub fn toggle_active_mic_mute() -> Result<(bool, String), AudioError> {
         Err(AudioError::EndpointNotFound)
     }
+    pub fn set_format_and_channels_raw(
+        _: u32,
+        _: u16,
+        _: ChannelLayout,
+    ) -> Result<(), AudioError> {
+        Err(AudioError::EndpointNotFound)
+    }
     pub fn set_format_and_channels(_: AudioFormatPreset, _: ChannelLayout) -> Result<(), AudioError> {
+        Err(AudioError::EndpointNotFound)
+    }
+    pub fn play_channel_test_tone_with_progress<F: FnMut(Option<&'static str>)>(
+        _: F,
+    ) -> Result<(), AudioError> {
         Err(AudioError::EndpointNotFound)
     }
     pub fn play_channel_test_tone() -> Result<(), AudioError> {
@@ -1001,9 +1420,11 @@ mod platform {
 }
 
 pub use platform::{
-    is_sb_command_running, play_channel_test_tone, read_audio_snapshot, running_exe_names,
-    set_balance, set_format_and_channels, set_input_volume_and_mute, set_volume_and_mute,
-    set_volume_and_mute_balanced, toggle_active_mic_mute,
+    is_sb_command_running, play_channel_test_tone, play_channel_test_tone_with_progress,
+    probe_supported_audio_matrix, read_audio_snapshot, read_audio_snapshot_for_mode,
+    running_exe_names, set_balance, set_format_and_channels, set_format_and_channels_raw,
+    set_input_volume_and_mute, set_volume_and_mute, set_volume_and_mute_balanced,
+    toggle_active_mic_mute,
 };
 
 #[cfg(test)]
@@ -1123,5 +1544,127 @@ mod tests {
         );
         assert_eq!(classify_capture_input_kind("What U Hear (Sound BlasterX G6)"), None);
         assert_eq!(default_inputs_snapshot().len(), 4);
+    }
+
+    fn sample_g6_matrix() -> SupportedAudioMatrix {
+        let mut stereo = Vec::new();
+        for &rate in &[384_000, 192_000, 96_000, 88_200, 48_000, 44_100] {
+            for &bits in &[32, 24, 16] {
+                stereo.push(AudioFormatOption {
+                    sample_rate: rate,
+                    bits_per_sample: bits,
+                });
+            }
+        }
+        let mut surround = Vec::new();
+        for &rate in &[96_000, 88_200, 48_000, 44_100] {
+            for &bits in &[32, 24, 16] {
+                surround.push(AudioFormatOption {
+                    sample_rate: rate,
+                    bits_per_sample: bits,
+                });
+            }
+        }
+        SupportedAudioMatrix {
+            stereo,
+            surround51: surround.clone(),
+            surround71: surround,
+        }
+    }
+
+    #[test]
+    fn test_filter_capabilities_for_direct_and_dsp_modes() {
+        let matrix = sample_g6_matrix();
+
+        // Direct Mode: Stereo only, full rate range up to 384 kHz
+        let (direct_layouts, direct_formats) =
+            filter_capabilities_for_mode(&matrix, ChannelLayout::Surround51, true);
+        assert_eq!(direct_layouts, vec![ChannelLayout::Stereo]);
+        assert!(direct_formats.iter().any(|f| f.sample_rate == 384_000));
+        assert_eq!(
+            direct_formats[0],
+            AudioFormatOption {
+                sample_rate: 384_000,
+                bits_per_sample: 32
+            }
+        );
+
+        // DSP Mode: Stereo / 5.1 / 7.1, capped at 96 kHz
+        let (dsp_layouts, dsp_formats) =
+            filter_capabilities_for_mode(&matrix, ChannelLayout::Stereo, false);
+        assert_eq!(
+            dsp_layouts,
+            vec![
+                ChannelLayout::Stereo,
+                ChannelLayout::Surround51,
+                ChannelLayout::Surround71
+            ]
+        );
+        assert!(dsp_formats.iter().all(|f| f.sample_rate <= DSP_MODE_MAX_SAMPLE_RATE));
+        assert!(!dsp_formats.iter().any(|f| f.sample_rate == 192_000));
+        assert!(!dsp_formats.iter().any(|f| f.sample_rate == 384_000));
+        assert_eq!(dsp_formats[0].sample_rate, 96_000);
+    }
+
+    #[test]
+    fn test_pick_compatible_format_preserves_preference_and_steps_down_rate() {
+        let matrix = sample_g6_matrix();
+        let (_, dsp_51) = filter_capabilities_for_mode(&matrix, ChannelLayout::Surround51, false);
+
+        // Exact match preserved
+        assert_eq!(
+            pick_compatible_format(&dsp_51, 24, 48_000),
+            Some(AudioFormatOption {
+                sample_rate: 48_000,
+                bits_per_sample: 24
+            })
+        );
+        // 32-bit 384 kHz steps down to 32-bit 96 kHz
+        assert_eq!(
+            pick_compatible_format(&dsp_51, 32, 384_000),
+            Some(AudioFormatOption {
+                sample_rate: 96_000,
+                bits_per_sample: 32
+            })
+        );
+        // Missing bit depth falls back to highest rate <= preferred_rate, then highest bits
+        let only_24_16 = vec![
+            AudioFormatOption {
+                sample_rate: 96_000,
+                bits_per_sample: 24,
+            },
+            AudioFormatOption {
+                sample_rate: 96_000,
+                bits_per_sample: 16,
+            },
+        ];
+        assert_eq!(
+            pick_compatible_format(&only_24_16, 32, 192_000),
+            Some(AudioFormatOption {
+                sample_rate: 96_000,
+                bits_per_sample: 24
+            })
+        );
+        assert_eq!(pick_compatible_format(&[], 24, 48_000), None);
+    }
+
+    #[test]
+    fn test_channel_test_sample_bounds_and_envelopes() {
+        let sr = 48_000u32;
+        let tone_frames = (sr as f64 * 0.36) as usize;
+        // Start and end near zero (click-free)
+        assert!(channel_test_sample(0, 2, 0, tone_frames, sr).abs() < 0.001);
+        assert!(channel_test_sample(0, 2, tone_frames - 1, tone_frames, sr).abs() < 0.01);
+        assert_eq!(channel_test_sample(0, 2, tone_frames, tone_frames, sr), 0.0);
+
+        let mut peak = 0.0f32;
+        for ch in 0..8 {
+            for pos in (0..tone_frames).step_by(37) {
+                let s = channel_test_sample(ch, 8, pos, tone_frames, sr);
+                assert!(s.is_finite() && s.abs() <= 0.25);
+                peak = peak.max(s.abs());
+            }
+        }
+        assert!(peak > 0.12 && peak <= 0.25);
     }
 }

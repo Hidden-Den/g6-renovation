@@ -21,19 +21,50 @@ use crate::system::{
     set_autostart_enabled, default_log_file_path, SystemEventPump,
 };
 use crate::win_audio::{
-    clamp_balance, play_channel_test_tone, read_audio_snapshot, running_exe_names, set_balance as apply_audio_balance,
-    set_format_and_channels, set_input_volume_and_mute, set_volume_and_mute,
-    set_volume_and_mute_balanced, toggle_active_mic_mute, AudioError, AudioFormatPreset,
-    AudioSnapshot, ChannelLayout, InputKind,
+    clamp_balance, filter_capabilities_for_mode, pick_compatible_format,
+    play_channel_test_tone_with_progress, probe_supported_audio_matrix,
+    read_audio_snapshot_for_mode, running_exe_names, set_balance as apply_audio_balance,
+    set_format_and_channels_raw, set_input_volume_and_mute, set_volume_and_mute,
+    set_volume_and_mute_balanced, toggle_active_mic_mute, AudioError, AudioSnapshot,
+    ChannelLayout, InputKind, DSP_MODE_MAX_SAMPLE_RATE,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 
 pub const EVENT_STATE_CHANGED: &str = "g6-state-changed";
+pub const EVENT_CHANNEL_TEST_STEP: &str = "g6-channel-test-step";
+
+fn read_audio_after_reenum(direct_mode: bool) -> Result<AudioSnapshot, AudioError> {
+    let mut last_err = AudioError::EndpointNotFound;
+    for attempt in 0..10 {
+        match read_audio_snapshot_for_mode(direct_mode) {
+            Ok(snap) if !snap.supported_formats.is_empty() || attempt == 9 => return Ok(snap),
+            Ok(_) => {
+                // Transient Activate::<IAudioClient> failure can return empty capabilities during re-enum.
+                last_err = AudioError::Com("Audio capability probe returned empty matrix".into());
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(AudioError::EndpointNotFound) => {
+                last_err = AudioError::EndpointNotFound;
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+            Err(AudioError::Com(msg)) => {
+                last_err = AudioError::Com(msg);
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err)
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +98,7 @@ impl From<AudioError> for CommandError {
             AudioError::EndpointNotFound => "ERR_AUDIO_NOT_FOUND",
             AudioError::ElevationRequired => "ERR_AUDIO_UAC",
             AudioError::UnsupportedFormat => "ERR_AUDIO_FORMAT",
+            AudioError::AudioMuted => "ERR_AUDIO_MUTED",
             AudioError::TestToneBusy => "ERR_TEST_BUSY",
             AudioError::Com(_) => "ERR_AUDIO_COM",
         };
@@ -143,6 +175,9 @@ pub struct BackendState {
     pub auto_eval_lock: Mutex<()>,
     pub system_pump: Mutex<Option<Arc<SystemEventPump>>>,
     pub flushing_pending_profile: AtomicBool,
+    pub direct_mode_in_flight: AtomicUsize,
+    pub direct_audio_syncing: AtomicBool,
+    pub direct_audio_sync_gen: AtomicU64,
     pub dsp_param_seq: Mutex<HashMap<String, u64>>,
     pub audio_write_lock: Arc<Mutex<()>>,
     pub volume_seq: AtomicU64,
@@ -194,16 +229,100 @@ impl BackendState {
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
     }
 
+    /// Re-read Windows audio for `direct_mode` under `audio_write_lock`, auto-reconcile
+    /// incompatible layouts/sample rates (Direct Mode -> Stereo; DSP Mode -> <= 96 kHz),
+    /// and commit `guard.audio` without releasing `audio_write_lock`.
+    pub fn reconcile_audio_for_mode(&self, direct_mode: bool) -> (bool, AppStateSnapshot) {
+        let _audio_guard = self.audio_write_lock.lock().unwrap();
+        let mut audio = match read_audio_after_reenum(direct_mode) {
+            Ok(a) => a,
+            Err(e) => {
+                log_warn(&format!(
+                    "read_audio_after_reenum(direct={direct_mode}) failed: {e}"
+                ));
+                let mut cur = self.snapshot.lock().unwrap().audio.clone();
+                // Do not carry stale pre-toggle capability lists into the new mode.
+                cur.supported_formats.clear();
+                cur.supported_channel_layouts = if direct_mode {
+                    vec![ChannelLayout::Stereo]
+                } else {
+                    Vec::new()
+                };
+                cur
+            }
+        };
+        if audio.endpoint_found {
+            if direct_mode && audio.channel_layout != ChannelLayout::Stereo {
+                if let Some(chosen) = pick_compatible_format(
+                    &audio.supported_formats,
+                    audio.bits_per_sample,
+                    audio.sample_rate,
+                ) {
+                    match set_format_and_channels_raw(
+                        chosen.sample_rate,
+                        chosen.bits_per_sample,
+                        ChannelLayout::Stereo,
+                    ) {
+                        Ok(()) => {
+                            if let Ok(updated) = read_audio_after_reenum(direct_mode) {
+                                audio = updated;
+                            }
+                        }
+                        Err(e) => {
+                            log_warn(&format!(
+                                "auto-switch to Stereo on Direct Mode ON failed: {e}"
+                            ));
+                        }
+                    }
+                }
+            } else if !direct_mode && audio.sample_rate > DSP_MODE_MAX_SAMPLE_RATE {
+                if let Some(chosen) = pick_compatible_format(
+                    &audio.supported_formats,
+                    audio.bits_per_sample,
+                    DSP_MODE_MAX_SAMPLE_RATE,
+                ) {
+                    match set_format_and_channels_raw(
+                        chosen.sample_rate,
+                        chosen.bits_per_sample,
+                        audio.channel_layout,
+                    ) {
+                        Ok(()) => {
+                            if let Ok(updated) = read_audio_after_reenum(direct_mode) {
+                                audio = updated;
+                            }
+                        }
+                        Err(e) => {
+                            log_warn(&format!(
+                                "auto step-down to <=96 kHz on Direct Mode OFF failed: {e}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let store = self.profiles.lock().unwrap();
+        let mut guard = self.snapshot.lock().unwrap();
+        let mode_matches = guard.hid.direct_mode == direct_mode;
+        if mode_matches {
+            overlay_pending_direct_profile(&mut guard, &store);
+            guard.audio = audio;
+            guard.sb_command_running = running_exe_names().contains("creative.sbcommand.exe");
+        }
+        (mode_matches, guard.clone())
+    }
+
     pub fn update_hid_snapshot(
         self: &Arc<Self>,
         hid: HidSnapshot,
         is_unsolicited: bool,
         app: &AppHandle,
     ) {
-        let (action, pending_to_flush) = {
+        let (action, pending_to_flush, mode_sync_needed) = {
             // Lock order invariant: always lock `profiles` before `snapshot`.
             let store = self.profiles.lock().unwrap();
             let mut guard = self.snapshot.lock().unwrap();
+            let prev_conn = guard.hid.connection;
+            let prev_direct = guard.hid.direct_mode;
             let act = reconcile_hid_update(&mut guard, hid, is_unsolicited);
             if matches!(act, ExternalOutputAction::ApplyRemembered(_)) {
                 let _ = guard.output_memory.save(&self.state_path);
@@ -222,8 +341,47 @@ impl BackendState {
             } else {
                 None
             };
-            (act, pending)
+            let need_audio_sync = if guard.hid.connection == HidConnectionState::Connected
+                && self.direct_mode_in_flight.load(Ordering::SeqCst) == 0
+                && (prev_conn != HidConnectionState::Connected
+                    || prev_direct != guard.hid.direct_mode)
+            {
+                self.direct_audio_sync_gen.fetch_add(1, Ordering::SeqCst);
+                true
+            } else {
+                false
+            };
+            (act, pending, need_audio_sync)
         };
+        if mode_sync_needed && !self.direct_audio_syncing.swap(true, Ordering::SeqCst) {
+            let st = Arc::clone(self);
+            let app_clone = app.clone();
+            if std::thread::Builder::new()
+                .name("g6-direct-audio-sync".into())
+                .spawn(move || {
+                    loop {
+                        let gen = st.direct_audio_sync_gen.load(Ordering::SeqCst);
+                        let desired = st.snapshot.lock().unwrap().hid.direct_mode;
+                        let (mode_matches, _) = st.reconcile_audio_for_mode(desired);
+                        if !mode_matches
+                            || st.direct_audio_sync_gen.load(Ordering::SeqCst) != gen
+                        {
+                            continue;
+                        }
+                        st.direct_audio_syncing.store(false, Ordering::SeqCst);
+                        if st.direct_audio_sync_gen.load(Ordering::SeqCst) == gen
+                            || st.direct_audio_syncing.swap(true, Ordering::SeqCst)
+                        {
+                            break;
+                        }
+                    }
+                    st.emit_state(&app_clone);
+                })
+                .is_err()
+            {
+                self.direct_audio_syncing.store(false, Ordering::SeqCst);
+            }
+        }
         if let ExternalOutputAction::ApplyRemembered(mem) = action {
             let lock = Arc::clone(&self.audio_write_lock);
             let _ = std::thread::Builder::new()
@@ -279,7 +437,8 @@ impl BackendState {
             };
             g
         };
-        let audio = read_audio_snapshot().unwrap_or_default();
+        let direct_mode = self.snapshot.lock().unwrap().hid.direct_mode;
+        let audio = read_audio_snapshot_for_mode(direct_mode).unwrap_or_default();
         let running = running_exe_names();
         let sb_running = running.contains("creative.sbcommand.exe");
         let mut guard = self.snapshot.lock().unwrap();
@@ -557,7 +716,8 @@ impl BackendState {
                 return Err(CommandError::from(HidError::ControlInterfaceNotFound));
             }
             let prev = guard.hid.output;
-            let live_audio = read_audio_snapshot().unwrap_or_else(|_| guard.audio.clone());
+            let live_audio = read_audio_snapshot_for_mode(guard.hid.direct_mode)
+                .unwrap_or_else(|_| guard.audio.clone());
             let live = OutputVolumeMemory::clamped(live_audio.volume, live_audio.muted);
             let next = if prev == target {
                 live
@@ -601,7 +761,7 @@ impl BackendState {
             );
         }
 
-        let audio = read_audio_snapshot().unwrap_or_else(|_| AudioSnapshot {
+        let audio = read_audio_snapshot_for_mode(hid_snap.direct_mode).unwrap_or_else(|_| AudioSnapshot {
             volume: next_mem.volume,
             muted: next_mem.muted,
             ..self.snapshot.lock().unwrap().audio.clone()
@@ -659,8 +819,17 @@ impl BackendState {
             }
         }
 
-        // Prevent `update_hid_snapshot` from spawning a concurrent `g6-flush-profile` thread
-        // while `set_direct_mode_inner(false)` itself handles flushing any pending profile.
+        struct AtomicUsizeGuard<'a>(&'a AtomicUsize);
+        impl Drop for AtomicUsizeGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        // Prevent `update_hid_snapshot` from spawning concurrent profile flush or audio sync
+        // threads while `set_direct_mode_inner_with_source` handles both itself.
+        self.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
+        let _direct_guard = AtomicUsizeGuard(&self.direct_mode_in_flight);
         let _flush_guard = if !enabled {
             self.flushing_pending_profile.store(true, Ordering::SeqCst);
             Some(FlushFlagGuard(&self.flushing_pending_profile))
@@ -668,7 +837,10 @@ impl BackendState {
             None
         };
 
-        let _ = self.hid.send(G6Command::SetDirectMode(enabled))?;
+        let _ = self.hid.send(G6Command::SetDirectMode(enabled)).map_err(|e| {
+            log_warn(&format!("set_direct_mode({enabled}) failed: {e}"));
+            CommandError::from(e)
+        })?;
         if !enabled {
             let pending = {
                 let store = self.profiles.lock().unwrap();
@@ -701,15 +873,7 @@ impl BackendState {
                 }
             }
         }
-        let audio = read_audio_snapshot().unwrap_or_else(|_| self.snapshot.lock().unwrap().audio.clone());
-        let snap = {
-            let store = self.profiles.lock().unwrap();
-            let mut guard = self.snapshot.lock().unwrap();
-            overlay_pending_direct_profile(&mut guard, &store);
-            guard.audio = audio;
-            guard.sb_command_running = running_exe_names().contains("creative.sbcommand.exe");
-            guard.clone()
-        };
+        let (_matched, snap) = self.reconcile_audio_for_mode(enabled);
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)
     }
@@ -878,7 +1042,8 @@ pub async fn refresh_state(
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let _ = st.hid.send(G6Command::Refresh)?;
-        let audio = read_audio_snapshot().unwrap_or_default();
+        let direct_mode = st.snapshot.lock().unwrap().hid.direct_mode;
+        let audio = read_audio_snapshot_for_mode(direct_mode).unwrap_or_default();
         let sb_running = running_exe_names().contains("creative.sbcommand.exe");
         let autostart = get_autostart_enabled();
         let snap = {
@@ -1031,8 +1196,19 @@ pub async fn set_spdif_mode(
 ) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = st.hid.send(G6Command::SetSpdifMode(mode))?;
-        let snap = st.snapshot();
+        let _ = st.hid.send(G6Command::SetSpdifMode(mode)).map_err(|e| {
+            log_warn(&format!("set_spdif_mode({mode:?}) failed: {e}"));
+            CommandError::from(e)
+        })?;
+        let direct_mode = st.snapshot.lock().unwrap().hid.direct_mode;
+        let audio = read_audio_after_reenum(direct_mode).ok();
+        let snap = {
+            let mut guard = st.snapshot.lock().unwrap();
+            if let Some(a) = audio {
+                guard.audio = a;
+            }
+            guard.clone()
+        };
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)
     })
@@ -1047,15 +1223,50 @@ pub async fn set_spdif_mode(
 pub async fn set_audio_format(
     app: AppHandle,
     state: State<'_, Arc<BackendState>>,
-    format: AudioFormatPreset,
+    sample_rate: u32,
+    bits_per_sample: u16,
 ) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let layout = st.snapshot.lock().unwrap().audio.channel_layout;
-        set_format_and_channels(format, layout)?;
-        let audio = read_audio_snapshot().unwrap_or_else(|_| {
+        let _audio_guard = st.audio_write_lock.lock().unwrap();
+        let direct_mode = st.snapshot.lock().unwrap().hid.direct_mode;
+        let current = read_audio_snapshot_for_mode(direct_mode)
+            .unwrap_or_else(|_| st.snapshot.lock().unwrap().audio.clone());
+        let matrix = probe_supported_audio_matrix().ok();
+        let layout = if direct_mode {
+            ChannelLayout::Stereo
+        } else if let Some(ref m) = matrix {
+            if m.for_layout(current.channel_layout)
+                .iter()
+                .any(|f| f.sample_rate <= DSP_MODE_MAX_SAMPLE_RATE)
+            {
+                current.channel_layout
+            } else {
+                ChannelLayout::Stereo
+            }
+        } else {
+            current.channel_layout
+        };
+        let allowed = current
+            .supported_formats
+            .iter()
+            .any(|f| f.sample_rate == sample_rate && f.bits_per_sample == bits_per_sample);
+        if !allowed {
+            log_warn(&format!(
+                "set_audio_format({bits_per_sample}-bit {sample_rate}Hz) rejected for layout={layout:?} direct={direct_mode}"
+            ));
+            return Err(CommandError::from(AudioError::UnsupportedFormat));
+        }
+        set_format_and_channels_raw(sample_rate, bits_per_sample, layout).map_err(|e| {
+            log_warn(&format!(
+                "set_audio_format({bits_per_sample}-bit {sample_rate}Hz, {layout:?}) failed: {e}"
+            ));
+            CommandError::from(e)
+        })?;
+        let audio = read_audio_snapshot_for_mode(direct_mode).unwrap_or_else(|_| {
             let mut cur = st.snapshot.lock().unwrap().audio.clone();
-            cur.format = format;
+            cur.sample_rate = sample_rate;
+            cur.bits_per_sample = bits_per_sample;
             cur
         });
         let snap = {
@@ -1081,11 +1292,48 @@ pub async fn set_channel_layout(
 ) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let format = st.snapshot.lock().unwrap().audio.format;
-        set_format_and_channels(format, layout)?;
-        let audio = read_audio_snapshot().unwrap_or_else(|_| {
+        let _audio_guard = st.audio_write_lock.lock().unwrap();
+        let direct_mode = st.snapshot.lock().unwrap().hid.direct_mode;
+        if direct_mode && layout != ChannelLayout::Stereo {
+            log_warn(&format!(
+                "set_channel_layout({layout:?}) rejected while Direct Mode is active"
+            ));
+            return Err(CommandError::from(AudioError::UnsupportedFormat));
+        }
+        let current = read_audio_snapshot_for_mode(direct_mode)
+            .unwrap_or_else(|_| st.snapshot.lock().unwrap().audio.clone());
+        let matrix = probe_supported_audio_matrix().map_err(|e| {
+            log_warn(&format!("probe_supported_audio_matrix failed: {e}"));
+            CommandError::from(e)
+        })?;
+        let (target_layouts, target_formats) =
+            filter_capabilities_for_mode(&matrix, layout, direct_mode);
+        if !target_layouts.contains(&layout) {
+            log_warn(&format!(
+                "set_channel_layout({layout:?}) not supported for direct={direct_mode}"
+            ));
+            return Err(CommandError::from(AudioError::UnsupportedFormat));
+        }
+        let chosen = pick_compatible_format(
+            &target_formats,
+            current.bits_per_sample,
+            current.sample_rate,
+        )
+        .ok_or_else(|| CommandError::from(AudioError::UnsupportedFormat))?;
+        set_format_and_channels_raw(chosen.sample_rate, chosen.bits_per_sample, layout).map_err(
+            |e| {
+                log_warn(&format!(
+                    "set_channel_layout({layout:?}, {}-bit {}Hz) failed: {e}",
+                    chosen.bits_per_sample, chosen.sample_rate
+                ));
+                CommandError::from(e)
+            },
+        )?;
+        let audio = read_audio_snapshot_for_mode(direct_mode).unwrap_or_else(|_| {
             let mut cur = st.snapshot.lock().unwrap().audio.clone();
             cur.channel_layout = layout;
+            cur.sample_rate = chosen.sample_rate;
+            cur.bits_per_sample = chosen.bits_per_sample;
             cur
         });
         let snap = {
@@ -1104,14 +1352,26 @@ pub async fn set_channel_layout(
 }
 
 #[tauri::command]
-pub async fn play_channel_test() -> Result<(), CommandError> {
-    tauri::async_runtime::spawn_blocking(play_channel_test_tone)
-        .await
-        .map_err(|e| CommandError {
-            code: "ERR_TASK_JOIN".into(),
-            message: e.to_string(),
-        })?
-        .map_err(CommandError::from)
+pub async fn play_channel_test(app: AppHandle) -> Result<(), CommandError> {
+    let app_cb = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        play_channel_test_tone_with_progress(|step| {
+            let _ = app_cb.emit(EVENT_CHANNEL_TEST_STEP, step);
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+    .map_err(|e| {
+        log_warn(&format!("play_channel_test failed: {e}"));
+        CommandError::from(e)
+    });
+    if res.is_err() {
+        let _ = app.emit(EVENT_CHANNEL_TEST_STEP, Option::<&str>::None);
+    }
+    res
 }
 
 #[tauri::command]
@@ -1525,7 +1785,8 @@ pub async fn set_input_level(
             }
         }
         set_input_volume_and_mute(kind, volume.map(|v| v.min(100)), muted)?;
-        let audio = read_audio_snapshot().unwrap_or_else(|_| st.snapshot().audio);
+        let direct_mode = st.snapshot.lock().unwrap().hid.direct_mode;
+        let audio = read_audio_snapshot_for_mode(direct_mode).unwrap_or_else(|_| st.snapshot().audio);
         let snap = {
             let mut guard = st.snapshot.lock().unwrap();
             guard.audio = audio;
@@ -1550,7 +1811,8 @@ pub async fn toggle_mic_mute(
     tauri::async_runtime::spawn_blocking(move || {
         let (muted, name) = toggle_active_mic_mute()?;
         log_info(&format!("ui mic mute -> {muted} ({name})"));
-        let audio = read_audio_snapshot().unwrap_or_else(|_| {
+        let direct_mode = st.snapshot.lock().unwrap().hid.direct_mode;
+        let audio = read_audio_snapshot_for_mode(direct_mode).unwrap_or_else(|_| {
             let mut cur = st.snapshot().audio;
             cur.mic_muted = muted;
             cur.mic_control_available = true;
