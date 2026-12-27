@@ -41,6 +41,7 @@ function CommittedNumberInput({
   onCommit: (next: number) => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
+  const skipBlurRef = useRef(false);
 
   const commitDraft = (raw: string | null) => {
     setDraft(null);
@@ -61,17 +62,28 @@ function CommittedNumberInput({
       value={draft ?? String(value)}
       disabled={disabled}
       aria-label={ariaLabel}
-      onFocus={() => setDraft(String(value))}
+      onFocus={() => {
+        skipBlurRef.current = false;
+        setDraft(String(value));
+      }}
       onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => commitDraft(draft)}
+      onBlur={() => {
+        if (skipBlurRef.current) {
+          skipBlurRef.current = false;
+          return;
+        }
+        commitDraft(draft);
+      }}
       onKeyDown={(e) => {
         if (e.key === "Enter") {
           e.preventDefault();
+          skipBlurRef.current = true;
           commitDraft(draft);
           e.currentTarget.blur();
         } else if (e.key === "Escape") {
           e.preventDefault();
           e.stopPropagation();
+          skipBlurRef.current = true;
           setDraft(null);
           e.currentTarget.blur();
         }

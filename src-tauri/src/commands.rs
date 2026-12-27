@@ -3290,11 +3290,14 @@ pub async fn set_optical_volume_level(
     let seq = state.volume_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        if st.volume_seq.load(Ordering::SeqCst) != seq {
+        let is_latest_db = st.volume_seq.load(Ordering::SeqCst) == seq;
+        if !is_latest_db && muted.is_none() {
             return Ok(st.snapshot());
         }
         save_and_sync_software_dsp(&app, &st, |dsp| {
-            dsp.optical_volume_db = clamped;
+            if is_latest_db {
+                dsp.optical_volume_db = clamped;
+            }
             if let Some(m) = muted {
                 dsp.optical_volume_muted = m;
             }

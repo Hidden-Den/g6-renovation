@@ -1176,6 +1176,19 @@ describe("M6 Advanced Software DSP", () => {
     fireEvent.change(freqInput, { target: { value: "1000" } });
     fireEvent.blur(freqInput);
     expect(onSetBand).toHaveBeenCalledWith(0, expect.objectContaining({ freqHz: 1000 }));
+
+    // Escape cancels without committing; Enter commits exactly once
+    onSetBand.mockClear();
+    fireEvent.focus(freqInput);
+    fireEvent.change(freqInput, { target: { value: "2500" } });
+    fireEvent.keyDown(freqInput, { key: "Escape" });
+    expect(onSetBand).not.toHaveBeenCalled();
+
+    fireEvent.focus(freqInput);
+    fireEvent.change(freqInput, { target: { value: "1200" } });
+    fireEvent.keyDown(freqInput, { key: "Enter" });
+    expect(onSetBand).toHaveBeenCalledTimes(1);
+    expect(onSetBand).toHaveBeenCalledWith(0, expect.objectContaining({ freqHz: 1200 }));
   });
 
   it("unlocks HardwareDock slider for optical software volume when APO + toggle are active", async () => {
