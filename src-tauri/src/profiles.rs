@@ -1,9 +1,10 @@
 //! Sound profiles storage (`%APPDATA%\G6Renovation\profiles.json`) and strictly read-only
 //! Sound Blaster Command JSON importer (`%LOCALAPPDATA%\Creative\...\Product\G6\`).
 
+use crate::autoeq::{find_autoeq_entry, AutoEqEntry, ParametricEqPreset, TxtEqImportPreview};
 use crate::protocol::{
-    clamp_bass_xover, clamp_eq_gain_db, level_from_wire, EqState, SbxState, SmartVolumeMode,
-    EQ_BAND_COUNT, EQ_BAND_FREQUENCIES,
+    clamp_bass_xover, clamp_eq_gain_db, level_from_wire, EqState, OutputTarget, SbxState,
+    SmartVolumeMode, EQ_BAND_COUNT, EQ_BAND_FREQUENCIES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -15,22 +16,58 @@ pub const MAX_SB_IMPORT_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB safety cap for r
 
 const BUILTIN_NAME_ALIASES: &[&str] = &["Музыка", "Music", "Игры", "Игра", "Gaming", "Кино", "Movie"];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileCategory {
+    Gear,
+    Genres,
+    GamingCinema,
+    #[default]
+    Custom,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SoundProfile {
-    pub id: String,
-    pub name: String,
-    pub builtin: bool,
+pub struct DspOutputSnapshot {
     pub sbx_master: bool,
     pub scout_mode: bool,
     pub sbx: SbxState,
     pub eq: EqState,
 }
 
+impl DspOutputSnapshot {
+    pub fn normalized(mut self) -> Self {
+        self.sbx = self.sbx.normalized();
+        self.eq = self.eq.normalized();
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundProfile {
+    pub id: String,
+    pub name: String,
+    pub builtin: bool,
+    #[serde(default)]
+    pub category: ProfileCategory,
+    pub sbx_master: bool,
+    pub scout_mode: bool,
+    pub sbx: SbxState,
+    pub eq: EqState,
+    #[serde(default)]
+    pub parametric_eq: Option<ParametricEqPreset>,
+    #[serde(default)]
+    pub recommended_output: Option<OutputTarget>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
 impl SoundProfile {
     pub fn normalized(mut self) -> Self {
         self.sbx = self.sbx.normalized();
         self.eq = self.eq.normalized();
+        self.parametric_eq = self.parametric_eq.map(|p| p.normalized());
         self
     }
 }
@@ -42,6 +79,14 @@ pub struct ProfileStore {
     pub active_profile_id: Option<String>,
     #[serde(default)]
     pub pending_direct_apply: bool,
+    #[serde(default)]
+    pub headphones_profile_id: Option<String>,
+    #[serde(default)]
+    pub speakers_profile_id: Option<String>,
+    #[serde(default)]
+    pub headphones_dsp_snapshot: Option<DspOutputSnapshot>,
+    #[serde(default)]
+    pub speakers_dsp_snapshot: Option<DspOutputSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,85 +118,281 @@ pub struct SbImportScanResult {
     pub skipped_files: usize,
 }
 
+fn sbx_preset(
+    surr: Option<u8>,
+    cryst: Option<u8>,
+    bass: Option<(u8, u16)>,
+    svm: Option<(u8, SmartVolumeMode)>,
+    dlg: Option<u8>,
+) -> SbxState {
+    SbxState {
+        surround_enabled: surr.is_some(),
+        surround_level: surr.unwrap_or(20),
+        crystalizer_enabled: cryst.is_some(),
+        crystalizer_level: cryst.unwrap_or(30),
+        bass_enabled: bass.is_some(),
+        bass_level: bass.map(|b| b.0).unwrap_or(20),
+        bass_xover: bass.map(|b| b.1).unwrap_or(80),
+        smart_volume_enabled: svm.is_some(),
+        smart_volume_level: svm.as_ref().map(|s| s.0).unwrap_or(0),
+        smart_volume_mode: svm.as_ref().map(|s| s.1).unwrap_or(SmartVolumeMode::Normal),
+        dialog_plus_enabled: dlg.is_some(),
+        dialog_plus_level: dlg.unwrap_or(0),
+    }
+}
+
+fn eq_preset(preamp: f32, bands: [f32; EQ_BAND_COUNT]) -> EqState {
+    EqState {
+        enabled: true,
+        preamp,
+        bands,
+    }
+}
+
 pub fn default_builtin_profiles() -> Vec<SoundProfile> {
+    let hd560s_harman = find_autoeq_entry("sennheiser-hd-560s");
+    let (hd_peq, hd_eq) = match hd560s_harman {
+        Some(entry) => (Some(entry.parametric_eq), entry.eq),
+        None => (None, eq_preset(-5.5, [5.5, 5.0, 2.0, 0.0, 0.0, -0.5, 1.5, -3.5, 2.5, 4.0])),
+    };
+
     vec![
+        // --- Gear (9) ---
+        SoundProfile {
+            id: "hd560s-harman".to_string(),
+            name: "Sennheiser HD 560S · Harman".to_string(),
+            builtin: true,
+            category: ProfileCategory::Gear,
+            sbx_master: false,
+            scout_mode: false,
+            sbx: SbxState::default(),
+            eq: hd_eq,
+            parametric_eq: hd_peq,
+            recommended_output: Some(OutputTarget::Headphones),
+            source: Some("oratory1990".to_string()),
+        },
+        SoundProfile {
+            id: "hd560s-warm".to_string(),
+            name: "Sennheiser HD 560S · Тёплый".to_string(),
+            builtin: true,
+            category: ProfileCategory::Gear,
+            sbx_master: false,
+            scout_mode: false,
+            sbx: SbxState::default(),
+            eq: eq_preset(-4.0, [4.0, 3.5, 1.5, 0.5, 0.0, -0.5, -1.0, -3.0, -1.0, 0.5]),
+            parametric_eq: None,
+            recommended_output: Some(OutputTarget::Headphones),
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "speakers-21-balanced".to_string(),
+            name: "Колонки 2.1 · Чистый баланс".to_string(),
+            builtin: true,
+            category: ProfileCategory::Gear,
+            sbx_master: true,
+            scout_mode: false,
+            sbx: sbx_preset(None, Some(20), None, None, Some(15)),
+            eq: eq_preset(-2.0, [-1.5, -2.5, -3.0, -0.5, 0.0, 0.5, 1.0, 1.0, 1.5, 2.0]),
+            parametric_eq: None,
+            recommended_output: Some(OutputTarget::Speakers),
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "speakers-21-cinema".to_string(),
+            name: "Колонки 2.1 · Кино и бас".to_string(),
+            builtin: true,
+            category: ProfileCategory::Gear,
+            sbx_master: true,
+            scout_mode: false,
+            sbx: sbx_preset(Some(35), Some(30), Some((20, 70)), Some((25, SmartVolumeMode::Normal)), Some(55)),
+            eq: eq_preset(-2.5, [2.5, 1.0, -2.5, -0.5, 0.0, 0.5, 1.5, 1.5, 1.0, 0.5]),
+            parametric_eq: None,
+            recommended_output: Some(OutputTarget::Speakers),
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "speakers-21-night".to_string(),
+            name: "Колонки 2.1 · Ночной".to_string(),
+            builtin: true,
+            category: ProfileCategory::Gear,
+            sbx_master: true,
+            scout_mode: false,
+            sbx: sbx_preset(None, Some(15), None, Some((55, SmartVolumeMode::Night)), Some(65)),
+            eq: eq_preset(-2.0, [-5.0, -4.5, -3.0, -0.5, 0.5, 1.5, 2.0, 1.5, 0.0, -1.0]),
+            parametric_eq: None,
+            recommended_output: Some(OutputTarget::Speakers),
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "open-back".to_string(),
+            name: "Открытые наушники".to_string(),
+            builtin: true,
+            category: ProfileCategory::Gear,
+            sbx_master: false,
+            scout_mode: false,
+            sbx: SbxState::default(),
+            eq: eq_preset(-3.5, [3.5, 3.0, 1.0, 0.0, 0.0, 0.0, 0.5, -1.0, 0.5, 1.5]),
+            parametric_eq: None,
+            recommended_output: Some(OutputTarget::Headphones),
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "closed-back".to_string(),
+            name: "Закрытые наушники".to_string(),
+            builtin: true,
+            category: ProfileCategory::Gear,
+            sbx_master: false,
+            scout_mode: false,
+            sbx: SbxState::default(),
+            eq: eq_preset(-2.0, [0.5, -0.5, -2.5, -1.5, 0.0, 1.0, 2.0, 1.5, 0.0, 1.0]),
+            parametric_eq: None,
+            recommended_output: Some(OutputTarget::Headphones),
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "iem".to_string(),
+            name: "IEM".to_string(),
+            builtin: true,
+            category: ProfileCategory::Gear,
+            sbx_master: false,
+            scout_mode: false,
+            sbx: SbxState::default(),
+            eq: eq_preset(-1.5, [1.5, 1.0, -1.0, -0.5, 0.0, 0.5, 1.0, -1.0, 0.5, 1.0]),
+            parametric_eq: None,
+            recommended_output: Some(OutputTarget::Headphones),
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "monitor-flat".to_string(),
+            name: "Монитор · Flat".to_string(),
+            builtin: true,
+            category: ProfileCategory::Gear,
+            sbx_master: false,
+            scout_mode: false,
+            sbx: SbxState::default(),
+            eq: eq_preset(0.0, [0.0; EQ_BAND_COUNT]),
+            parametric_eq: None,
+            recommended_output: None,
+            source: Some("curated".to_string()),
+        },
+        // --- Genres (6) ---
         SoundProfile {
             id: "music".to_string(),
             name: "Музыка".to_string(),
             builtin: true,
+            category: ProfileCategory::Genres,
             sbx_master: true,
             scout_mode: false,
-            sbx: SbxState {
-                surround_enabled: false,
-                surround_level: 20,
-                crystalizer_enabled: true,
-                crystalizer_level: 30,
-                bass_enabled: false,
-                bass_level: 20,
-                bass_xover: 80,
-                smart_volume_enabled: false,
-                smart_volume_level: 0,
-                smart_volume_mode: SmartVolumeMode::Normal,
-                dialog_plus_enabled: false,
-                dialog_plus_level: 0,
-            },
-            eq: EqState {
-                enabled: true,
-                preamp: 0.0,
-                bands: [1.0, 0.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.5, 1.0, 0.5],
-            },
+            sbx: sbx_preset(None, Some(30), None, None, None),
+            eq: eq_preset(-1.5, [1.0, 0.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.5, 1.0, 0.5]),
+            parametric_eq: None,
+            recommended_output: None,
+            source: Some("curated".to_string()),
         },
         SoundProfile {
-            id: "gaming".to_string(),
-            name: "Игры".to_string(),
+            id: "vocal-acoustic".to_string(),
+            name: "Вокал и акустика".to_string(),
             builtin: true,
+            category: ProfileCategory::Genres,
+            sbx_master: false,
+            scout_mode: false,
+            sbx: SbxState::default(),
+            eq: eq_preset(-2.5, [-1.0, -0.5, 0.0, 0.5, 1.5, 2.5, 2.0, 1.0, 1.5, 1.0]),
+            parametric_eq: None,
+            recommended_output: None,
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "electronic".to_string(),
+            name: "Электроника".to_string(),
+            builtin: true,
+            category: ProfileCategory::Genres,
             sbx_master: true,
             scout_mode: false,
-            sbx: SbxState {
-                surround_enabled: true,
-                surround_level: 34,
-                crystalizer_enabled: true,
-                crystalizer_level: 50,
-                bass_enabled: true,
-                bass_level: 20,
-                bass_xover: 80,
-                smart_volume_enabled: true,
-                smart_volume_level: 15,
-                smart_volume_mode: SmartVolumeMode::Normal,
-                dialog_plus_enabled: true,
-                dialog_plus_level: 40,
-            },
-            eq: EqState {
-                enabled: true,
-                preamp: 0.0,
-                bands: [1.0, 0.5, 0.0, -1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 1.0],
-            },
+            sbx: sbx_preset(Some(15), Some(35), Some((25, 80)), None, None),
+            eq: eq_preset(-4.0, [4.0, 3.5, 1.5, -1.0, -0.5, 0.0, 1.0, 2.0, 3.0, 2.5]),
+            parametric_eq: None,
+            recommended_output: None,
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "hiphop-bass".to_string(),
+            name: "Хип-хоп и бас".to_string(),
+            builtin: true,
+            category: ProfileCategory::Genres,
+            sbx_master: true,
+            scout_mode: false,
+            sbx: sbx_preset(None, Some(25), Some((30, 85)), None, Some(20)),
+            eq: eq_preset(-5.0, [5.0, 4.5, 2.0, -1.0, -1.0, 0.0, 1.0, 1.5, 1.5, 1.0]),
+            parametric_eq: None,
+            recommended_output: None,
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "rock-metal".to_string(),
+            name: "Рок и метал".to_string(),
+            builtin: true,
+            category: ProfileCategory::Genres,
+            sbx_master: true,
+            scout_mode: false,
+            sbx: sbx_preset(None, Some(30), Some((15, 80)), None, None),
+            eq: eq_preset(-3.0, [2.5, 2.0, 0.5, -1.5, -1.0, 0.5, 2.5, 3.0, 2.0, 1.5]),
+            parametric_eq: None,
+            recommended_output: None,
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "jazz-classical".to_string(),
+            name: "Джаз и классика".to_string(),
+            builtin: true,
+            category: ProfileCategory::Genres,
+            sbx_master: false,
+            scout_mode: false,
+            sbx: SbxState::default(),
+            eq: eq_preset(-2.0, [1.5, 1.0, 0.5, 0.0, 0.0, 0.5, 1.0, 1.0, 1.5, 2.0]),
+            parametric_eq: None,
+            recommended_output: None,
+            source: Some("curated".to_string()),
+        },
+        // --- Gaming & Cinema (3) ---
+        SoundProfile {
+            id: "gaming".to_string(),
+            name: "Игры · FPS шаги".to_string(),
+            builtin: true,
+            category: ProfileCategory::GamingCinema,
+            sbx_master: true,
+            scout_mode: false,
+            sbx: sbx_preset(Some(34), Some(50), Some((20, 80)), Some((15, SmartVolumeMode::Normal)), Some(40)),
+            eq: eq_preset(-3.0, [1.0, 0.5, 0.0, -1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 1.0]),
+            parametric_eq: None,
+            recommended_output: None,
+            source: Some("curated".to_string()),
         },
         SoundProfile {
             id: "movie".to_string(),
-            name: "Кино".to_string(),
+            name: "Кино · IMAX".to_string(),
             builtin: true,
+            category: ProfileCategory::GamingCinema,
             sbx_master: true,
             scout_mode: false,
-            sbx: SbxState {
-                surround_enabled: true,
-                surround_level: 65,
-                crystalizer_enabled: true,
-                crystalizer_level: 50,
-                bass_enabled: true,
-                bass_level: 35,
-                bass_xover: 80,
-                smart_volume_enabled: true,
-                smart_volume_level: 40,
-                smart_volume_mode: SmartVolumeMode::Night,
-                dialog_plus_enabled: true,
-                dialog_plus_level: 70,
-            },
-            eq: EqState {
-                enabled: true,
-                preamp: 0.0,
-                bands: [1.5, 1.0, 0.5, 0.0, 0.0, 0.5, 1.5, 1.0, 0.5, 0.0],
-            },
+            sbx: sbx_preset(Some(65), Some(50), Some((35, 80)), Some((40, SmartVolumeMode::Night)), Some(70)),
+            eq: eq_preset(-1.5, [1.5, 1.0, 0.5, 0.0, 0.0, 0.5, 1.5, 1.0, 0.5, 0.0]),
+            parametric_eq: None,
+            recommended_output: None,
+            source: Some("curated".to_string()),
+        },
+        SoundProfile {
+            id: "night-mode".to_string(),
+            name: "Ночной режим".to_string(),
+            builtin: true,
+            category: ProfileCategory::GamingCinema,
+            sbx_master: true,
+            scout_mode: false,
+            sbx: sbx_preset(None, Some(15), None, Some((60, SmartVolumeMode::Night)), Some(65)),
+            eq: eq_preset(-2.0, [-4.0, -3.5, -2.0, 0.0, 0.5, 1.5, 2.0, 1.0, -0.5, -1.5]),
+            parametric_eq: None,
+            recommended_output: None,
+            source: Some("curated".to_string()),
         },
     ]
 }
@@ -162,6 +403,10 @@ impl Default for ProfileStore {
             profiles: default_builtin_profiles(),
             active_profile_id: None,
             pending_direct_apply: false,
+            headphones_profile_id: Some("hd560s-harman".to_string()),
+            speakers_profile_id: Some("speakers-21-balanced".to_string()),
+            headphones_dsp_snapshot: None,
+            speakers_dsp_snapshot: None,
         }
     }
 }
@@ -191,21 +436,75 @@ impl ProfileStore {
         let Ok(mut parsed) = serde_json::from_str::<Self>(raw.trim_start_matches('\u{feff}')) else {
             return Self::default();
         };
-        parsed.profiles = parsed.profiles.into_iter().map(SoundProfile::normalized).collect();
-        for builtin in default_builtin_profiles() {
-            if !parsed.profiles.iter().any(|p| p.id == builtin.id) {
+        let builtins = default_builtin_profiles();
+        let builtin_ids: HashSet<String> = builtins.iter().map(|b| b.id.clone()).collect();
+        parsed.profiles = parsed
+            .profiles
+            .into_iter()
+            .filter(|p| !p.builtin || builtin_ids.contains(&p.id))
+            .map(SoundProfile::normalized)
+            .collect();
+        for builtin in builtins {
+            if let Some(existing) = parsed.profiles.iter_mut().find(|p| p.id == builtin.id) {
+                if existing.builtin {
+                    *existing = builtin;
+                }
+            } else {
                 parsed.profiles.push(builtin);
             }
         }
-        if let Some(ref active) = parsed.active_profile_id {
-            if !parsed.profiles.iter().any(|p| p.id == *active) {
-                parsed.active_profile_id = None;
-                parsed.pending_direct_apply = false;
-            }
-        } else {
+        let exists = |id: &str| parsed.profiles.iter().any(|p| p.id == id);
+        if parsed.active_profile_id.as_deref().is_some_and(|id| !exists(id)) {
+            parsed.active_profile_id = None;
+            parsed.pending_direct_apply = false;
+        } else if parsed.active_profile_id.is_none() {
             parsed.pending_direct_apply = false;
         }
+        if parsed.headphones_profile_id.as_deref().is_some_and(|id| !exists(id)) {
+            parsed.headphones_profile_id = None;
+        }
+        if parsed.speakers_profile_id.as_deref().is_some_and(|id| !exists(id)) {
+            parsed.speakers_profile_id = None;
+        }
+        if parsed.headphones_profile_id.is_none() && parsed.speakers_profile_id.is_none() {
+            parsed.headphones_profile_id = parsed.active_profile_id.clone();
+        }
+        parsed.headphones_dsp_snapshot = parsed
+            .headphones_dsp_snapshot
+            .map(DspOutputSnapshot::normalized);
+        parsed.speakers_dsp_snapshot = parsed
+            .speakers_dsp_snapshot
+            .map(DspOutputSnapshot::normalized);
         parsed
+    }
+
+    pub fn active_profile_for(&self, output: OutputTarget) -> Option<&str> {
+        match output {
+            OutputTarget::Headphones => self.headphones_profile_id.as_deref(),
+            OutputTarget::Speakers => self.speakers_profile_id.as_deref(),
+        }
+    }
+
+    pub fn set_active_profile_for(&mut self, output: OutputTarget, id: Option<String>) {
+        match output {
+            OutputTarget::Headphones => self.headphones_profile_id = id,
+            OutputTarget::Speakers => self.speakers_profile_id = id,
+        }
+    }
+
+    pub fn dsp_snapshot_for(&self, output: OutputTarget) -> Option<&DspOutputSnapshot> {
+        match output {
+            OutputTarget::Headphones => self.headphones_dsp_snapshot.as_ref(),
+            OutputTarget::Speakers => self.speakers_dsp_snapshot.as_ref(),
+        }
+    }
+
+    pub fn set_dsp_snapshot_for(&mut self, output: OutputTarget, snap: DspOutputSnapshot) {
+        let norm = snap.normalized();
+        match output {
+            OutputTarget::Headphones => self.headphones_dsp_snapshot = Some(norm),
+            OutputTarget::Speakers => self.speakers_dsp_snapshot = Some(norm),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -242,14 +541,60 @@ impl ProfileStore {
             id: id.clone(),
             name: trimmed.to_string(),
             builtin: false,
+            category: ProfileCategory::Custom,
             sbx_master,
             scout_mode,
             sbx: sbx.normalized(),
             eq: eq.normalized(),
+            parametric_eq: None,
+            recommended_output: None,
+            source: Some("user".to_string()),
         };
         self.profiles.push(profile.clone());
         self.active_profile_id = Some(id);
         Ok(profile)
+    }
+
+    pub fn import_autoeq_entry(&mut self, entry: &AutoEqEntry) -> SoundProfile {
+        let existing_names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
+        let final_name = resolve_unique_name(&existing_names, &entry.name);
+        let id = slugify_id("autoeq", &final_name, &self.profiles);
+        let profile = SoundProfile {
+            id,
+            name: final_name,
+            builtin: false,
+            category: ProfileCategory::Gear,
+            sbx_master: false,
+            scout_mode: false,
+            sbx: SbxState::default(),
+            eq: entry.eq.normalized(),
+            parametric_eq: Some(entry.parametric_eq.normalized()),
+            recommended_output: Some(OutputTarget::Headphones),
+            source: Some(entry.source.clone()),
+        };
+        self.profiles.push(profile.clone());
+        profile
+    }
+
+    pub fn import_txt_preview(&mut self, preview: &TxtEqImportPreview) -> SoundProfile {
+        let existing_names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
+        let final_name = resolve_unique_name(&existing_names, &preview.name);
+        let id = slugify_id("txt", &final_name, &self.profiles);
+        let profile = SoundProfile {
+            id,
+            name: final_name,
+            builtin: false,
+            category: ProfileCategory::Custom,
+            sbx_master: false,
+            scout_mode: false,
+            sbx: SbxState::default(),
+            eq: preview.eq.normalized(),
+            parametric_eq: preview.parametric_eq.clone().map(|p| p.normalized()),
+            recommended_output: Some(OutputTarget::Headphones),
+            source: Some("txt_import".to_string()),
+        };
+        self.profiles.push(profile.clone());
+        profile
     }
 
     pub fn delete_custom(&mut self, id: &str) -> Result<(), String> {
@@ -263,6 +608,12 @@ impl ProfileStore {
         if self.active_profile_id.as_deref() == Some(id) {
             self.active_profile_id = None;
             self.pending_direct_apply = false;
+        }
+        if self.headphones_profile_id.as_deref() == Some(id) {
+            self.headphones_profile_id = None;
+        }
+        if self.speakers_profile_id.as_deref() == Some(id) {
+            self.speakers_profile_id = None;
         }
         Ok(())
     }
@@ -282,19 +633,27 @@ impl ProfileStore {
                     id,
                     name: final_name,
                     builtin: false,
+                    category: ProfileCategory::Custom,
                     sbx_master: item.sbx_master.unwrap_or(true),
                     scout_mode: item.scout_mode.unwrap_or(false),
                     sbx: item.sbx.clone().unwrap_or_default().normalized(),
                     eq: item.eq.clone().unwrap_or_default().normalized(),
+                    parametric_eq: None,
+                    recommended_output: None,
+                    source: Some("sb_command".to_string()),
                 },
                 SbImportKind::EqPreset => SoundProfile {
                     id,
                     name: final_name,
                     builtin: false,
+                    category: ProfileCategory::Custom,
                     sbx_master: false,
                     scout_mode: false,
                     sbx: SbxState::default(),
                     eq: item.eq.clone().unwrap_or_default().normalized(),
+                    parametric_eq: None,
+                    recommended_output: None,
+                    source: Some("sb_command".to_string()),
                 },
             };
             self.profiles.push(profile.clone());
@@ -692,10 +1051,17 @@ mod tests {
         // Corrupt JSON falls back cleanly to built-ins
         fs::write(&path, "{broken-json").unwrap();
         let mut store = ProfileStore::load_or_default(&path);
-        assert_eq!(store.profiles.len(), 3);
+        let expected_builtins = default_builtin_profiles().len();
+        assert_eq!(expected_builtins, 18);
+        assert_eq!(store.profiles.len(), expected_builtins);
         assert!(store.find("music").unwrap().builtin);
         assert!(store.find("gaming").unwrap().builtin);
         assert!(store.find("movie").unwrap().builtin);
+        assert!(store.find("hd560s-harman").unwrap().parametric_eq.is_some());
+        assert_eq!(
+            store.find("speakers-21-balanced").unwrap().recommended_output,
+            Some(OutputTarget::Speakers)
+        );
 
         // Cannot delete built-in
         assert!(store.delete_custom("music").is_err());
@@ -708,12 +1074,44 @@ mod tests {
             .save_custom("Ночной", true, false, SbxState::default(), eq)
             .unwrap();
         assert!(!created.builtin);
+        assert_eq!(created.category, ProfileCategory::Custom);
         assert_eq!(created.eq.bands[0], 12.0);
+        store.set_active_profile_for(OutputTarget::Headphones, Some(created.id.clone()));
+        store.set_active_profile_for(OutputTarget::Speakers, Some("speakers-21-cinema".to_string()));
         store.save(&path).unwrap();
 
         let reloaded = ProfileStore::load_or_default(&path);
-        assert_eq!(reloaded.profiles.len(), 4);
+        assert_eq!(reloaded.profiles.len(), expected_builtins + 1);
         assert_eq!(reloaded.find(&created.id).unwrap().name, "Ночной");
+        assert_eq!(
+            reloaded.active_profile_for(OutputTarget::Headphones),
+            Some(created.id.as_str())
+        );
+        assert_eq!(
+            reloaded.active_profile_for(OutputTarget::Speakers),
+            Some("speakers-21-cinema")
+        );
+
+        // Deleting a custom profile clears it from both outputs
+        let mut cleanup = reloaded;
+        cleanup.set_active_profile_for(OutputTarget::Speakers, Some(created.id.clone()));
+        cleanup.delete_custom(&created.id).unwrap();
+        assert_eq!(cleanup.active_profile_for(OutputTarget::Headphones), None);
+        assert_eq!(cleanup.active_profile_for(OutputTarget::Speakers), None);
+
+        // Legacy profiles.json without M5 fields loads cleanly and preserves custom profile
+        let legacy_json = r#"{
+          "profiles": [
+            {"id":"custom-old","name":"Old Custom","builtin":false,"sbxMaster":true,"scoutMode":false,"sbx":{"surroundEnabled":false,"surroundLevel":20,"crystalizerEnabled":false,"crystalizerLevel":20,"bassEnabled":false,"bassLevel":20,"bassXover":80,"smartVolumeEnabled":false,"smartVolumeLevel":0,"smartVolumeMode":"normal","dialogPlusEnabled":false,"dialogPlusLevel":0},"eq":{"enabled":true,"preamp":0,"bands":[1,0,0,0,0,0,0,0,0,0]}}
+          ],
+          "activeProfileId": "custom-old",
+          "pendingDirectApply": false
+        }"#;
+        fs::write(&path, legacy_json).unwrap();
+        let legacy = ProfileStore::load_or_default(&path);
+        assert_eq!(legacy.profiles.len(), expected_builtins + 1);
+        assert_eq!(legacy.find("custom-old").unwrap().category, ProfileCategory::Custom);
+        assert_eq!(legacy.active_profile_for(OutputTarget::Headphones), Some("custom-old"));
 
         let _ = fs::remove_dir_all(&dir);
     }

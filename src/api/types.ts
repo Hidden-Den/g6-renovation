@@ -121,14 +121,65 @@ export interface DspSnapshot {
   eq: EqState;
 }
 
-export interface SoundProfile {
+export type ProfileCategory = "gear" | "genres" | "gaming_cinema" | "custom";
+
+export type PeqFilterType = "PK" | "LSC" | "HSC";
+
+export interface PeqBand {
+  filterType: PeqFilterType;
+  freqHz: number;
+  gainDb: number;
+  q: number;
+}
+
+export interface ParametricEqPreset {
+  preamp: number;
+  bands: PeqBand[];
+}
+
+export type AutoEqFormFactor = "open_back" | "closed_back" | "iem" | "wireless";
+
+export interface AutoEqEntry {
   id: string;
+  brand: string;
+  model: string;
   name: string;
-  builtin: boolean;
+  formFactor: AutoEqFormFactor;
+  source: string;
+  parametricEq: ParametricEqPreset;
+  eq: EqState;
+}
+
+export type TxtEqFormat = "peq" | "graphic_eq";
+
+export interface TxtEqImportPreview {
+  name: string;
+  format: TxtEqFormat;
+  filterCount: number;
+  parametricEq: ParametricEqPreset | null;
+  eq: EqState;
+}
+
+export interface DspAbSlot {
   sbxMaster: boolean;
   scoutMode: boolean;
   sbx: SbxState;
   eq: EqState;
+  profileId: string | null;
+}
+
+export interface SoundProfile {
+  id: string;
+  name: string;
+  builtin: boolean;
+  category: ProfileCategory;
+  sbxMaster: boolean;
+  scoutMode: boolean;
+  sbx: SbxState;
+  eq: EqState;
+  parametricEq?: ParametricEqPreset | null;
+  recommendedOutput?: OutputTarget | null;
+  source?: string | null;
 }
 
 export type SbImportKind = "sbx_profile" | "eq_preset";
@@ -206,6 +257,8 @@ export interface AppStateSnapshot {
   sbCommandRunning: boolean;
   profiles: SoundProfile[];
   activeProfileId: string | null;
+  headphonesProfileId: string | null;
+  speakersProfileId: string | null;
   autoprofiles: AutoProfilesConfig;
   autostartEnabled: boolean;
   hotkeyErrors: string[];

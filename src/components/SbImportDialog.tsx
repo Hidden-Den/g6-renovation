@@ -3,15 +3,18 @@ import { RefreshCw, Search, X } from "lucide-react";
 import type { SbImportCandidate, SbImportKind, SbImportScanResult } from "../api/types";
 import type { I18nKey } from "../i18n";
 
-interface SbImportDialogProps {
+interface SbImportPanelProps {
   t: (key: I18nKey) => string;
-  open: boolean;
   loading: boolean;
   importing: boolean;
   scanResult: SbImportScanResult | null;
   onScan: (customDir?: string) => void;
   onImport: (items: SbImportCandidate[]) => void;
   onClose: () => void;
+}
+
+interface SbImportDialogProps extends SbImportPanelProps {
+  open: boolean;
 }
 
 type KindFilter = "all" | SbImportKind;
@@ -34,54 +37,19 @@ function summarizeCandidate(item: SbImportCandidate): string {
   return "";
 }
 
-export function SbImportDialog({
+export function SbImportPanel({
   t,
-  open,
   loading,
   importing,
   scanResult,
   onScan,
   onImport,
   onClose,
-}: SbImportDialogProps) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
+}: SbImportPanelProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<KindFilter>("all");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [customDir, setCustomDir] = useState("");
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open) {
-      setQuery("");
-      setFilter("all");
-      setSelectedIds(new Set());
-      if (!dialog.open) {
-        dialog.showModal();
-      }
-    } else if (dialog.open) {
-      dialog.close();
-    }
-  }, [open]);
-
-  // Fallback light-dismiss for engines without native HTMLDialogElement.closedBy support
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog || "closedBy" in HTMLDialogElement.prototype) return;
-    const onClick = (event: MouseEvent) => {
-      if (event.target !== dialog) return;
-      const r = dialog.getBoundingClientRect();
-      const inside =
-        event.clientY >= r.top &&
-        event.clientY <= r.bottom &&
-        event.clientX >= r.left &&
-        event.clientX <= r.right;
-      if (!inside) dialog.close();
-    };
-    dialog.addEventListener("click", onClick);
-    return () => dialog.removeEventListener("click", onClick);
-  }, []);
 
   const items = scanResult?.items ?? [];
 
@@ -117,31 +85,7 @@ export function SbImportDialog({
   );
 
   return (
-    <dialog
-      ref={dialogRef}
-      aria-labelledby="sb-import-title"
-      onClose={onClose}
-      {...({ closedby: "any" } as Record<string, string>)}
-      className="m-auto w-[min(38rem,calc(100vw-2rem))] max-h-[min(36rem,calc(100vh-2rem))] rounded-xl bg-panel border border-hairline p-0 text-ink backdrop:bg-black/45 backdrop:backdrop-blur-xs animate-surface-enter"
-    >
-      <div className="flex flex-col max-h-[min(36rem,calc(100vh-2rem))]">
-        {/* Header */}
-        <div className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle shrink-0">
-          <div className="min-w-0">
-            <h2 id="sb-import-title" className="text-[0.9375rem] font-semibold text-ink m-0 leading-[1.25]">
-              {t("import.title")}
-            </h2>
-            <p className="text-[0.6875rem] text-ink-muted mt-0.5 mb-0">{t("import.subtitle")}</p>
-          </div>
-          <button
-            type="button"
-            aria-label={t("import.close")}
-            onClick={onClose}
-            className="w-7 h-7 inline-flex items-center justify-center rounded-md text-ink-muted hover:text-ink hover:bg-selection cursor-pointer shrink-0 pressable"
-          >
-            <X className="w-4 h-4" strokeWidth={1.75} />
-          </button>
-        </div>
+    <div className="flex flex-col flex-1 min-h-0">
 
         {/* Source path + filter bar */}
         <div className="px-4 py-2.5 border-b border-subtle flex flex-col gap-2 shrink-0 bg-paper">
@@ -349,6 +293,64 @@ export function SbImportDialog({
             </button>
           </div>
         </div>
+      </div>
+  );
+}
+
+export function SbImportDialog(props: SbImportDialogProps) {
+  const { t, open, onClose } = props;
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (open && !dialog.open) dialog.showModal();
+    else if (!open && dialog.open) dialog.close();
+  }, [open]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || "closedBy" in HTMLDialogElement.prototype) return;
+    const onClick = (event: MouseEvent) => {
+      if (event.target !== dialog) return;
+      const r = dialog.getBoundingClientRect();
+      const inside =
+        event.clientY >= r.top &&
+        event.clientY <= r.bottom &&
+        event.clientX >= r.left &&
+        event.clientX <= r.right;
+      if (!inside) dialog.close();
+    };
+    dialog.addEventListener("click", onClick);
+    return () => dialog.removeEventListener("click", onClick);
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="sb-import-title"
+      onClose={onClose}
+      {...({ closedby: "any" } as Record<string, string>)}
+      className="m-auto w-[min(38rem,calc(100vw-2rem))] max-h-[min(36rem,calc(100vh-2rem))] rounded-xl bg-panel border border-hairline p-0 text-ink backdrop:bg-black/45 backdrop:backdrop-blur-xs animate-surface-enter"
+    >
+      <div className="flex flex-col max-h-[min(36rem,calc(100vh-2rem))]">
+        <div className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle shrink-0">
+          <div className="min-w-0">
+            <h2 id="sb-import-title" className="text-[0.9375rem] font-semibold text-ink m-0 leading-[1.25]">
+              {t("import.title")}
+            </h2>
+            <p className="text-[0.6875rem] text-ink-muted mt-0.5 mb-0">{t("import.subtitle")}</p>
+          </div>
+          <button
+            type="button"
+            aria-label={t("import.close")}
+            onClick={onClose}
+            className="w-7 h-7 inline-flex items-center justify-center rounded-md text-ink-muted hover:text-ink hover:bg-selection cursor-pointer shrink-0 pressable"
+          >
+            <X className="w-4 h-4" strokeWidth={1.75} />
+          </button>
+        </div>
+        <SbImportPanel {...props} />
       </div>
     </dialog>
   );

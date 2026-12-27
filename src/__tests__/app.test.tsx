@@ -136,7 +136,12 @@ describe("M2 Sound & EQ, Scout Mode, Direct Mode bypass, and SB Command Importer
     // Both SBX Acoustic Engine and 10-band EQ cards are present simultaneously
     expect(screen.getByRole("switch", { name: /^SBX Acoustic Engine$/ })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: /^10-полосный EQ$|^10-Band EQ$/ })).toBeInTheDocument();
-    expect(screen.getByText(/Расширенный DSP · Этап 2|Advanced DSP · Phase 2/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Расширенный DSP · Equalizer APO|Advanced DSP · Equalizer APO/)
+    ).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /Кривая АЧХ|frequency response curve/i })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: /Сравнение A \/ B|A \/ B Compare/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Авто-Preamp|Auto-Preamp/ })).toBeInTheDocument();
 
     // 10 EQ bands + Preamp sliders exist
     expect(screen.getByRole("slider", { name: /Preamp|Предусиление/i })).toBeInTheDocument();
@@ -147,7 +152,7 @@ describe("M2 Sound & EQ, Scout Mode, Direct Mode bypass, and SB Command Importer
   it("opens SB Command import dialog, lists items, and imports selected preset", async () => {
     render(<App />);
     const openBtn = await screen.findByRole("button", {
-      name: /Импорт из SB Command|Import from SB Command/,
+      name: /^(Импорт|Import)$/,
     });
     fireEvent.click(openBtn);
 
@@ -160,7 +165,8 @@ describe("M2 Sound & EQ, Scout Mode, Direct Mode bypass, and SB Command Importer
     expect(confirmBtn).toBeEnabled();
     fireEvent.click(confirmBtn);
 
-    expect(await screen.findByRole("button", { name: "Acoustic" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Каталог|Catalog/ }));
+    expect(await within(screen.getByRole("dialog")).findByText("Acoustic")).toBeInTheDocument();
   });
 
   it("shows Direct Mode bypass banner, dims SBX/EQ, and keeps Direct Mode on when switching profiles", async () => {
@@ -690,6 +696,8 @@ describe("QA UI/UX polish regressions", () => {
     const commonProps = {
       t: (k: keyof typeof en) => en[k],
       busy: false,
+      abSlot: "a" as const,
+      onSwitchAbSlot: noop,
       onSetSbxMaster: noop,
       onSetScoutMode: noop,
       onSetSbxEffect: noop,
@@ -698,11 +706,12 @@ describe("QA UI/UX polish regressions", () => {
       onSetEqEnabled: noop,
       onSetEqPreamp: noop,
       onSetEqBand: noop,
+      onAutoPreamp: noop,
       onResetEqFlat: noop,
       onApplyProfile: noop,
       onSaveCustomProfile: noop,
       onDeleteProfile: noop,
-      onOpenImport: noop,
+      onOpenCatalog: noop,
     };
 
     const speakersDirect = structuredClone(base);
@@ -886,5 +895,123 @@ describe("QA UI/UX polish regressions", () => {
     expect(screen.getByRole("button", { name: en["output.test"] })).toBeDisabled();
     const fmtSelect = screen.getByRole("combobox", { name: en["output.audioFormat"] });
     expect(within(fmtSelect).getByText("32-bit · 384 kHz")).toBeInTheDocument();
+  });
+});
+
+describe("M5 Sound & EQ Studio", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.history.replaceState({}, "", "/?tab=sound");
+  });
+
+  it("maintains separate active profiles and DSP snapshots for Headphones and Speakers", async () => {
+    const mock = new MockG6Backend();
+    const initial = await mock.getState();
+    expect(initial.headphonesProfileId).toBe("hd560s-harman");
+    expect(initial.speakersProfileId).toBe("speakers-21-balanced");
+
+    await mock.applyProfile("hd560s-warm");
+    const spk = await mock.setOutput("speakers");
+    expect(spk.activeProfileId).toBe("speakers-21-balanced");
+    expect(spk.headphonesProfileId).toBe("hd560s-warm");
+
+    await mock.applyProfile("speakers-21-night");
+    const hpAgain = await mock.setOutput("headphones");
+    expect(hpAgain.activeProfileId).toBe("hd560s-warm");
+    expect(hpAgain.speakersProfileId).toBe("speakers-21-night");
+  });
+
+  it("exposes 28 AutoEQ models, parses AutoEQ/Peace/GraphicEQ txt safely, and computes Auto-Preamp", async () => {
+    const { parseAutoEqTxtClient, computeAutoPreampDb, MAX_TXT_IMPORT_BYTES } = await import("../lib/eqMath");
+    const mock = new MockG6Backend();
+    const catalog = await mock.getAutoeqCatalog();
+    expect(catalog).toHaveLength(28);
+    expect(catalog.find((e) => e.id === "sennheiser-hd-560s")?.parametricEq.preamp).toBe(-5.4);
+
+    // Import AutoEQ model with collision suffix
+    const first = await mock.importAutoeqProfile("sennheiser-hd-600", true);
+    expect(first.activeProfileId).toContain("sennheiser-hd-600");
+    const second = await mock.importAutoeqProfile("sennheiser-hd-600", false);
+    expect(second.profiles.some((p) => p.name.includes("· Импорт"))).toBe(true);
+
+    // Auto-Preamp anti-clipping
+    await mock.setEqBand(2, 6.5);
+    const autoPre = await mock.autoPreamp();
+    expect(autoPre.hid.dsp.eq.preamp).toBe(-6.5);
+    expect(computeAutoPreampDb([-2, -1, 0, 0, 0, 0, 0, 0, 0, 0])).toBe(0);
+
+    // Smooth SVG spline must produce finite coordinates across all segments including the last
+    const { buildSmoothCurvePath } = await import("../lib/eqMath");
+    const spline = buildSmoothCurvePath([
+      { x: 0, y: 10 },
+      { x: 10, y: 4 },
+      { x: 20, y: 16 },
+      { x: 30, y: 12 },
+    ]);
+    expect(spline).not.toContain("NaN");
+    expect(spline).not.toContain("undefined");
+
+    // TXT parser: BOM, comma decimals, CRLF, OFF ignored
+    const peq = parseAutoEqTxtClient(
+      "HD560S.txt",
+      "\uFEFFPreamp: -5,4 dB\r\nFilter 1: ON LSC Fc 105 Hz Gain +5,5 dB Q 0,71\r\nFilter 2: OFF PK Fc 500 Hz Gain 8 dB Q 1.0\r\nFilter: ON PK Fc 4420 Hz Gain -3.5 dB Q 3.0\r\n"
+    );
+    expect(peq.format).toBe("peq");
+    expect(peq.filterCount).toBe(2);
+    expect(peq.parametricEq?.preamp).toBe(-5.4);
+
+    const geq = parseAutoEqTxtClient("Curve.TXT", "GraphicEQ: 25 4.0; 62 2.0; 1000 -1.5; 16000 1.0");
+    expect(geq.format).toBe("graphic_eq");
+    expect(geq.eq.bands[1]).toBe(2);
+    expect(geq.eq.preamp).toBe(-3.5);
+
+    expect(() => parseAutoEqTxtClient("empty", "# only comment")).toThrow();
+    expect(() => parseAutoEqTxtClient("huge", "a".repeat(MAX_TXT_IMPORT_BYTES + 1))).toThrow();
+  });
+
+  it("opens unified Catalog modal with Presets, AutoEQ search, and TXT preview/import", async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Каталог|Catalog/ }));
+    const dialog = screen.getByRole("dialog");
+
+    // Curated presets tab shows HD 560S & 2.1 presets
+    expect(within(dialog).getByText(/HD 560S · Harman/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/2\.1 · Чистый баланс|2\.1 · Clean Balance/)).toBeInTheDocument();
+
+    // AutoEQ tab searches 28 models
+    fireEvent.click(within(dialog).getByRole("tab", { name: "AutoEQ" }));
+    const search = await within(dialog).findByPlaceholderText(/Поиск модели наушников|Search headphone model/);
+    fireEvent.change(search, { target: { value: "Sundara" } });
+    expect(within(dialog).getByText("HiFiMAN Sundara")).toBeInTheDocument();
+    expect(within(dialog).queryByText("AKG K702")).not.toBeInTheDocument();
+
+    // TXT tab parses and previews
+    fireEvent.click(within(dialog).getByRole("tab", { name: /Файл \.txt|TXT File/ }));
+    const textarea = within(dialog).getByPlaceholderText(/Preamp: -5\.4 dB/);
+    fireEvent.change(textarea, {
+      target: { value: "Preamp: -3.0 dB\nFilter 1: ON PK Fc 1000 Hz Gain 3.0 dB Q 1.4" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Проверить|Preview/ }));
+    expect(await within(dialog).findByText(/Параметрический EQ|Parametric EQ/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: /Добавить и применить|Add & Apply/ })).toBeInTheDocument();
+  });
+
+  it("switches A / B slots and displays clipping indicator when preamp does not cover boost", async () => {
+    render(<App />);
+    const group = await screen.findByRole("group", { name: /Сравнение A \/ B|A \/ B Compare/ });
+    const btnA = within(group).getByRole("button", { name: "A" });
+    const btnB = within(group).getByRole("button", { name: "B" });
+    expect(btnA).toHaveAttribute("aria-pressed", "true");
+
+    // Switch to B and boost 1 kHz with 0 preamp to verify clipping hint appears
+    fireEvent.click(btnB);
+    expect(btnB).toHaveAttribute("aria-pressed", "true");
+    const preampSlider = screen.getByRole("slider", { name: /Предусиление|Preamp/ });
+    fireEvent.change(preampSlider, { target: { value: "0" } });
+    expect(await screen.findByText(/Пик выше 0 dB|Peak above 0 dB/)).toBeInTheDocument();
+
+    // Clicking Auto-Preamp drops peak and removes clipping hint
+    fireEvent.click(screen.getByRole("button", { name: /Авто-Preamp|Auto-Preamp/ }));
+    expect(screen.queryByText(/Пик выше 0 dB|Peak above 0 dB/)).not.toBeInTheDocument();
   });
 });

@@ -1,17 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Download, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Download, Library, Plus, RotateCcw, Sparkles, Trash2 } from "lucide-react";
 import type {
   AppStateSnapshot,
   SbxEffect,
   SmartVolumeMode,
   SoundProfile,
 } from "../api/types";
+import type { CatalogTab } from "../components/PresetCatalogDialog";
+import { EqCurveChart } from "../components/EqCurveChart";
 import type { I18nKey } from "../i18n";
+import { getProfileDisplayName } from "../lib/profileDisplay";
 
 interface SoundViewProps {
   t: (key: I18nKey) => string;
   state: AppStateSnapshot;
   busy: boolean;
+  abSlot: "a" | "b";
+  onSwitchAbSlot: (slot: "a" | "b") => void;
   onSetSbxMaster: (enabled: boolean) => void;
   onSetScoutMode: (enabled: boolean) => void;
   onSetSbxEffect: (effect: SbxEffect, enabled?: boolean, level?: number) => Promise<void> | void;
@@ -20,11 +25,12 @@ interface SoundViewProps {
   onSetEqEnabled: (enabled: boolean) => void;
   onSetEqPreamp: (db: number) => Promise<void> | void;
   onSetEqBand: (bandIndex: number, db: number) => Promise<void> | void;
+  onAutoPreamp: () => void;
   onResetEqFlat: () => void;
   onApplyProfile: (profileId: string) => void;
   onSaveCustomProfile: (name: string) => void;
   onDeleteProfile: (profileId: string) => void;
-  onOpenImport: () => void;
+  onOpenCatalog: (tab: CatalogTab) => void;
 }
 
 const EQ_BAND_LABELS = [
@@ -115,17 +121,24 @@ function MonoSwitch({
   );
 }
 
+const QUICK_HEADPHONE_IDS = ["hd560s-harman", "hd560s-warm", "music", "gaming"];
+const QUICK_SPEAKER_IDS = [
+  "speakers-21-balanced",
+  "speakers-21-cinema",
+  "speakers-21-night",
+  "movie",
+];
+
 function profileDisplayName(t: (k: I18nKey) => string, profile: SoundProfile): string {
-  if (profile.id === "music") return t("sound.profile.music");
-  if (profile.id === "gaming") return t("sound.profile.gaming");
-  if (profile.id === "movie") return t("sound.profile.movie");
-  return profile.name;
+  return getProfileDisplayName(t, profile);
 }
 
 export function SoundView({
   t,
   state,
   busy,
+  abSlot,
+  onSwitchAbSlot,
   onSetSbxMaster,
   onSetScoutMode,
   onSetSbxEffect,
@@ -134,11 +147,12 @@ export function SoundView({
   onSetEqEnabled,
   onSetEqPreamp,
   onSetEqBand,
+  onAutoPreamp,
   onResetEqFlat,
   onApplyProfile,
   onSaveCustomProfile,
   onDeleteProfile,
-  onOpenImport,
+  onOpenCatalog,
 }: SoundViewProps) {
   const { hid, profiles, activeProfileId } = state;
   const { sbx, eq } = hid.dsp;
@@ -249,6 +263,25 @@ export function SoundView({
 
   const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? null;
 
+  const quickProfiles = useMemo(() => {
+    const preferredIds =
+      hid.output === "speakers" ? QUICK_SPEAKER_IDS : QUICK_HEADPHONE_IDS;
+    const picked: SoundProfile[] = [];
+    for (const id of preferredIds) {
+      const found = profiles.find((p) => p.id === id);
+      if (found) picked.push(found);
+    }
+    if (activeProfile && !picked.some((p) => p.id === activeProfile.id)) {
+      picked.push(activeProfile);
+    }
+    return picked;
+  }, [hid.output, profiles, activeProfile]);
+
+  const liveBands = EQ_BAND_LABELS.map((_, idx) => getVal(`eq_band_${idx}`, eq.bands[idx] ?? 0));
+  const subtitleText = `${
+    hid.output === "speakers" ? t("sound.subtitleSpeakers") : t("sound.subtitleHeadphones")
+  } · ${activeProfile ? profileDisplayName(t, activeProfile) : t("sound.manualTuning")}`;
+
   const submitSaveProfile = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = profileName.trim();
@@ -309,16 +342,26 @@ export function SoundView({
           <h1 id="sound-heading" className="text-[1.25rem] font-semibold text-ink leading-[1.2] m-0">
             {t("sound.title")}
           </h1>
-          <p className="text-[0.75rem] text-ink-muted mt-1 mb-0">{t("sound.subtitle")}</p>
+          <p className="text-[0.75rem] text-ink-muted mt-1 mb-0 truncate">{subtitleText}</p>
         </div>
-        <button
-          type="button"
-          onClick={onOpenImport}
-          className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer shrink-0 pressable"
-        >
-          <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-          <span>{t("sound.importButton")}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => onOpenCatalog("curated")}
+            className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer shrink-0 pressable"
+          >
+            <Library className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+            <span>{t("sound.catalogButton")}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenCatalog("sb")}
+            className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium hover:bg-selection cursor-pointer shrink-0 pressable"
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+            <span>{t("sound.importShort")}</span>
+          </button>
+        </div>
       </div>
 
       {/* Direct Mode bypass banner (no duplicate Direct Mode toggle here) */}
@@ -367,7 +410,7 @@ export function SoundView({
             aria-label={t("sound.profiles")}
             className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
           >
-            {profiles.map((prof) => {
+            {quickProfiles.map((prof) => {
               const active = activeProfileId === prof.id;
               return (
                 <button
@@ -455,19 +498,52 @@ export function SoundView({
           )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <label
-            htmlFor="sound-scout-mode"
-            className="text-[0.75rem] font-medium text-ink-soft cursor-pointer"
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div
+            role="group"
+            aria-label={t("sound.abLabel")}
+            className="inline-flex p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
           >
-            {t("sound.scoutMode")}
-          </label>
-          <MonoSwitch
-            id="sound-scout-mode"
-            checked={hid.scoutActive}
-            disabled={hidUnavailable || directBypass}
-            onChange={onSetScoutMode}
-          />
+            {(["a", "b"] as const).map((slot) => {
+              const active = abSlot === slot;
+              return (
+                <button
+                  key={slot}
+                  type="button"
+                  disabled={hidUnavailable || directBypass}
+                  aria-pressed={active}
+                  onClick={() => {
+                    if (slot !== abSlot) {
+                      clearAllDrafts();
+                      onSwitchAbSlot(slot);
+                    }
+                  }}
+                  className={`min-h-6 min-w-7 px-2 py-0.5 rounded-[6px] text-[0.75rem] font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed pressable ${
+                    active
+                      ? "bg-ink text-panel"
+                      : "bg-transparent text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  {slot === "a" ? t("sound.abSlotA") : t("sound.abSlotB")}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <label
+              htmlFor="sound-scout-mode"
+              className="text-[0.75rem] font-medium text-ink-soft cursor-pointer"
+            >
+              {t("sound.scoutMode")}
+            </label>
+            <MonoSwitch
+              id="sound-scout-mode"
+              checked={hid.scoutActive}
+              disabled={hidUnavailable || directBypass}
+              onChange={onSetScoutMode}
+            />
+          </div>
         </div>
       </div>
 
@@ -667,7 +743,19 @@ export function SoundView({
                 )
               )}
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={hidUnavailable || directBypass || scoutConflict}
+                onClick={() => {
+                  clearAllDrafts();
+                  onAutoPreamp();
+                }}
+                className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
+              >
+                <Sparkles className="w-3 h-3 shrink-0" />
+                <span>{t("sound.eqAutoPreamp")}</span>
+              </button>
               <button
                 type="button"
                 disabled={hidUnavailable || directBypass || scoutConflict}
@@ -694,10 +782,32 @@ export function SoundView({
               !eq.enabled || scoutConflict ? "opacity-45" : ""
             }`}
           >
-            <div className="flex items-center justify-between text-[0.625rem] text-ink-muted tabular-nums px-0.5">
-              <span>+12 dB</span>
-              <span>−12 dB</span>
-            </div>
+            <EqCurveChart
+              bands={liveBands}
+              preamp={preampVal}
+              enabled={eq.enabled}
+              disabled={hidUnavailable || directBypass || scoutConflict}
+              ariaLabel={t("sound.eqCurveLabel")}
+              clippingHint={t("sound.eqClippingHint")}
+              onChangeBand={(idx, db) => {
+                const key = `eq_band_${idx}`;
+                draggingKeysRef.current.add(key);
+                const band = EQ_BAND_LABELS[idx];
+                if (band) setFocusedEqLabel(`${band.full} · ${formatDbFull(db)}`);
+                scheduleSlider(key, db, () => onSetEqBand(idx, db));
+              }}
+              onCommitBand={(idx) => commitSlider(`eq_band_${idx}`)}
+              onHoverBand={(idx) => {
+                if (idx === null) {
+                  setFocusedEqLabel(null);
+                  return;
+                }
+                const band = EQ_BAND_LABELS[idx];
+                if (band) {
+                  setFocusedEqLabel(`${band.full} · ${formatDbFull(liveBands[idx] ?? 0)}`);
+                }
+              }}
+            />
 
             <div className="relative">
               <div

@@ -1,5 +1,7 @@
 //! G6 Renovation Tauri v2 backend entry point.
 
+pub mod autoeq;
+mod autoeq_data;
 pub mod autoprofiles;
 pub mod commands;
 pub mod g6_hid;
@@ -13,17 +15,18 @@ pub mod win_audio;
 
 use crate::autoprofiles::{AutoMatchMode, AutoProfileEngine, ForegroundUpdate};
 use crate::commands::{
-    apply_profile, delete_autoprofile_rule, delete_profile, export_logs_bundle, get_app_state,
-    get_diagnostic_report, import_sb_command_items, initial_autoprofiles_config,
+    apply_dsp_snapshot, apply_profile, auto_preamp, delete_autoprofile_rule, delete_profile,
+    export_logs_bundle, get_app_state, get_autoeq_catalog, get_diagnostic_report,
+    import_autoeq_profile, import_eq_txt, import_sb_command_items, initial_autoprofiles_config,
     initial_persisted_state, initial_profile_store, move_autoprofile_rule, open_logs_folder,
-    play_channel_test, refresh_state, reset_eq_flat, save_custom_profile, scan_sb_command_imports,
-    set_audio_format, set_autoprofiles_enabled, set_autostart, set_balance, set_bass_xover,
-    set_channel_layout, set_dac_filter, set_decoder_mode, set_destroy_on_close, set_direct_mode,
-    set_eq_band, set_eq_enabled, set_eq_preamp, set_hotkeys, set_input_level, set_lighting_color,
-    set_lighting_enabled, set_lighting_mode, set_mic_boost, set_mute, set_noise_reduction_level,
-    set_notifications_enabled, set_output, set_sbx_effect, set_sbx_master, set_scout_mode,
-    set_smart_volume_mode, set_spdif_mode, set_speaker_connection, set_voice_switch, set_volume,
-    toggle_mic_mute,
+    play_channel_test, preview_eq_txt, refresh_state, reset_eq_flat, save_custom_profile,
+    scan_sb_command_imports, set_audio_format, set_autoprofiles_enabled, set_autostart,
+    set_balance, set_bass_xover, set_channel_layout, set_dac_filter, set_decoder_mode,
+    set_destroy_on_close, set_direct_mode, set_eq_band, set_eq_enabled, set_eq_preamp,
+    set_hotkeys, set_input_level, set_lighting_color, set_lighting_enabled, set_lighting_mode,
+    set_mic_boost, set_mute, set_noise_reduction_level, set_notifications_enabled, set_output,
+    set_sbx_effect, set_sbx_master, set_scout_mode, set_smart_volume_mode, set_spdif_mode,
+    set_speaker_connection, set_voice_switch, set_volume, toggle_mic_mute,
     upsert_autoprofile_rule, BackendState,
 };
 use crate::g6_hid::G6WorkerHandle;
@@ -50,6 +53,8 @@ pub fn run() {
                 sb_command_running: running_init.contains("creative.sbcommand.exe"),
                 profiles: profile_store.profiles.clone(),
                 active_profile_id: profile_store.active_profile_id.clone(),
+                headphones_profile_id: profile_store.headphones_profile_id.clone(),
+                speakers_profile_id: profile_store.speakers_profile_id.clone(),
                 autoprofiles: autoprofiles_cfg.clone(),
                 autostart_enabled: get_autostart_enabled(),
                 hotkey_errors: Vec::new(),
@@ -216,8 +221,14 @@ pub fn run() {
             set_eq_band,
             reset_eq_flat,
             apply_profile,
+            apply_dsp_snapshot,
+            auto_preamp,
             save_custom_profile,
             delete_profile,
+            get_autoeq_catalog,
+            import_autoeq_profile,
+            preview_eq_txt,
+            import_eq_txt,
             scan_sb_command_imports,
             import_sb_command_items,
             set_balance,
