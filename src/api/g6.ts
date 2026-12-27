@@ -667,7 +667,7 @@ export class MockG6Backend {
         apoInstalled,
         apoConnected,
         configPath: "C:\\Program Files\\EqualizerAPO\\config\\config.txt",
-        activeDspPath: "C:\\Users\\user\\AppData\\Roaming\\G6Renovation\\dsp-active.txt",
+        activeDspPath: "C:\\Program Files\\EqualizerAPO\\config\\g6-renovation-dsp.txt",
         backupExists: apoConnected,
         opticalVolumeActive: apoConnected && opticalParam && optVolParam,
       },

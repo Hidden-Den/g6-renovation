@@ -20,9 +20,10 @@ use crate::protocol::{
 };
 use crate::software_dsp::{
     compute_peq_auto_preamp_db, connect_apo_with_uac_fallback, detect_apo_status,
-    disconnect_apo_with_uac_fallback, pad_peq_bands, render_dsp_config, write_active_dsp_atomic,
-    ApoError, CrossfeedMode, SoftwareDspStatus, EQUALIZER_APO_URL, OPTICAL_VOL_MAX_DB,
-    OPTICAL_VOL_MIN_DB, PEQ_BAND_COUNT,
+    disconnect_apo_with_uac_fallback, legacy_appdata_dsp_path,
+    migrate_legacy_apo_include_if_needed, pad_peq_bands, render_dsp_config,
+    write_active_dsp_atomic, ApoError, CrossfeedMode, SoftwareDspStatus, EQUALIZER_APO_URL,
+    OPTICAL_VOL_MAX_DB, OPTICAL_VOL_MIN_DB, PEQ_BAND_COUNT,
 };
 use crate::state::{
     default_state_path, is_optical_active, AppStateSnapshot, OutputVolumeMemory, PersistedState,
@@ -437,6 +438,13 @@ impl BackendState {
 
     pub fn sync_software_dsp_file(&self) -> SoftwareDspStatus {
         let _io_guard = self.apo_io_lock.lock().unwrap();
+        if migrate_legacy_apo_include_if_needed(
+            &self.apo_config_path,
+            &self.apo_active_path,
+            &legacy_appdata_dsp_path(),
+        ) {
+            log_info("migrated legacy Equalizer APO Include to g6-renovation-dsp.txt");
+        }
         let (settings, output, optical_active) = {
             let guard = self.snapshot.lock().unwrap();
             let optical = is_optical_active(

@@ -9,6 +9,7 @@ use thiserror::Error;
 
 pub const EQUALIZER_APO_URL: &str = "https://sourceforge.net/projects/equalizerapo/";
 pub const DEFAULT_APO_CONFIG_PATH: &str = r"C:\Program Files\EqualizerAPO\config\config.txt";
+pub const ACTIVE_DSP_FILENAME: &str = "g6-renovation-dsp.txt";
 pub const PEQ_BAND_COUNT: usize = 10;
 pub const OPTICAL_VOL_MIN_DB: f32 = -60.0;
 pub const OPTICAL_VOL_MAX_DB: f32 = 0.0;
@@ -141,12 +142,16 @@ pub fn default_apo_config_path() -> PathBuf {
     PathBuf::from(DEFAULT_APO_CONFIG_PATH)
 }
 
-pub fn default_active_dsp_path() -> PathBuf {
+pub fn legacy_appdata_dsp_path() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         PathBuf::from(appdata).join("G6Renovation").join("dsp-active.txt")
     } else {
         PathBuf::from("G6Renovation").join("dsp-active.txt")
     }
+}
+
+pub fn default_active_dsp_path() -> PathBuf {
+    default_apo_config_path().with_file_name(ACTIVE_DSP_FILENAME)
 }
 
 pub fn backup_path_for(config_path: &Path) -> PathBuf {
@@ -176,12 +181,51 @@ fn normalize_path_key(raw: &str) -> String {
         .to_lowercase()
 }
 
-fn is_matching_include_line(line: &str, target_key: &str) -> bool {
+fn same_parent_dir(a: &Path, b: &Path) -> bool {
+    match (a.parent(), b.parent()) {
+        (Some(pa), Some(pb)) if !pa.as_os_str().is_empty() && !pb.as_os_str().is_empty() => {
+            normalize_path_key(&pa.to_string_lossy()) == normalize_path_key(&pb.to_string_lossy())
+        }
+        _ => false,
+    }
+}
+
+fn include_directive_target(config_path: &Path, active_dsp_path: &Path) -> String {
+    if same_parent_dir(config_path, active_dsp_path) {
+        if let Some(name) = active_dsp_path.file_name() {
+            return name.to_string_lossy().into_owned();
+        }
+    }
+    active_dsp_path.to_string_lossy().into_owned()
+}
+
+fn include_match_keys(config_path: &Path, target_path: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    let full = normalize_path_key(&target_path.to_string_lossy());
+    if !full.is_empty() {
+        keys.push(full);
+    }
+    if same_parent_dir(config_path, target_path) {
+        if let Some(name) = target_path.file_name() {
+            let rel = normalize_path_key(&name.to_string_lossy());
+            if !rel.is_empty() && !keys.contains(&rel) {
+                keys.push(rel);
+            }
+        }
+    }
+    keys
+}
+
+fn is_matching_include_any(line: &str, target_keys: &[String]) -> bool {
     let trimmed = line.trim_start_matches('\u{feff}').trim();
     let Some((k, v)) = trimmed.split_once(':') else {
         return false;
     };
-    k.trim().eq_ignore_ascii_case("include") && normalize_path_key(v) == target_key
+    if !k.trim().eq_ignore_ascii_case("include") {
+        return false;
+    }
+    let val_key = normalize_path_key(v);
+    target_keys.iter().any(|key| key == &val_key)
 }
 
 fn map_io_err(err: std::io::Error) -> ApoError {
@@ -205,9 +249,20 @@ pub fn config_has_include(content: &str, active_dsp_path: &Path) -> bool {
     if target_key.is_empty() {
         return false;
     }
+    let keys = [target_key];
     content
         .lines()
-        .any(|line| is_matching_include_line(line, &target_key))
+        .any(|line| is_matching_include_any(line, &keys))
+}
+
+pub fn config_has_include_for(content: &str, config_path: &Path, active_dsp_path: &Path) -> bool {
+    let keys = include_match_keys(config_path, active_dsp_path);
+    if keys.is_empty() {
+        return false;
+    }
+    content
+        .lines()
+        .any(|line| is_matching_include_any(line, &keys))
 }
 
 pub fn add_include_line(content: &str, active_dsp_path: &Path) -> String {
@@ -216,16 +271,91 @@ pub fn add_include_line(content: &str, active_dsp_path: &Path) -> String {
     }
     let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = content.to_string();
-    if !out.is_empty() && !out.ends_with('\n') {
+    if !out.trim_start_matches('\u{feff}').is_empty() && !out.ends_with('\n') {
         out.push_str(nl);
     }
     out.push_str(&format!("Include: {}{nl}", active_dsp_path.to_string_lossy()));
     out
 }
 
-pub fn remove_include_lines(content: &str, active_dsp_path: &Path) -> String {
-    let target_key = normalize_path_key(&active_dsp_path.to_string_lossy());
-    if target_key.is_empty() {
+pub fn add_include_line_for(content: &str, config_path: &Path, active_dsp_path: &Path) -> String {
+    add_include_line_with_nl(content, config_path, active_dsp_path, None)
+}
+
+fn add_include_line_with_nl(
+    content: &str,
+    config_path: &Path,
+    active_dsp_path: &Path,
+    preferred_nl: Option<&str>,
+) -> String {
+    if config_has_include_for(content, config_path, active_dsp_path) {
+        return content.to_string();
+    }
+    let nl = preferred_nl.unwrap_or_else(|| if content.contains("\r\n") { "\r\n" } else { "\n" });
+    let mut out = content.to_string();
+    if !out.trim_start_matches('\u{feff}').is_empty() && !out.ends_with('\n') {
+        out.push_str(nl);
+    }
+    let target = include_directive_target(config_path, active_dsp_path);
+    out.push_str(&format!("Include: {target}{nl}"));
+    out
+}
+
+fn replace_legacy_or_add_include_for(
+    content: &str,
+    config_path: &Path,
+    active_dsp_path: &Path,
+    legacy_path: Option<&Path>,
+) -> String {
+    let active_keys = include_match_keys(config_path, active_dsp_path);
+    let legacy_keys = legacy_path
+        .filter(|lp| {
+            normalize_path_key(&lp.to_string_lossy())
+                != normalize_path_key(&active_dsp_path.to_string_lossy())
+        })
+        .map(|lp| include_match_keys(config_path, lp))
+        .unwrap_or_default();
+
+    let has_bom = content.starts_with('\u{feff}');
+    let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let body = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let had_trailing_nl = body.ends_with('\n');
+    let has_active = body
+        .lines()
+        .any(|line| is_matching_include_any(line, &active_keys));
+
+    let inc_line = format!("Include: {}", include_directive_target(config_path, active_dsp_path));
+    let mut kept: Vec<String> = Vec::new();
+    let mut inserted = has_active;
+    for line in body.lines() {
+        if !legacy_keys.is_empty() && is_matching_include_any(line, &legacy_keys) {
+            if !inserted {
+                kept.push(inc_line.clone());
+                inserted = true;
+            }
+            continue;
+        }
+        kept.push(line.to_string());
+    }
+    let mut out_trail = had_trailing_nl;
+    if !inserted {
+        kept.push(inc_line);
+        out_trail = true;
+    }
+
+    let mut out = String::new();
+    if has_bom {
+        out.push('\u{feff}');
+    }
+    out.push_str(&kept.join(nl));
+    if out_trail && !kept.is_empty() {
+        out.push_str(nl);
+    }
+    out
+}
+
+fn remove_matching_include_keys(content: &str, target_keys: &[String]) -> String {
+    if target_keys.is_empty() {
         return content.to_string();
     }
     let has_bom = content.starts_with('\u{feff}');
@@ -234,7 +364,7 @@ pub fn remove_include_lines(content: &str, active_dsp_path: &Path) -> String {
     let had_trailing_nl = body.ends_with('\n');
     let kept: Vec<&str> = body
         .lines()
-        .filter(|line| !is_matching_include_line(line, &target_key))
+        .filter(|line| !is_matching_include_any(line, target_keys))
         .collect();
     let mut out = String::new();
     if has_bom {
@@ -247,6 +377,19 @@ pub fn remove_include_lines(content: &str, active_dsp_path: &Path) -> String {
     out
 }
 
+pub fn remove_include_lines(content: &str, active_dsp_path: &Path) -> String {
+    let target_key = normalize_path_key(&active_dsp_path.to_string_lossy());
+    if target_key.is_empty() {
+        return content.to_string();
+    }
+    remove_matching_include_keys(content, &[target_key])
+}
+
+pub fn remove_include_lines_for(content: &str, config_path: &Path, target_path: &Path) -> String {
+    let keys = include_match_keys(config_path, target_path);
+    remove_matching_include_keys(content, &keys)
+}
+
 pub fn detect_apo_status(
     config_path: &Path,
     active_dsp_path: &Path,
@@ -256,7 +399,7 @@ pub fn detect_apo_status(
     let apo_installed = config_path.is_file();
     let apo_connected = if apo_installed {
         fs::read_to_string(config_path)
-            .map(|raw| config_has_include(&raw, active_dsp_path))
+            .map(|raw| config_has_include_for(&raw, config_path, active_dsp_path))
             .unwrap_or(false)
     } else {
         false
@@ -401,18 +544,48 @@ pub fn render_dsp_config(
 pub fn write_active_dsp_atomic(active_dsp_path: &Path, content: &str) -> Result<(), ApoError> {
     let _ = validate_path(active_dsp_path)?;
     if let Some(parent) = active_dsp_path.parent() {
-        fs::create_dir_all(parent).map_err(map_io_err)?;
+        if let Err(err) = fs::create_dir_all(parent) {
+            let mapped = map_io_err(err);
+            if mapped != ApoError::PermissionDenied || !active_dsp_path.is_file() {
+                return Err(mapped);
+            }
+        }
     }
     let tmp = active_dsp_path.with_extension("txt.tmp");
-    fs::write(&tmp, content.as_bytes()).map_err(map_io_err)?;
-    if let Err(err) = fs::rename(&tmp, active_dsp_path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(map_io_err(err));
+    match fs::write(&tmp, content.as_bytes()) {
+        Ok(()) => {
+            if let Err(err) = fs::rename(&tmp, active_dsp_path) {
+                let _ = fs::remove_file(&tmp);
+                let mapped = map_io_err(err);
+                if mapped == ApoError::PermissionDenied && active_dsp_path.is_file() {
+                    return fs::write(active_dsp_path, content.as_bytes()).map_err(map_io_err);
+                }
+                return Err(mapped);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let mapped = map_io_err(err);
+            // Fall back to direct overwrite when the directory blocks creating a sibling .tmp file
+            // but the active DSP file itself is writable.
+            if mapped == ApoError::PermissionDenied && active_dsp_path.is_file() {
+                return fs::write(active_dsp_path, content.as_bytes()).map_err(map_io_err);
+            }
+            Err(mapped)
+        }
     }
-    Ok(())
 }
 
 pub fn connect_apo_files(config_path: &Path, active_dsp_path: &Path) -> Result<bool, ApoError> {
+    let legacy = legacy_appdata_dsp_path();
+    connect_apo_files_with_legacy(config_path, active_dsp_path, Some(&legacy))
+}
+
+pub fn connect_apo_files_with_legacy(
+    config_path: &Path,
+    active_dsp_path: &Path,
+    legacy_path: Option<&Path>,
+) -> Result<bool, ApoError> {
     let _ = validate_path(config_path)?;
     let _ = validate_path(active_dsp_path)?;
     if !config_path.is_file() {
@@ -428,27 +601,89 @@ pub fn connect_apo_files(config_path: &Path, active_dsp_path: &Path) -> Result<b
         backup_created = true;
     }
     let raw = fs::read_to_string(config_path).map_err(map_io_err)?;
-    let next = add_include_line(&raw, active_dsp_path);
+    let next = replace_legacy_or_add_include_for(&raw, config_path, active_dsp_path, legacy_path);
     if next != raw {
         fs::write(config_path, next.as_bytes()).map_err(map_io_err)?;
+    }
+    if let Some(legacy) = legacy_path {
+        if normalize_path_key(&legacy.to_string_lossy())
+            != normalize_path_key(&active_dsp_path.to_string_lossy())
+        {
+            let _ = fs::remove_file(legacy);
+        }
     }
     Ok(backup_created)
 }
 
 pub fn disconnect_apo_files(config_path: &Path, active_dsp_path: &Path) -> Result<(), ApoError> {
+    let legacy = legacy_appdata_dsp_path();
+    disconnect_apo_files_with_legacy(config_path, active_dsp_path, Some(&legacy))
+}
+
+pub fn disconnect_apo_files_with_legacy(
+    config_path: &Path,
+    active_dsp_path: &Path,
+    legacy_path: Option<&Path>,
+) -> Result<(), ApoError> {
     let _ = validate_path(config_path)?;
     let _ = validate_path(active_dsp_path)?;
     if config_path.is_file() {
         let raw = fs::read_to_string(config_path).map_err(map_io_err)?;
-        let next = remove_include_lines(&raw, active_dsp_path);
+        let mut next = remove_include_lines_for(&raw, config_path, active_dsp_path);
+        if let Some(legacy) = legacy_path {
+            next = remove_include_lines_for(&next, config_path, legacy);
+        }
         if next != raw {
             fs::write(config_path, next.as_bytes()).map_err(map_io_err)?;
+        }
+    }
+    if let Some(legacy) = legacy_path {
+        if normalize_path_key(&legacy.to_string_lossy())
+            != normalize_path_key(&active_dsp_path.to_string_lossy())
+        {
+            let _ = fs::remove_file(legacy);
         }
     }
     if active_dsp_path.is_file() || active_dsp_path.parent().is_some_and(Path::is_dir) {
         write_active_dsp_atomic(active_dsp_path, "# G6 Renovation DSP disconnected\n")?;
     }
     Ok(())
+}
+
+/// Transparently migrate a legacy `%APPDATA%\G6Renovation\dsp-active.txt` Include line in
+/// `config.txt` to the AudioSrv-readable `g6-renovation-dsp.txt` path inside Equalizer APO's
+/// config directory without prompting UAC on startup.
+pub fn migrate_legacy_apo_include_if_needed(
+    config_path: &Path,
+    active_dsp_path: &Path,
+    legacy_path: &Path,
+) -> bool {
+    if !config_path.is_file() {
+        return false;
+    }
+    if normalize_path_key(&active_dsp_path.to_string_lossy())
+        == normalize_path_key(&legacy_path.to_string_lossy())
+    {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return false;
+    };
+    if !config_has_include_for(&raw, config_path, legacy_path) {
+        return false;
+    }
+    if !active_dsp_path.is_file()
+        && write_active_dsp_atomic(active_dsp_path, "# G6 Renovation DSP idle\n").is_err()
+    {
+        return false;
+    }
+    let migrated =
+        replace_legacy_or_add_include_for(&raw, config_path, active_dsp_path, Some(legacy_path));
+    if migrated != raw && fs::write(config_path, migrated.as_bytes()).is_err() {
+        return false;
+    }
+    let _ = fs::remove_file(legacy_path);
+    true
 }
 
 pub fn connect_apo_with_uac_fallback(
@@ -458,7 +693,9 @@ pub fn connect_apo_with_uac_fallback(
     match connect_apo_files(config_path, active_dsp_path) {
         Err(ApoError::PermissionDenied) => {
             let bak_existed = backup_path_for(config_path).is_file();
-            run_elevated_apo_action(config_path, active_dsp_path, true)?;
+            let legacy = legacy_appdata_dsp_path();
+            run_elevated_apo_action(config_path, active_dsp_path, Some(&legacy), true)?;
+            let _ = fs::remove_file(&legacy);
             Ok(!bak_existed && backup_path_for(config_path).is_file())
         }
         other => other,
@@ -471,8 +708,10 @@ pub fn disconnect_apo_with_uac_fallback(
 ) -> Result<(), ApoError> {
     match disconnect_apo_files(config_path, active_dsp_path) {
         Err(ApoError::PermissionDenied) => {
-            run_elevated_apo_action(config_path, active_dsp_path, false)?;
-            write_active_dsp_atomic(active_dsp_path, "# G6 Renovation DSP disconnected\n")?;
+            let legacy = legacy_appdata_dsp_path();
+            run_elevated_apo_action(config_path, active_dsp_path, Some(&legacy), false)?;
+            let _ = fs::remove_file(&legacy);
+            let _ = write_active_dsp_atomic(active_dsp_path, "# G6 Renovation DSP disconnected\n");
             Ok(())
         }
         other => other,
@@ -515,38 +754,87 @@ fn resolve_powershell_path() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn build_elevated_ps_script(config_path: &str, active_dsp_path: &str, connect: bool) -> String {
+fn build_elevated_ps_script(
+    config_path: &str,
+    active_dsp_path: &str,
+    legacy_path: Option<&str>,
+    connect: bool,
+) -> String {
+    let cfg_p = Path::new(config_path);
+    let dsp_p = Path::new(active_dsp_path);
     let cfg = ps_utf8_b64_expr(config_path);
     let dsp = ps_utf8_b64_expr(active_dsp_path);
-    let bak = ps_utf8_b64_expr(&backup_path_for(Path::new(config_path)).to_string_lossy());
+    let inc_target = ps_utf8_b64_expr(&include_directive_target(cfg_p, dsp_p));
+    let bak = ps_utf8_b64_expr(&backup_path_for(cfg_p).to_string_lossy());
+    let active_keys_expr = include_match_keys(cfg_p, dsp_p)
+        .into_iter()
+        .map(|k| ps_utf8_b64_expr(&k))
+        .collect::<Vec<_>>()
+        .join(",");
+    let legacy_keys_expr = legacy_path
+        .map(|lp| {
+            include_match_keys(cfg_p, Path::new(lp))
+                .into_iter()
+                .map(|k| ps_utf8_b64_expr(&k))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+
     if connect {
         format!(
-            "$ErrorActionPreference='Stop';$cfg={cfg};$bak={bak};$dsp={dsp};$inc=('Include: '+$dsp);\
+            "$ErrorActionPreference='Stop';$cfg={cfg};$bak={bak};$dsp={dsp};$inc=('Include: '+{inc_target});\
+$activeKeys=@({active_keys_expr});$legacyKeys=@({legacy_keys_expr});\
 if(-not (Test-Path -LiteralPath $cfg)){{exit 2}};\
+if(-not (Test-Path -LiteralPath $dsp)){{$d=Split-Path -Parent $dsp;if($d -and -not (Test-Path -LiteralPath $d)){{[void](New-Item -ItemType Directory -Force -Path $d)}};[System.IO.File]::WriteAllText($dsp,\"# G6 Renovation DSP idle`n\",(New-Object System.Text.UTF8Encoding($false)));& icacls.exe $dsp /grant '*S-1-5-32-545:(M)' | Out-Null}};\
 if(-not (Test-Path -LiteralPath $bak)){{Copy-Item -LiteralPath $cfg -Destination $bak -Force}};\
 $bytes=[System.IO.File]::ReadAllBytes($cfg);\
 $bom=($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF);\
 $off=if($bom){{3}}else{{0}};\
-$raw=[System.Text.Encoding]::UTF8.GetString($bytes,$off,$bytes.Length-$off);\
-$target=$dsp.TrimEnd('\\');$has=$false;\
-foreach($line in ($raw -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\');if($p.Equals($target,[System.StringComparison]::OrdinalIgnoreCase)){{$has=$true}}}}}};\
-if(-not $has){{$nl=if($raw.Contains(\"`r`n\")){{\"`r`n\"}}else{{\"`n\"}};$pre=if($raw.Length -eq 0 -or $raw.EndsWith(\"`n\")){{''}}else{{$nl}};[System.IO.File]::WriteAllText($cfg,($raw+$pre+$inc+$nl),(New-Object System.Text.UTF8Encoding($bom)))}}"
+$body=[System.Text.Encoding]::UTF8.GetString($bytes,$off,$bytes.Length-$off);\
+$nl=if($body.Contains(\"`r`n\")){{\"`r`n\"}}else{{\"`n\"}};\
+$trail=$body.EndsWith(\"`n\");\
+$kept=New-Object System.Collections.Generic.List[string];$has=$false;\
+if($body.Length -gt 0){{\
+foreach($line in ($body -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\','/').Replace('/','\\').ToLowerInvariant();if($activeKeys -contains $p){{$has=$true}}}}}};\
+$inserted=$has;\
+foreach($line in ($body -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\','/').Replace('/','\\').ToLowerInvariant();if($legacyKeys -contains $p){{if(-not $inserted){{[void]$kept.Add($inc);$inserted=$true}};continue}}}};[void]$kept.Add($line)}};\
+if($kept.Count -gt 0 -and $kept[$kept.Count-1] -eq '' -and $trail){{$kept.RemoveAt($kept.Count-1)}};\
+$has=$inserted}};\
+if(-not $has){{[void]$kept.Add($inc);$trail=$true}};\
+$out=($kept -join $nl);if($trail -and $kept.Count -gt 0){{$out+=$nl}};\
+[System.IO.File]::WriteAllText($cfg,$out,(New-Object System.Text.UTF8Encoding($bom)))"
         )
     } else {
+        let mut all_keys = include_match_keys(cfg_p, dsp_p);
+        if let Some(lp) = legacy_path {
+            for k in include_match_keys(cfg_p, Path::new(lp)) {
+                if !all_keys.contains(&k) {
+                    all_keys.push(k);
+                }
+            }
+        }
+        let all_keys_expr = all_keys
+            .into_iter()
+            .map(|k| ps_utf8_b64_expr(&k))
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            "$ErrorActionPreference='Stop';$cfg={cfg};$dsp={dsp};\
+            "$ErrorActionPreference='Stop';$cfg={cfg};$dsp={dsp};$dropKeys=@({all_keys_expr});\
 if(-not (Test-Path -LiteralPath $cfg)){{exit 0}};\
 $bytes=[System.IO.File]::ReadAllBytes($cfg);\
 $bom=($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF);\
 $off=if($bom){{3}}else{{0}};\
 $body=[System.Text.Encoding]::UTF8.GetString($bytes,$off,$bytes.Length-$off);\
 $nl=if($body.Contains(\"`r`n\")){{\"`r`n\"}}else{{\"`n\"}};\
-$trail=$body.EndsWith(\"`n\");$target=$dsp.TrimEnd('\\');\
+$trail=$body.EndsWith(\"`n\");\
 $kept=New-Object System.Collections.Generic.List[string];\
-foreach($line in ($body -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();$drop=$false;if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\');if($p.Equals($target,[System.StringComparison]::OrdinalIgnoreCase)){{$drop=$true}}}};if(-not $drop){{[void]$kept.Add($line)}}}};\
-if($kept.Count -gt 0 -and $kept[$kept.Count-1] -eq '' -and $trail){{$kept.RemoveAt($kept.Count-1)}};\
+if($body.Length -gt 0){{\
+foreach($line in ($body -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();$drop=$false;if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\','/').Replace('/','\\').ToLowerInvariant();if($dropKeys -contains $p){{$drop=$true}}}};if(-not $drop){{[void]$kept.Add($line)}}}};\
+if($kept.Count -gt 0 -and $kept[$kept.Count-1] -eq '' -and $trail){{$kept.RemoveAt($kept.Count-1)}}}};\
 $out=($kept -join $nl);if($trail -and $kept.Count -gt 0){{$out+=$nl}};\
-[System.IO.File]::WriteAllText($cfg,$out,(New-Object System.Text.UTF8Encoding($bom)))"
+[System.IO.File]::WriteAllText($cfg,$out,(New-Object System.Text.UTF8Encoding($bom)));\
+if(Test-Path -LiteralPath $dsp){{[System.IO.File]::WriteAllText($dsp,\"# G6 Renovation DSP disconnected`n\",(New-Object System.Text.UTF8Encoding($false)))}}"
         )
     }
 }
@@ -555,6 +843,7 @@ $out=($kept -join $nl);if($trail -and $kept.Count -gt 0){{$out+=$nl}};\
 fn run_elevated_apo_action(
     config_path: &Path,
     active_dsp_path: &Path,
+    legacy_path: Option<&Path>,
     connect: bool,
 ) -> Result<(), ApoError> {
     use windows::core::{w, PCWSTR};
@@ -565,7 +854,11 @@ fn run_elevated_apo_action(
 
     let cfg = validate_path(config_path)?;
     let dsp = validate_path(active_dsp_path)?;
-    let script = build_elevated_ps_script(&cfg, &dsp, connect);
+    let legacy_str = match legacy_path {
+        Some(lp) => Some(validate_path(lp)?),
+        None => None,
+    };
+    let script = build_elevated_ps_script(&cfg, &dsp, legacy_str.as_deref(), connect);
     let utf16_bytes: Vec<u8> = script
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
@@ -614,6 +907,7 @@ fn run_elevated_apo_action(
 fn run_elevated_apo_action(
     _config_path: &Path,
     _active_dsp_path: &Path,
+    _legacy_path: Option<&Path>,
     _connect: bool,
 ) -> Result<(), ApoError> {
     Err(ApoError::PermissionDenied)
@@ -788,6 +1082,7 @@ mod tests {
             let script = build_elevated_ps_script(
                 &cfg.to_string_lossy(),
                 &dsp.to_string_lossy(),
+                None,
                 connect,
             );
             let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -826,6 +1121,68 @@ mod tests {
         assert!(fs::read(&cfg).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]));
         run_ps(false);
         assert_eq!(fs::read(&cfg).unwrap(), with_bom);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_same_dir_relative_include_and_legacy_appdata_migration() {
+        let dir = unique_temp_dir("migrate");
+        let cfg = dir.join("config.txt");
+        let bak = dir.join("config.txt.bak");
+        let dsp = dir.join(ACTIVE_DSP_FILENAME);
+        let legacy_dir = dir.join("legacy-appdata");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy = legacy_dir.join("dsp-active.txt");
+
+        fs::write(&bak, "Preamp: -6 dB\n").unwrap();
+        fs::write(&legacy, "# old\n").unwrap();
+        fs::write(
+            &cfg,
+            format!("Include: {}\r\n", legacy.to_string_lossy()),
+        )
+        .unwrap();
+
+        // Migration replaces legacy Include with relative g6-renovation-dsp.txt, deletes legacy file, keeps .bak
+        assert!(migrate_legacy_apo_include_if_needed(&cfg, &dsp, &legacy));
+        assert!(!legacy.exists());
+        assert!(dsp.is_file());
+        let after = fs::read_to_string(&cfg).unwrap();
+        assert_eq!(after, "Include: g6-renovation-dsp.txt\r\n");
+        assert!(config_has_include_for(&after, &cfg, &dsp));
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "Preamp: -6 dB\n");
+
+        // Second migration is a no-op
+        assert!(!migrate_legacy_apo_include_if_needed(&cfg, &dsp, &legacy));
+
+        // Full-path Include also matches same-dir detect/remove
+        let full_inc = format!("Include: {}\n", dsp.to_string_lossy());
+        assert!(config_has_include_for(&full_inc, &cfg, &dsp));
+        assert_eq!(remove_include_lines_for(&full_inc, &cfg, &dsp), "");
+
+        // Disconnect strips relative Include cleanly
+        disconnect_apo_files_with_legacy(&cfg, &dsp, Some(&legacy)).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "");
+        assert!(bak.is_file());
+
+        // In-place replacement preserves Device: scoping and drops duplicate legacy lines
+        let scoped = format!(
+            "\u{feff}Device: G6\r\nInclude: {}\r\nInclude: {}\r\nDevice: Other\r\nPreamp: -2 dB\r\n",
+            legacy.to_string_lossy(),
+            legacy.to_string_lossy()
+        );
+        let replaced = replace_legacy_or_add_include_for(&scoped, &cfg, &dsp, Some(&legacy));
+        assert_eq!(
+            replaced,
+            "\u{feff}Device: G6\r\nInclude: g6-renovation-dsp.txt\r\nDevice: Other\r\nPreamp: -2 dB\r\n"
+        );
+
+        // BOM-only config.txt must not gain a leading blank line after BOM
+        let bom_only = format!("\u{feff}Include: {}\r\n", legacy.to_string_lossy());
+        assert_eq!(
+            replace_legacy_or_add_include_for(&bom_only, &cfg, &dsp, Some(&legacy)),
+            "\u{feff}Include: g6-renovation-dsp.txt\r\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
