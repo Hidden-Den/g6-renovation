@@ -89,6 +89,7 @@ pub fn run() {
                     direct_mode_in_flight: AtomicUsize::new(0),
                     direct_audio_syncing: AtomicBool::new(false),
                     direct_audio_sync_gen: AtomicU64::new(0),
+                    ext_dsp_gen: AtomicU64::new(0),
                     dsp_param_seq: Mutex::new(HashMap::new()),
                     audio_write_lock: Arc::new(Mutex::new(())),
                     volume_seq: AtomicU64::new(0),

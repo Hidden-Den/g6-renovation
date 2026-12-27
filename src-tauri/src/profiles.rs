@@ -456,9 +456,6 @@ impl ProfileStore {
         let exists = |id: &str| parsed.profiles.iter().any(|p| p.id == id);
         if parsed.active_profile_id.as_deref().is_some_and(|id| !exists(id)) {
             parsed.active_profile_id = None;
-            parsed.pending_direct_apply = false;
-        } else if parsed.active_profile_id.is_none() {
-            parsed.pending_direct_apply = false;
         }
         if parsed.headphones_profile_id.as_deref().is_some_and(|id| !exists(id)) {
             parsed.headphones_profile_id = None;
@@ -475,6 +472,12 @@ impl ProfileStore {
         parsed.speakers_dsp_snapshot = parsed
             .speakers_dsp_snapshot
             .map(DspOutputSnapshot::normalized);
+        let has_pending_source = parsed.active_profile_id.is_some()
+            || parsed.headphones_dsp_snapshot.is_some()
+            || parsed.speakers_dsp_snapshot.is_some();
+        if !has_pending_source {
+            parsed.pending_direct_apply = false;
+        }
         parsed
     }
 

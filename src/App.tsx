@@ -229,8 +229,15 @@ export function App() {
   const [catalogOpen, setCatalogOpen] = useState<boolean>(initialCatalog.open);
   const [catalogTab, setCatalogTab] = useState<CatalogTab>(initialCatalog.tab);
   const [autoeqCatalog, setAutoeqCatalog] = useState<AutoEqEntry[]>([]);
-  const [abSlot, setAbSlot] = useState<"a" | "b">("a");
-  const abSlotsRef = useRef<{ a: DspAbSlot | null; b: DspAbSlot | null }>({ a: null, b: null });
+  const [abSlots, setAbSlots] = useState<
+    Record<OutputTarget, { slot: "a" | "b"; a: DspAbSlot | null; b: DspAbSlot | null }>
+  >({
+    headphones: { slot: "a", a: null, b: null },
+    speakers: { slot: "a", a: null, b: null },
+  });
+  const abSlotsRef = useRef(abSlots);
+  abSlotsRef.current = abSlots;
+  const activeAbSlot = abSlots[state.hid.output].slot;
   const [importLoading, setImportLoading] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importScan, setImportScan] = useState<SbImportScanResult | null>(null);
@@ -675,6 +682,9 @@ export function App() {
 
   const handleSwitchAbSlot = useCallback(
     (nextSlot: "a" | "b") => {
+      const output = state.hid.output;
+      const entry = abSlotsRef.current[output];
+      if (entry.slot === nextSlot) return;
       const currentSnap: DspAbSlot = {
         sbxMaster: state.hid.sbxActive,
         scoutMode: state.hid.scoutActive,
@@ -682,24 +692,49 @@ export function App() {
         eq: structuredClone(state.hid.dsp.eq),
         profileId: state.activeProfileId,
       };
-      abSlotsRef.current[abSlot] = currentSnap;
-      const target = abSlotsRef.current[nextSlot];
-      setAbSlot(nextSlot);
+      const target = entry[nextSlot];
       if (!target) {
-        abSlotsRef.current[nextSlot] = structuredClone(currentSnap);
+        const updated = {
+          ...abSlotsRef.current,
+          [output]: {
+            ...entry,
+            slot: nextSlot,
+            [entry.slot]: currentSnap,
+            [nextSlot]: structuredClone(currentSnap),
+          },
+        };
+        abSlotsRef.current = updated;
+        setAbSlots(updated);
         return;
       }
-      void runAction(() =>
-        g6Api.applyDspSnapshot(
+      const prevSlot = entry.slot;
+      setBusy(true);
+      void g6Api
+        .applyDspSnapshot(
           target.sbxMaster,
           target.scoutMode,
           target.sbx,
           target.eq,
           target.profileId
         )
-      );
+        .then((next) => {
+          setState(next);
+          setErrorToast(null);
+          const updated = {
+            ...abSlotsRef.current,
+            [output]: {
+              ...abSlotsRef.current[output],
+              slot: nextSlot,
+              [prevSlot]: currentSnap,
+            },
+          };
+          abSlotsRef.current = updated;
+          setAbSlots(updated);
+        })
+        .catch((err) => setErrorToast(normalizeCommandError(err)))
+        .finally(() => setBusy(false));
     },
-    [abSlot, state.hid.sbxActive, state.hid.scoutActive, state.hid.dsp, state.activeProfileId, runAction]
+    [state.hid.output, state.hid.sbxActive, state.hid.scoutActive, state.hid.dsp, state.activeProfileId]
   );
 
   const handleApplyProfile = useCallback(
@@ -999,7 +1034,7 @@ export function App() {
                   t={t}
                   state={state}
                   busy={busy}
-                  abSlot={abSlot}
+                  abSlot={activeAbSlot}
                   onSwitchAbSlot={handleSwitchAbSlot}
                   onSetSbxMaster={handleSetSbxMaster}
                   onSetScoutMode={handleSetScoutMode}

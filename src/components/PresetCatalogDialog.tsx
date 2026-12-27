@@ -10,6 +10,7 @@ import type {
   TxtEqImportPreview,
 } from "../api/types";
 import type { I18nKey } from "../i18n";
+import { MAX_TXT_IMPORT_BYTES } from "../lib/eqMath";
 import { getProfileDisplayName } from "../lib/profileDisplay";
 import { MiniEqCurve } from "./EqCurveChart";
 import { SbImportPanel } from "./SbImportDialog";
@@ -186,12 +187,23 @@ export function PresetCatalogDialog({
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const baseName = file.name.replace(/\.txt$/i, "");
-    const text = await file.text();
-    setTxtName(baseName);
-    setTxtContent(text);
-    void runTxtPreview(baseName, text);
-    e.target.value = "";
+    try {
+      if (file.size > MAX_TXT_IMPORT_BYTES) {
+        setTxtPreview(null);
+        setTxtError("EQ preset file exceeds 256 KiB limit");
+        return;
+      }
+      const baseName = file.name.replace(/\.txt$/i, "");
+      const text = await file.text();
+      setTxtName(baseName);
+      setTxtContent(text);
+      void runTxtPreview(baseName, text);
+    } catch (err) {
+      setTxtPreview(null);
+      setTxtError(err instanceof Error ? err.message : String(err));
+    } finally {
+      e.target.value = "";
+    }
   };
 
   return (
