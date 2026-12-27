@@ -8,6 +8,7 @@ import type {
   AutoProfileRule,
   ChannelLayout,
   CommandError,
+  CrossfeedMode,
   DacFilter,
   DecoderMode,
   EqState,
@@ -16,6 +17,7 @@ import type {
   LightingMode,
   MicSwitch,
   OutputTarget,
+  PeqBand,
   SbImportCandidate,
   SbImportScanResult,
   SbxEffect,
@@ -27,7 +29,13 @@ import type {
   TxtEqImportPreview,
 } from "./types";
 import { MOCK_AUTOEQ_CATALOG } from "../lib/autoeqMock";
-import { computeAutoPreampDb, parseAutoEqTxtClient } from "../lib/eqMath";
+import {
+  clampPeqBand,
+  computeAutoPreampDb,
+  computePeqAutoPreampDb,
+  padPeqBands,
+  parseAutoEqTxtClient,
+} from "../lib/eqMath";
 
 export const EVENT_STATE_CHANGED = "g6-state-changed";
 export const EVENT_CHANNEL_TEST_STEP = "g6-channel-test-step";
@@ -499,23 +507,34 @@ export class MockG6Backend {
     const disconnected = params.get("disconnected") === "1";
     const inactiveInputs = params.get("inactive_inputs") === "1";
     const emptyRules = params.get("empty_rules") === "1";
+    const apoParam = params.get("apo");
+    const opticalParam = params.get("optical") === "1";
+    const optVolParam = params.get("opt_vol") === "1";
+    const doubleEqParam = params.get("double_eq") === "1";
+    const apoInstalled = apoParam === "ready" || apoParam === "connected" || doubleEqParam;
+    const apoConnected = apoParam === "connected" || doubleEqParam;
 
-    const initialProfile = structuredClone(DEFAULT_BUILTIN_PROFILES[0]);
+    const initialProfile = structuredClone(
+      opticalParam ? DEFAULT_BUILTIN_PROFILES[2] : DEFAULT_BUILTIN_PROFILES[0]
+    );
+    const defaultPeq = padPeqBands(structuredClone(HD560S_ENTRY.parametricEq));
 
     this.state = {
       hid: {
         connection: disconnected ? "disconnected" : "connected",
         firmware: disconnected ? null : "2.1.250903.1324",
         serial: disconnected ? null : "2E006F435BX",
-        output: "headphones",
-        directMode,
+        output: opticalParam ? "speakers" : "headphones",
+        directMode: doubleEqParam ? false : directMode,
         spdifMode: "off",
         dacFilter: "fast_min",
         sbxActive: initialProfile.sbxMaster,
         scoutActive: scoutMode,
         dsp: {
           sbx: initialProfile.sbx,
-          eq: initialProfile.eq,
+          eq: doubleEqParam
+            ? { ...initialProfile.eq, enabled: true }
+            : initialProfile.eq,
         },
         decoderMode: "full",
         lighting: {
@@ -584,11 +603,20 @@ export class MockG6Backend {
         destroyOnClose: true,
         balance: 0,
         notificationsEnabled: true,
-        speakerConnection: "line_out",
+        speakerConnection: opticalParam ? "optical" : "line_out",
+        softwareDsp: {
+          enabled: apoConnected,
+          peqEnabled: true,
+          peq: defaultPeq,
+          crossfeed: "off",
+          opticalVolumeEnabled: optVolParam,
+          opticalVolumeDb: optVolParam ? -14 : 0,
+          opticalVolumeMuted: false,
+        },
       },
       sbCommandRunning: sbConflict,
       profiles: structuredClone(DEFAULT_BUILTIN_PROFILES),
-      activeProfileId: "hd560s-harman",
+      activeProfileId: opticalParam ? "speakers-21-balanced" : "hd560s-harman",
       headphonesProfileId: "hd560s-harman",
       speakersProfileId: "speakers-21-balanced",
       autoprofiles: {
@@ -635,8 +663,27 @@ export class MockG6Backend {
       },
       autostartEnabled: true,
       hotkeyErrors: [],
+      softwareDspStatus: {
+        apoInstalled,
+        apoConnected,
+        configPath: "C:\\Program Files\\EqualizerAPO\\config\\config.txt",
+        activeDspPath: "C:\\Users\\user\\AppData\\Roaming\\G6Renovation\\dsp-active.txt",
+        backupExists: apoConnected,
+        opticalVolumeActive: apoConnected && opticalParam && optVolParam,
+      },
       ...initial,
     };
+    this.reconcileSoftwareDspStatus();
+  }
+
+  private reconcileSoftwareDspStatus(): void {
+    const opticalActive = this.isOpticalActive();
+    const dsp = this.state.outputMemory.softwareDsp;
+    this.state.softwareDspStatus.opticalVolumeActive =
+      this.state.softwareDspStatus.apoConnected &&
+      dsp.enabled &&
+      dsp.opticalVolumeEnabled &&
+      opticalActive;
   }
 
   private emit(): AppStateSnapshot {
@@ -764,6 +811,7 @@ export class MockG6Backend {
         };
       }
       this.reconcileAudio();
+      this.reconcileSoftwareDspStatus();
     }
     return this.emit();
   }
@@ -811,6 +859,7 @@ export class MockG6Backend {
       this.state.outputMemory.speakerConnection = "optical";
     }
     this.reconcileAudio();
+    this.reconcileSoftwareDspStatus();
     this.state.hid.connection = "connected";
     return this.emit();
   }
@@ -821,6 +870,7 @@ export class MockG6Backend {
       this.state.hid.spdifMode = "off";
     }
     this.reconcileAudio();
+    this.reconcileSoftwareDspStatus();
     return this.emit();
   }
 
@@ -1015,6 +1065,11 @@ export class MockG6Backend {
       sbx: structuredClone(prof.sbx),
       eq: structuredClone(prof.eq),
     };
+    if (prof.parametricEq) {
+      this.state.outputMemory.softwareDsp.peq = padPeqBands(
+        structuredClone(prof.parametricEq)
+      );
+    }
     return this.emit();
   }
 
@@ -1325,6 +1380,107 @@ export class MockG6Backend {
   async exportLogsBundle(): Promise<string> {
     return "C:\\Users\\user\\Downloads\\g6-renovation-logs-preview.txt";
   }
+
+  async refreshSoftwareDspStatus(): Promise<AppStateSnapshot> {
+    this.reconcileSoftwareDspStatus();
+    return this.emit();
+  }
+
+  async connectEqualizerApo(): Promise<AppStateSnapshot> {
+    if (!this.state.softwareDspStatus.apoInstalled) {
+      throw {
+        code: "ERR_APO_NOT_FOUND",
+        message: "Equalizer APO config.txt not found",
+      } satisfies CommandError;
+    }
+    this.state.softwareDspStatus.apoConnected = true;
+    this.state.softwareDspStatus.backupExists = true;
+    this.state.outputMemory.softwareDsp.enabled = true;
+    this.reconcileSoftwareDspStatus();
+    return this.emit();
+  }
+
+  async disconnectEqualizerApo(): Promise<AppStateSnapshot> {
+    this.state.softwareDspStatus.apoConnected = false;
+    this.state.outputMemory.softwareDsp.enabled = false;
+    this.reconcileSoftwareDspStatus();
+    return this.emit();
+  }
+
+  async openEqualizerApoSite(): Promise<void> {}
+
+  async setSoftwareDspEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    this.state.outputMemory.softwareDsp.enabled = enabled;
+    this.reconcileSoftwareDspStatus();
+    return this.emit();
+  }
+
+  async setSoftwarePeqEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    this.state.outputMemory.softwareDsp.peqEnabled = enabled;
+    return this.emit();
+  }
+
+  async setSoftwarePeqPreamp(db: number): Promise<AppStateSnapshot> {
+    const clean = Number.isFinite(db) ? Math.round(Math.max(-12, Math.min(12, db)) * 10) / 10 : 0;
+    this.state.outputMemory.softwareDsp.peq.preamp = clean === 0 ? 0 : clean;
+    return this.emit();
+  }
+
+  async setSoftwarePeqBand(bandIndex: number, band: PeqBand): Promise<AppStateSnapshot> {
+    if (bandIndex >= 0 && bandIndex < 10) {
+      this.state.outputMemory.softwareDsp.peq = padPeqBands(this.state.outputMemory.softwareDsp.peq);
+      this.state.outputMemory.softwareDsp.peq.bands[bandIndex] = clampPeqBand(band);
+    }
+    return this.emit();
+  }
+
+  async resetSoftwarePeqFlat(): Promise<AppStateSnapshot> {
+    const peq = padPeqBands(this.state.outputMemory.softwareDsp.peq);
+    peq.preamp = 0;
+    peq.bands = peq.bands.map((b) => ({ ...b, gainDb: 0 }));
+    this.state.outputMemory.softwareDsp.peq = peq;
+    return this.emit();
+  }
+
+  async autoSoftwarePeqPreamp(): Promise<AppStateSnapshot> {
+    this.state.outputMemory.softwareDsp.peq.preamp = computePeqAutoPreampDb(
+      this.state.outputMemory.softwareDsp.peq
+    );
+    return this.emit();
+  }
+
+  async loadSoftwarePeqFromProfile(profileId: string): Promise<AppStateSnapshot> {
+    const prof = this.state.profiles.find((p) => p.id === profileId);
+    if (!prof || !prof.parametricEq) {
+      throw {
+        code: "ERR_PROFILE_NO_PEQ",
+        message: "Selected profile does not contain parametric EQ data",
+      } satisfies CommandError;
+    }
+    this.state.outputMemory.softwareDsp.peq = padPeqBands(structuredClone(prof.parametricEq));
+    return this.emit();
+  }
+
+  async setCrossfeedMode(mode: CrossfeedMode): Promise<AppStateSnapshot> {
+    this.state.outputMemory.softwareDsp.crossfeed = mode;
+    return this.emit();
+  }
+
+  async setOpticalVolumeEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    this.state.outputMemory.softwareDsp.opticalVolumeEnabled = enabled;
+    this.reconcileSoftwareDspStatus();
+    return this.emit();
+  }
+
+  async setOpticalVolumeLevel(db: number, muted?: boolean): Promise<AppStateSnapshot> {
+    const clean = Number.isFinite(db) ? Math.round(Math.max(-60, Math.min(0, db)) * 10) / 10 : 0;
+    this.state.outputMemory.softwareDsp.opticalVolumeDb = clean === 0 ? 0 : clean;
+    if (muted !== undefined) {
+      this.state.outputMemory.softwareDsp.opticalVolumeMuted = muted;
+    }
+    this.reconcileSoftwareDspStatus();
+    return this.emit();
+  }
 }
 
 const mockBackend = new MockG6Backend();
@@ -1583,6 +1739,76 @@ export const g6Api = {
   },
   async exportLogsBundle(): Promise<string> {
     return isTauriRuntime() ? invoke("export_logs_bundle") : mockBackend.exportLogsBundle();
+  },
+  async refreshSoftwareDspStatus(): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("refresh_software_dsp_status")
+      : mockBackend.refreshSoftwareDspStatus();
+  },
+  async connectEqualizerApo(): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("connect_equalizer_apo")
+      : mockBackend.connectEqualizerApo();
+  },
+  async disconnectEqualizerApo(): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("disconnect_equalizer_apo")
+      : mockBackend.disconnectEqualizerApo();
+  },
+  async openEqualizerApoSite(): Promise<void> {
+    return isTauriRuntime()
+      ? invoke("open_equalizer_apo_site")
+      : mockBackend.openEqualizerApoSite();
+  },
+  async setSoftwareDspEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_software_dsp_enabled", { enabled })
+      : mockBackend.setSoftwareDspEnabled(enabled);
+  },
+  async setSoftwarePeqEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_software_peq_enabled", { enabled })
+      : mockBackend.setSoftwarePeqEnabled(enabled);
+  },
+  async setSoftwarePeqPreamp(db: number): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_software_peq_preamp", { db })
+      : mockBackend.setSoftwarePeqPreamp(db);
+  },
+  async setSoftwarePeqBand(bandIndex: number, band: PeqBand): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_software_peq_band", { bandIndex, band })
+      : mockBackend.setSoftwarePeqBand(bandIndex, band);
+  },
+  async resetSoftwarePeqFlat(): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("reset_software_peq_flat")
+      : mockBackend.resetSoftwarePeqFlat();
+  },
+  async autoSoftwarePeqPreamp(): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("auto_software_peq_preamp")
+      : mockBackend.autoSoftwarePeqPreamp();
+  },
+  async loadSoftwarePeqFromProfile(profileId: string): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("load_software_peq_from_profile", { profileId })
+      : mockBackend.loadSoftwarePeqFromProfile(profileId);
+  },
+  async setCrossfeedMode(mode: CrossfeedMode): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_crossfeed_mode", { mode })
+      : mockBackend.setCrossfeedMode(mode);
+  },
+  async setOpticalVolumeEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_optical_volume_enabled", { enabled })
+      : mockBackend.setOpticalVolumeEnabled(enabled);
+  },
+  async setOpticalVolumeLevel(db: number, muted?: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_optical_volume_level", { db, muted: muted ?? null })
+      : mockBackend.setOpticalVolumeLevel(db, muted);
   },
   async subscribe(onChange: (snap: AppStateSnapshot) => void): Promise<() => void> {
     if (isTauriRuntime()) {

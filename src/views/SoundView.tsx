@@ -2,19 +2,28 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Library, Plus, RotateCcw, Sparkles, Trash2 } from "lucide-react";
 import type {
   AppStateSnapshot,
+  CrossfeedMode,
+  PeqBand,
   SbxEffect,
   SmartVolumeMode,
   SoundProfile,
 } from "../api/types";
 import type { CatalogTab } from "../components/PresetCatalogDialog";
 import { EqCurveChart } from "../components/EqCurveChart";
+import { PeqEditor } from "../components/PeqEditor";
+import { SoftwareDspPanel } from "../components/SoftwareDspPanel";
 import type { I18nKey } from "../i18n";
+import { isDoubleEqRisk } from "../lib/eqMath";
 import { getProfileDisplayName } from "../lib/profileDisplay";
+
+export type EqViewMode = "hardware" | "peq";
 
 interface SoundViewProps {
   t: (key: I18nKey) => string;
   state: AppStateSnapshot;
   busy: boolean;
+  eqMode: EqViewMode;
+  onSetEqMode: (mode: EqViewMode) => void;
   abSlot: "a" | "b";
   onSwitchAbSlot: (slot: "a" | "b") => void;
   onSetSbxMaster: (enabled: boolean) => void;
@@ -31,6 +40,19 @@ interface SoundViewProps {
   onSaveCustomProfile: (name: string) => void;
   onDeleteProfile: (profileId: string) => void;
   onOpenCatalog: (tab: CatalogTab) => void;
+  onRefreshApo: () => void;
+  onConnectApo: () => void;
+  onDisconnectApo: () => void;
+  onOpenApoSite: () => void;
+  onSetSoftwareDspEnabled: (enabled: boolean) => void;
+  onSetSoftwarePeqEnabled: (enabled: boolean) => void;
+  onSetSoftwarePeqPreamp: (db: number) => void;
+  onSetSoftwarePeqBand: (bandIndex: number, band: PeqBand) => void;
+  onAutoSoftwarePeqPreamp: () => void;
+  onResetSoftwarePeqFlat: () => void;
+  onLoadSoftwarePeqFromProfile: (profileId: string) => void;
+  onSetCrossfeed: (mode: CrossfeedMode) => void;
+  onSetOpticalVolumeEnabled: (enabled: boolean) => void;
 }
 
 const EQ_BAND_LABELS = [
@@ -137,6 +159,8 @@ export function SoundView({
   t,
   state,
   busy,
+  eqMode,
+  onSetEqMode,
   abSlot,
   onSwitchAbSlot,
   onSetSbxMaster,
@@ -153,8 +177,23 @@ export function SoundView({
   onSaveCustomProfile,
   onDeleteProfile,
   onOpenCatalog,
+  onRefreshApo,
+  onConnectApo,
+  onDisconnectApo,
+  onOpenApoSite,
+  onSetSoftwareDspEnabled,
+  onSetSoftwarePeqEnabled,
+  onSetSoftwarePeqPreamp,
+  onSetSoftwarePeqBand,
+  onAutoSoftwarePeqPreamp,
+  onResetSoftwarePeqFlat,
+  onLoadSoftwarePeqFromProfile,
+  onSetCrossfeed,
+  onSetOpticalVolumeEnabled,
 }: SoundViewProps) {
-  const { hid, profiles, activeProfileId } = state;
+  const { hid, profiles, activeProfileId, softwareDspStatus } = state;
+  const softwareDsp = state.outputMemory.softwareDsp;
+  const doubleEqRisk = isDoubleEqRisk(state);
   const { sbx, eq } = hid.dsp;
   const hidUnavailable = hid.connection !== "connected" || busy;
   const directBypass = hid.directMode;
@@ -561,15 +600,17 @@ export function SoundView({
         </div>
       )}
 
-      {/* Simultaneous SBX + 10-Band EQ Grid */}
+      {/* Simultaneous SBX + EQ Grid (PEQ stays crisp over Direct Mode) */}
       <div
         data-bypassed={directBypass ? "true" : "false"}
-        className={`grid grid-cols-1 @[42rem]:grid-cols-2 gap-3 transition-opacity duration-150 ${
-          directBypass ? "opacity-45" : ""
-        }`}
+        className="grid grid-cols-1 @[42rem]:grid-cols-2 gap-3"
       >
         {/* Card 1: SBX Acoustic Engine */}
-        <div className="bg-paper border border-hairline rounded-[10px] p-3.5 flex flex-col gap-3 min-w-0">
+        <div
+          className={`bg-paper border border-hairline rounded-[10px] p-3.5 flex flex-col gap-3 min-w-0 transition-opacity duration-150 ${
+            directBypass ? "opacity-45" : ""
+          }`}
+        >
           <div className="flex items-center justify-between gap-2 pb-1 border-b border-subtle">
             <label
               htmlFor="sbx-master-switch"
@@ -718,70 +759,151 @@ export function SoundView({
           </div>
         </div>
 
-        {/* Card 2: 10-Band Hardware EQ */}
+        {/* Card 2: Hardware 10-Band EQ / Software Parametric EQ */}
         <div
-          data-scout-suspended={scoutConflict ? "true" : "false"}
-          className="bg-paper border border-hairline rounded-[10px] p-3.5 flex flex-col gap-3 min-w-0"
+          data-scout-suspended={eqMode === "hardware" && scoutConflict ? "true" : "false"}
+          className={`bg-paper border border-hairline rounded-[10px] p-3.5 flex flex-col gap-3 min-w-0 transition-opacity duration-150 ${
+            eqMode === "hardware" && directBypass ? "opacity-45" : ""
+          }`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-subtle">
-            <div className="flex items-center gap-2 min-w-0">
-              <label
-                htmlFor="eq-master-switch"
-                className="text-[0.8125rem] font-semibold text-ink cursor-pointer truncate"
-              >
-                {t("sound.eqTitle")}
-              </label>
-              {scoutConflict ? (
-                <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
-                  {t("sound.scoutPaused")}
-                </span>
-              ) : (
-                focusedEqLabel && (
-                  <span className="text-[0.6875rem] text-ink-muted tabular-nums truncate">
-                    {focusedEqLabel}
+          <div className="flex flex-col gap-2 pb-1.5 border-b border-subtle">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <label
+                  htmlFor="eq-master-switch"
+                  className="text-[0.8125rem] font-semibold text-ink cursor-pointer truncate"
+                >
+                  {t("sound.eqTitle")}
+                </label>
+                {eqMode === "hardware" && scoutConflict ? (
+                  <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
+                    {t("sound.scoutPaused")}
                   </span>
-                )
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                disabled={hidUnavailable || directBypass || scoutConflict}
-                onClick={() => {
-                  clearAllDrafts();
-                  onAutoPreamp();
-                }}
-                className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
-              >
-                <Sparkles className="w-3 h-3 shrink-0" />
-                <span>{t("sound.eqAutoPreamp")}</span>
-              </button>
-              <button
-                type="button"
-                disabled={hidUnavailable || directBypass || scoutConflict}
-                onClick={() => {
-                  clearAllDrafts();
-                  onResetEqFlat();
-                }}
-                className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
-              >
-                <RotateCcw className="w-3 h-3 shrink-0" />
-                <span>{t("sound.eqReset")}</span>
-              </button>
+                ) : (
+                  eqMode === "hardware" &&
+                  focusedEqLabel && (
+                    <span className="text-[0.6875rem] text-ink-muted tabular-nums truncate">
+                      {focusedEqLabel}
+                    </span>
+                  )
+                )}
+              </div>
               <MonoSwitch
                 id="eq-master-switch"
-                checked={eq.enabled}
-                disabled={hidUnavailable || directBypass || scoutConflict}
-                onChange={onSetEqEnabled}
+                checked={eqMode === "peq" ? softwareDsp.peqEnabled : eq.enabled}
+                disabled={
+                  eqMode === "hardware"
+                    ? hidUnavailable || directBypass || scoutConflict
+                    : busy
+                }
+                onChange={eqMode === "peq" ? onSetSoftwarePeqEnabled : onSetEqEnabled}
               />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div
+                role="group"
+                aria-label={t("sound.eqModeLabel")}
+                className="inline-flex p-0.5 rounded-[7px] bg-window border border-hairline gap-0.5 shrink-0"
+              >
+                {(["hardware", "peq"] as const).map((m) => {
+                  const active = eqMode === m;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onSetEqMode(m)}
+                      className={`min-h-6 px-2 py-0.5 rounded-[5px] text-[0.6875rem] font-medium whitespace-nowrap cursor-pointer pressable ${
+                        active
+                          ? "bg-ink text-panel"
+                          : "bg-transparent text-ink-muted hover:text-ink"
+                      }`}
+                    >
+                      {m === "hardware" ? t("sound.eqMode.hardware") : t("sound.eqMode.peq")}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={
+                    eqMode === "hardware"
+                      ? hidUnavailable || directBypass || scoutConflict
+                      : busy
+                  }
+                  onClick={() => {
+                    clearAllDrafts();
+                    if (eqMode === "peq") onAutoSoftwarePeqPreamp();
+                    else onAutoPreamp();
+                  }}
+                  className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
+                >
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span>{t("sound.eqAutoPreamp")}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    eqMode === "hardware"
+                      ? hidUnavailable || directBypass || scoutConflict
+                      : busy
+                  }
+                  onClick={() => {
+                    clearAllDrafts();
+                    if (eqMode === "peq") onResetSoftwarePeqFlat();
+                    else onResetEqFlat();
+                  }}
+                  className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
+                >
+                  <RotateCcw className="w-3 h-3 shrink-0" />
+                  <span>{t("sound.eqReset")}</span>
+                </button>
+              </div>
             </div>
           </div>
 
-          <div
-            className={`flex-1 flex flex-col justify-center gap-2 transition-opacity duration-150 ${
-              !eq.enabled || scoutConflict ? "opacity-45" : ""
-            }`}
-          >
+          {doubleEqRisk && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-[8px] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[0.6875rem] text-[var(--status-warn-text)]"
+            >
+              <div className="min-w-0">
+                <div className="font-medium">{t("sound.doubleEqTitle")}</div>
+                <div className="opacity-85">{t("sound.doubleEqDesc")}</div>
+              </div>
+              <button
+                type="button"
+                disabled={hidUnavailable}
+                onClick={() => onSetEqEnabled(false)}
+                className="min-h-6 px-2 py-0.5 rounded border border-[var(--status-warn-border)] bg-panel text-ink font-medium cursor-pointer shrink-0 disabled:opacity-45 pressable"
+              >
+                {t("sound.doubleEqDisableHw")}
+              </button>
+            </div>
+          )}
+
+          {eqMode === "peq" ? (
+            <PeqEditor
+              t={t}
+              peq={softwareDsp.peq}
+              enabled={softwareDsp.peqEnabled}
+              disabled={busy}
+              canLoadFromProfile={Boolean(activeProfile?.parametricEq)}
+              onLoadFromProfile={() => {
+                if (activeProfile) onLoadSoftwarePeqFromProfile(activeProfile.id);
+              }}
+              onChangePreamp={onSetSoftwarePeqPreamp}
+              onChangeBand={onSetSoftwarePeqBand}
+            />
+          ) : (
+            <div
+              className={`flex-1 flex flex-col justify-center gap-2 transition-opacity duration-150 ${
+                !eq.enabled || scoutConflict ? "opacity-45" : ""
+              }`}
+            >
             <EqCurveChart
               bands={liveBands}
               preamp={preampVal}
@@ -893,19 +1015,26 @@ export function SoundView({
               </div>
             </div>
           </div>
+          )}
         </div>
       </div>
 
-      {/* Phase 2 Advanced DSP compact stub */}
-      <div className="bg-paper border border-hairline rounded-[10px] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0">
-          <div className="text-[0.8125rem] font-medium text-ink">{t("sound.phase2Title")}</div>
-          <div className="text-[0.6875rem] text-ink-muted mt-0.5">{t("sound.phase2Desc")}</div>
-        </div>
-        <span className="px-2 py-0.5 text-[0.6875rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
-          {t("sound.phase2Badge")}
-        </span>
-      </div>
+      {/* Equalizer APO Software DSP panel */}
+      <SoftwareDspPanel
+        t={t}
+        settings={softwareDsp}
+        status={softwareDspStatus}
+        output={hid.output}
+        directMode={directBypass}
+        busy={busy}
+        onRefresh={onRefreshApo}
+        onConnect={onConnectApo}
+        onDisconnect={onDisconnectApo}
+        onOpenSite={onOpenApoSite}
+        onSetEnabled={onSetSoftwareDspEnabled}
+        onSetCrossfeed={onSetCrossfeed}
+        onSetOpticalVolumeEnabled={onSetOpticalVolumeEnabled}
+      />
     </section>
   );
 }

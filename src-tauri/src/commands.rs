@@ -2,7 +2,7 @@
 
 use crate::autoeq::{
     autoeq_catalog, compute_auto_preamp_db, find_autoeq_entry, parse_autoeq_txt, AutoEqEntry,
-    TxtEqImportPreview,
+    PeqBand, TxtEqImportPreview,
 };
 use crate::autoprofiles::{
     default_autoprofiles_path, AutoProfileAction, AutoProfileEngine, AutoProfileRule,
@@ -18,13 +18,19 @@ use crate::protocol::{
     DacFilter, DecoderMode, EqState, LightingMode, MicSwitch, OutputTarget, RgbColor, SbxEffect,
     SbxState, SmartVolumeMode, SpdifOutMode,
 };
+use crate::software_dsp::{
+    compute_peq_auto_preamp_db, connect_apo_with_uac_fallback, detect_apo_status,
+    disconnect_apo_with_uac_fallback, pad_peq_bands, render_dsp_config, write_active_dsp_atomic,
+    ApoError, CrossfeedMode, SoftwareDspStatus, EQUALIZER_APO_URL, OPTICAL_VOL_MAX_DB,
+    OPTICAL_VOL_MIN_DB, PEQ_BAND_COUNT,
+};
 use crate::state::{
     default_state_path, is_optical_active, AppStateSnapshot, OutputVolumeMemory, PersistedState,
     SpeakerConnection,
 };
 use crate::system::{
     export_logs_bundle as write_logs_bundle, format_diagnostic_report, get_autostart_enabled,
-    log_info, log_warn, open_logs_folder as launch_logs_folder, read_recent_logs,
+    log_info, log_warn, open_external_url, open_logs_folder as launch_logs_folder, read_recent_logs,
     set_autostart_enabled, default_log_file_path, SystemEventPump,
 };
 use crate::win_audio::{
@@ -120,6 +126,22 @@ impl From<AudioError> for CommandError {
     }
 }
 
+impl From<ApoError> for CommandError {
+    fn from(err: ApoError) -> Self {
+        let code = match err {
+            ApoError::NotInstalled => "ERR_APO_NOT_FOUND",
+            ApoError::PermissionDenied => "ERR_APO_PERM",
+            ApoError::UacCancelled => "ERR_APO_UAC_CANCELLED",
+            ApoError::InvalidPath => "ERR_APO_PATH",
+            ApoError::Io(_) => "ERR_APO_IO",
+        };
+        Self {
+            code: code.to_string(),
+            message: err.to_string(),
+        }
+    }
+}
+
 /// Determines whether volume/mute should be applied before switching the physical output relay
 /// to prevent momentary loud bursts (apply first whenever target is muted or quieter).
 pub fn should_apply_volume_before_switch(
@@ -206,6 +228,10 @@ pub struct BackendState {
     pub dsp_param_seq: Mutex<HashMap<String, u64>>,
     pub audio_write_lock: Arc<Mutex<()>>,
     pub volume_seq: AtomicU64,
+    pub apo_config_path: PathBuf,
+    pub apo_active_path: PathBuf,
+    /// Outermost leaf I/O lock for Equalizer APO files; never hold while acquiring other locks.
+    pub apo_io_lock: Mutex<()>,
 }
 
 fn resolve_pending_dsp(store: &ProfileStore, output: OutputTarget) -> Option<DspOutputSnapshot> {
@@ -409,6 +435,81 @@ impl BackendState {
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
     }
 
+    pub fn sync_software_dsp_file(&self) -> SoftwareDspStatus {
+        let _io_guard = self.apo_io_lock.lock().unwrap();
+        let (settings, output, optical_active) = {
+            let guard = self.snapshot.lock().unwrap();
+            let optical = is_optical_active(
+                guard.hid.output,
+                guard.output_memory.speaker_connection,
+                guard.hid.spdif_mode,
+            );
+            (
+                guard.output_memory.software_dsp.clone().normalized(),
+                guard.hid.output,
+                optical,
+            )
+        };
+        let status = detect_apo_status(
+            &self.apo_config_path,
+            &self.apo_active_path,
+            &settings,
+            optical_active,
+        );
+        if status.apo_connected {
+            let rendered = render_dsp_config(&settings, output, optical_active);
+            if let Err(err) = write_active_dsp_atomic(&self.apo_active_path, &rendered) {
+                log_warn(&format!("failed to write dsp-active.txt: {err}"));
+            }
+        }
+        let mut guard = self.snapshot.lock().unwrap();
+        guard.software_dsp_status = status.clone();
+        status
+    }
+
+    pub fn pre_sync_software_dsp_for_target(
+        &self,
+        target_output: OutputTarget,
+        target_speaker_conn: SpeakerConnection,
+        target_spdif: SpdifOutMode,
+    ) {
+        let _io_guard = self.apo_io_lock.lock().unwrap();
+        let settings = self
+            .snapshot
+            .lock()
+            .unwrap()
+            .output_memory
+            .software_dsp
+            .clone()
+            .normalized();
+        let optical_active = is_optical_active(target_output, target_speaker_conn, target_spdif);
+        let status = detect_apo_status(
+            &self.apo_config_path,
+            &self.apo_active_path,
+            &settings,
+            optical_active,
+        );
+        if status.apo_connected {
+            let rendered = render_dsp_config(&settings, target_output, optical_active);
+            if let Err(err) = write_active_dsp_atomic(&self.apo_active_path, &rendered) {
+                log_warn(&format!("failed to pre-write dsp-active.txt: {err}"));
+            }
+        }
+    }
+
+    fn apply_profile_peq_if_present(&self, profile: &SoundProfile) {
+        if let Some(ref peq) = profile.parametric_eq {
+            let mut norm = peq.normalized();
+            pad_peq_bands(&mut norm);
+            {
+                let mut guard = self.snapshot.lock().unwrap();
+                guard.output_memory.software_dsp.peq = norm;
+                let _ = guard.output_memory.save(&self.state_path);
+            }
+            self.sync_software_dsp_file();
+        }
+    }
+
     /// Re-read Windows audio for `(direct_mode, optical_active)` under `audio_write_lock`,
     /// auto-reconcile incompatible layouts/sample rates/bit depths only if the mode is still current,
     /// and commit `guard.audio`.
@@ -461,7 +562,7 @@ impl BackendState {
         is_unsolicited: bool,
         app: &AppHandle,
     ) {
-        let (action, pending_to_flush, ext_dsp_to_apply, mode_sync_needed) = {
+        let (action, pending_to_flush, ext_dsp_to_apply, mode_sync_needed, apo_sync_needed) = {
             // Lock order invariant: always lock `profiles` before `snapshot`.
             let mut store = self.profiles.lock().unwrap();
             let mut guard = self.snapshot.lock().unwrap();
@@ -555,7 +656,10 @@ impl BackendState {
             } else {
                 false
             };
-            (act, pending, ext_dsp, need_audio_sync)
+            let apo_sync = prev_conn != guard.hid.connection
+                || prev_output != guard.hid.output
+                || prev_spdif != guard.hid.spdif_mode;
+            (act, pending, ext_dsp, need_audio_sync, apo_sync)
         };
         if let Some((gen, target_output, dsp)) = ext_dsp_to_apply {
             let st = Arc::clone(self);
@@ -616,6 +720,16 @@ impl BackendState {
                 .spawn(move || {
                     let _g = lock.lock().unwrap();
                     let _ = set_volume_and_mute(Some(mem.volume), Some(mem.muted));
+                });
+        }
+        if apo_sync_needed {
+            let st = Arc::clone(self);
+            let app_clone = app.clone();
+            let _ = std::thread::Builder::new()
+                .name("g6-apo-sync".into())
+                .spawn(move || {
+                    st.sync_software_dsp_file();
+                    st.emit_state(&app_clone);
                 });
         }
         if let Some((target_output, target_pid, dsp)) = pending_to_flush {
@@ -948,7 +1062,7 @@ impl BackendState {
         self.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
         let _in_flight_guard = InFlightGuard(&self.direct_mode_in_flight);
         let _audio_guard = self.audio_write_lock.lock().unwrap();
-        let (prev_output, current_live, next_mem, endpoint_found, balance, target_optical) = {
+        let (prev_output, current_live, next_mem, endpoint_found, balance, target_optical, speaker_conn_pre, spdif_pre) = {
             let guard = self.snapshot.lock().unwrap();
             if guard.hid.connection != HidConnectionState::Connected {
                 return Err(CommandError::from(HidError::ControlInterfaceNotFound));
@@ -976,8 +1090,22 @@ impl BackendState {
                 // Optical speakers cannot be unmuted from the UI; clear remembered mute on entry.
                 next.muted = false;
             }
-            (prev, live, next, live_audio.endpoint_found, guard.output_memory.balance, target_opt)
+            (
+                prev,
+                live,
+                next,
+                live_audio.endpoint_found,
+                guard.output_memory.balance,
+                target_opt,
+                guard.output_memory.speaker_connection,
+                guard.hid.spdif_mode,
+            )
         };
+
+        if prev_output != target && target_optical {
+            // Engage optical APO attenuation before switching the relay or unmuting Windows.
+            self.pre_sync_software_dsp_for_target(target, speaker_conn_pre, spdif_pre);
+        }
 
         let apply_before = endpoint_found
             && prev_output != target
@@ -1007,6 +1135,9 @@ impl BackendState {
             let mut hid_snap = match self.hid.send(G6Command::SetOutput(target)) {
                 Ok(snap) => snap,
                 Err(err) => {
+                    if prev_output != target && target_optical {
+                        self.sync_software_dsp_file();
+                    }
                     if apply_before {
                         let _ = set_volume_and_mute_balanced(
                             Some(current_live.volume),
@@ -1101,6 +1232,9 @@ impl BackendState {
             let _ = guard.output_memory.save(&self.state_path);
             guard.clone()
         };
+        let _ = snap;
+        self.sync_software_dsp_file();
+        let snap = self.snapshot();
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)
     }
@@ -1229,28 +1363,35 @@ impl BackendState {
         }
 
         if is_direct {
-            let snap = {
+            let (profile, snap) = {
                 let mut store = self.profiles.lock().unwrap();
                 let mut guard = self.snapshot.lock().unwrap();
-                if is_manual {
-                    let _ = apply_profile_behind_direct_mode(&mut guard, &mut store, profile_id)
+                let profile = if is_manual {
+                    let p = apply_profile_behind_direct_mode(&mut guard, &mut store, profile_id)
                         .map_err(|msg| CommandError {
                             code: "ERR_PROFILE_NOT_FOUND".into(),
                             message: msg,
                         })?;
                     let _ = store.save(&self.profiles_path);
+                    p
                 } else {
                     let profile = store.find(profile_id).cloned().ok_or_else(|| CommandError {
                         code: "ERR_PROFILE_NOT_FOUND".into(),
                         message: "Profile not found".into(),
                     })?;
-                    store.active_profile_id = Some(profile.id);
+                    store.active_profile_id = Some(profile.id.clone());
                     store.pending_direct_apply = true;
                     sync_profile_fields(&mut guard, &store);
                     overlay_pending_direct_profile(&mut guard, &store);
-                }
-                guard.clone()
+                    profile
+                };
+                (profile, guard.clone())
             };
+            let _ = snap;
+            if is_manual {
+                self.apply_profile_peq_if_present(&profile);
+            }
+            let snap = self.snapshot();
             let _ = app.emit(EVENT_STATE_CHANGED, &snap);
             return Ok(snap);
         }
@@ -1270,19 +1411,19 @@ impl BackendState {
             eq: prof.eq.clone(),
         })?;
 
-        let snap = {
+        {
             let mut store = self.profiles.lock().unwrap();
             let output = self.snapshot.lock().unwrap().hid.output;
             store.active_profile_id = Some(prof.id.clone());
             if is_manual {
-                store.set_active_profile_for(output, Some(prof.id));
+                store.set_active_profile_for(output, Some(prof.id.clone()));
                 store.set_dsp_snapshot_for(
                     output,
                     DspOutputSnapshot {
                         sbx_master: prof.sbx_master,
                         scout_mode: prof.scout_mode,
-                        sbx: prof.sbx,
-                        eq: prof.eq,
+                        sbx: prof.sbx.clone(),
+                        eq: prof.eq.clone(),
                     },
                 );
                 store.pending_direct_apply = false;
@@ -1292,8 +1433,11 @@ impl BackendState {
             }
             let mut guard = self.snapshot.lock().unwrap();
             sync_profile_fields(&mut guard, &store);
-            guard.clone()
-        };
+        }
+        if is_manual {
+            self.apply_profile_peq_if_present(&prof);
+        }
+        let snap = self.snapshot();
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)
     }
@@ -1587,7 +1731,9 @@ pub async fn set_spdif_mode(
             let _ = guard.output_memory.save(&st.state_path);
         }
         let (direct_mode, optical_active) = st.current_audio_mode();
-        let (_, snap) = st.reconcile_audio_for_mode(direct_mode, optical_active);
+        let (_, _) = st.reconcile_audio_for_mode(direct_mode, optical_active);
+        st.sync_software_dsp_file();
+        let snap = st.snapshot();
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)
     })
@@ -1639,10 +1785,14 @@ pub async fn set_speaker_connection(
         }
         let (direct_mode, optical_active) = st.current_audio_mode();
         if optical_active {
+            // Engage optical APO attenuation before unmuting Windows WASAPI.
+            st.sync_software_dsp_file();
             let _audio_guard = st.audio_write_lock.lock().unwrap();
             let _ = set_volume_and_mute(None, Some(false));
         }
-        let (_, snap) = st.reconcile_audio_for_mode(direct_mode, optical_active);
+        let (_, _) = st.reconcile_audio_for_mode(direct_mode, optical_active);
+        st.sync_software_dsp_file();
+        let snap = st.snapshot();
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)
     })
@@ -2815,6 +2965,351 @@ pub async fn export_logs_bundle(
     })
 }
 
+fn save_and_sync_software_dsp(
+    app: &AppHandle,
+    st: &BackendState,
+    mutate: impl FnOnce(&mut crate::software_dsp::SoftwareDspSettings),
+) -> Result<AppStateSnapshot, CommandError> {
+    {
+        let mut guard = st.snapshot.lock().unwrap();
+        mutate(&mut guard.output_memory.software_dsp);
+        guard.output_memory.software_dsp = guard.output_memory.software_dsp.clone().normalized();
+        guard
+            .output_memory
+            .save(&st.state_path)
+            .map_err(|msg| CommandError {
+                code: "ERR_STATE_IO".into(),
+                message: msg,
+            })?;
+    }
+    st.sync_software_dsp_file();
+    let snap = st.snapshot();
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn refresh_software_dsp_status(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        st.sync_software_dsp_file();
+        let snap = st.snapshot();
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn connect_equalizer_apo(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        {
+            let _io_guard = st.apo_io_lock.lock().unwrap();
+            let _ = connect_apo_with_uac_fallback(&st.apo_config_path, &st.apo_active_path)
+                .map_err(CommandError::from)?;
+        }
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            dsp.enabled = true;
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn disconnect_equalizer_apo(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        {
+            let _io_guard = st.apo_io_lock.lock().unwrap();
+            disconnect_apo_with_uac_fallback(&st.apo_config_path, &st.apo_active_path)
+                .map_err(CommandError::from)?;
+        }
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            dsp.enabled = false;
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn open_equalizer_apo_site() -> Result<(), CommandError> {
+    open_external_url(EQUALIZER_APO_URL).map_err(|msg| CommandError {
+        code: "ERR_OPEN_URL".into(),
+        message: msg,
+    })
+}
+
+#[tauri::command]
+pub async fn set_software_dsp_enabled(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    enabled: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            dsp.enabled = enabled;
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_software_peq_enabled(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    enabled: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            dsp.peq_enabled = enabled;
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_software_peq_preamp(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    db: f32,
+) -> Result<AppStateSnapshot, CommandError> {
+    let seq = state.next_dsp_seq("sw_peq_preamp");
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        if !st.is_latest_dsp_seq("sw_peq_preamp", seq) {
+            return Ok(st.snapshot());
+        }
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            dsp.peq.preamp = if db.is_finite() { db.clamp(-12.0, 12.0) } else { 0.0 };
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_software_peq_band(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    band_index: usize,
+    band: PeqBand,
+) -> Result<AppStateSnapshot, CommandError> {
+    if band_index >= PEQ_BAND_COUNT {
+        return Err(CommandError {
+            code: "ERR_INVALID_PARAM".into(),
+            message: "PEQ band index out of range".into(),
+        });
+    }
+    let key = format!("sw_peq_band_{band_index}");
+    let seq = state.next_dsp_seq(&key);
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        if !st.is_latest_dsp_seq(&key, seq) {
+            return Ok(st.snapshot());
+        }
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            pad_peq_bands(&mut dsp.peq);
+            dsp.peq.bands[band_index] = band.normalized();
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn reset_software_peq_flat(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let _ = state.next_dsp_seq("sw_peq_preamp");
+    for i in 0..PEQ_BAND_COUNT {
+        let _ = state.next_dsp_seq(&format!("sw_peq_band_{i}"));
+    }
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            dsp.peq.preamp = 0.0;
+            pad_peq_bands(&mut dsp.peq);
+            for band in &mut dsp.peq.bands {
+                band.gain_db = 0.0;
+            }
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn auto_software_peq_preamp(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let seq = state.next_dsp_seq("sw_peq_preamp");
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        if !st.is_latest_dsp_seq("sw_peq_preamp", seq) {
+            return Ok(st.snapshot());
+        }
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            dsp.peq.preamp = compute_peq_auto_preamp_db(&dsp.peq);
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn load_software_peq_from_profile(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    profile_id: String,
+) -> Result<AppStateSnapshot, CommandError> {
+    let _ = state.next_dsp_seq("sw_peq_preamp");
+    for i in 0..PEQ_BAND_COUNT {
+        let _ = state.next_dsp_seq(&format!("sw_peq_band_{i}"));
+    }
+    let peq = {
+        let store = state.profiles.lock().unwrap();
+        let prof = store.find(&profile_id).ok_or_else(|| CommandError {
+            code: "ERR_PROFILE_NOT_FOUND".into(),
+            message: "Profile not found".into(),
+        })?;
+        prof.parametric_eq.clone().ok_or_else(|| CommandError {
+            code: "ERR_PROFILE_NO_PEQ".into(),
+            message: "Selected profile does not contain parametric EQ data".into(),
+        })?
+    };
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            dsp.peq = peq.normalized();
+            pad_peq_bands(&mut dsp.peq);
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_crossfeed_mode(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    mode: CrossfeedMode,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            dsp.crossfeed = mode;
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_optical_volume_enabled(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    enabled: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            dsp.optical_volume_enabled = enabled;
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_optical_volume_level(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    db: f32,
+    muted: Option<bool>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let clamped = if db.is_finite() {
+        db.clamp(OPTICAL_VOL_MIN_DB, OPTICAL_VOL_MAX_DB)
+    } else {
+        0.0
+    };
+    let seq = state.volume_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let is_latest_db = st.volume_seq.load(Ordering::SeqCst) == seq;
+        if !is_latest_db && muted.is_none() {
+            return Ok(st.snapshot());
+        }
+        save_and_sync_software_dsp(&app, &st, |dsp| {
+            if is_latest_db {
+                dsp.optical_volume_db = clamped;
+            }
+            if let Some(m) = muted {
+                dsp.optical_volume_muted = m;
+            }
+        })
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2836,6 +3331,10 @@ mod tests {
         assert_eq!(e1.code, "ERR_SPDIF_UNSUPPORTED");
         let e2 = CommandError::from(AudioError::ElevationRequired);
         assert_eq!(e2.code, "ERR_AUDIO_UAC");
+        let e3 = CommandError::from(ApoError::UacCancelled);
+        assert_eq!(e3.code, "ERR_APO_UAC_CANCELLED");
+        let e4 = CommandError::from(ApoError::NotInstalled);
+        assert_eq!(e4.code, "ERR_APO_NOT_FOUND");
     }
 
     #[test]

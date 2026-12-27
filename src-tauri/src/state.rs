@@ -4,6 +4,7 @@ use crate::autoprofiles::AutoProfilesConfig;
 use crate::g6_hid::HidSnapshot;
 use crate::profiles::SoundProfile;
 use crate::protocol::{OutputTarget, SpdifOutMode};
+use crate::software_dsp::{SoftwareDspSettings, SoftwareDspStatus};
 use crate::win_audio::AudioSnapshot;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -46,7 +47,7 @@ pub fn is_optical_active(
         && (speaker_connection == SpeakerConnection::Optical || spdif_mode == SpdifOutMode::Direct)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
     pub headphones: OutputVolumeMemory,
@@ -58,6 +59,8 @@ pub struct PersistedState {
     pub notifications_enabled: bool,
     #[serde(default)]
     pub speaker_connection: SpeakerConnection,
+    #[serde(default)]
+    pub software_dsp: SoftwareDspSettings,
 }
 
 impl Default for PersistedState {
@@ -76,6 +79,7 @@ impl Default for PersistedState {
             balance: 0,
             notifications_enabled: true,
             speaker_connection: SpeakerConnection::LineOut,
+            software_dsp: SoftwareDspSettings::default(),
         }
     }
 }
@@ -117,6 +121,7 @@ impl PersistedState {
         parsed.headphones.volume = parsed.headphones.volume.min(100);
         parsed.speakers.volume = parsed.speakers.volume.min(100);
         parsed.balance = parsed.balance.clamp(-100, 100);
+        parsed.software_dsp = parsed.software_dsp.normalized();
         parsed
     }
 
@@ -158,6 +163,8 @@ pub struct AppStateSnapshot {
     pub autoprofiles: AutoProfilesConfig,
     pub autostart_enabled: bool,
     pub hotkey_errors: Vec<String>,
+    #[serde(default)]
+    pub software_dsp_status: SoftwareDspStatus,
 }
 
 #[cfg(test)]
@@ -227,6 +234,9 @@ mod tests {
         let legacy_loaded = PersistedState::load_or_default(&path);
         assert_eq!(legacy_loaded.speaker_connection, SpeakerConnection::LineOut);
         assert_eq!(legacy_loaded.speakers.volume, 41);
+        assert!(!legacy_loaded.software_dsp.enabled);
+        assert_eq!(legacy_loaded.software_dsp.peq.bands.len(), 10);
+        assert_eq!(legacy_loaded.software_dsp.peq.preamp, -5.4);
 
         // Round-trip save/load of Optical
         let mut opt_prefs = legacy_loaded;

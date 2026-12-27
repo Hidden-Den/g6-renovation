@@ -11,6 +11,7 @@ interface HardwareDockProps {
   onSetDirectMode: (enabled: boolean) => void;
   onSetVolume: (volume: number) => void;
   onSetMute: (muted: boolean) => void;
+  onSetOpticalVolume: (db: number, muted?: boolean) => void;
 }
 
 export function HardwareDock({
@@ -21,9 +22,12 @@ export function HardwareDock({
   onSetDirectMode,
   onSetVolume,
   onSetMute,
+  onSetOpticalVolume,
 }: HardwareDockProps) {
   const { hid, audio } = state;
+  const optDsp = state.outputMemory.softwareDsp;
   const [localVol, setLocalVol] = useState(audio.volume);
+  const [localOptDb, setLocalOptDb] = useState(optDsp.opticalVolumeDb);
   const draggingRef = useRef(false);
   const throttleRef = useRef<number | null>(null);
   const pendingVolRef = useRef<number | null>(null);
@@ -33,6 +37,12 @@ export function HardwareDock({
       setLocalVol(audio.volume);
     }
   }, [audio.volume]);
+
+  useEffect(() => {
+    if (!draggingRef.current) {
+      setLocalOptDb(optDsp.opticalVolumeDb);
+    }
+  }, [optDsp.opticalVolumeDb]);
 
   useEffect(() => {
     return () => {
@@ -56,10 +66,19 @@ export function HardwareDock({
     }
   };
 
+  const clearPendingVolumeTimer = () => {
+    if (throttleRef.current !== null) {
+      window.clearTimeout(throttleRef.current);
+      throttleRef.current = null;
+    }
+    pendingVolRef.current = null;
+  };
+
   const handleSliderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const next = Number(e.target.value);
     setLocalVol(next);
     if (audio.muted && next > 0) {
+      clearPendingVolumeTimer();
       onSetMute(false);
     }
     scheduleVolumeSend(next);
@@ -83,7 +102,23 @@ export function HardwareDock({
   const opticalActive =
     hid.output === "speakers" &&
     (state.outputMemory.speakerConnection === "optical" || hid.spdifMode === "direct");
-  const volumeUnavailable = audioUnavailable || opticalActive;
+  const opticalApoActive = opticalActive && state.softwareDspStatus.opticalVolumeActive;
+  const volumeUnavailable = opticalApoActive ? busy : audioUnavailable || opticalActive;
+  const displayMuted = opticalApoActive ? optDsp.opticalVolumeMuted : audio.muted;
+
+  const scheduleOptDbSend = (val: number) => {
+    pendingVolRef.current = val;
+    if (throttleRef.current === null) {
+      throttleRef.current = window.setTimeout(() => {
+        throttleRef.current = null;
+        if (pendingVolRef.current !== null) {
+          const next = pendingVolRef.current;
+          pendingVolRef.current = null;
+          onSetOpticalVolume(next, undefined);
+        }
+      }, 35);
+    }
+  };
 
   useEffect(() => {
     if (volumeUnavailable) {
@@ -94,8 +129,9 @@ export function HardwareDock({
         throttleRef.current = null;
       }
       setLocalVol(audio.volume);
+      setLocalOptDb(optDsp.opticalVolumeDb);
     }
-  }, [volumeUnavailable, audio.volume]);
+  }, [volumeUnavailable, audio.volume, optDsp.opticalVolumeDb]);
 
   const statusDotClass =
     hid.connection === "connected"
@@ -185,62 +221,130 @@ export function HardwareDock({
         </button>
       </div>
 
-      <div className={`flex items-center gap-2 min-h-7 ${opticalActive ? "opacity-45" : ""}`}>
+      <div className={`flex items-center gap-2 min-h-7 ${opticalActive && !opticalApoActive ? "opacity-45" : ""}`}>
         <button
           type="button"
           disabled={volumeUnavailable}
-          aria-disabled={opticalActive ? "true" : undefined}
-          title={opticalActive ? t("dock.opticalVolumeHint") : undefined}
-          onClick={() => onSetMute(!audio.muted)}
-          aria-label={audio.muted ? t("dock.unmute") : t("dock.mute")}
-          aria-pressed={audio.muted}
+          aria-disabled={opticalActive && !opticalApoActive ? "true" : undefined}
+          title={opticalActive && !opticalApoActive ? t("dock.opticalVolumeHint") : undefined}
+          onClick={() =>
+            opticalApoActive
+              ? onSetOpticalVolume(localOptDb, !optDsp.opticalVolumeMuted)
+              : onSetMute(!audio.muted)
+          }
+          aria-label={displayMuted ? t("dock.unmute") : t("dock.mute")}
+          aria-pressed={displayMuted}
           className={`w-6 h-6 inline-flex items-center justify-center rounded-md shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed pressable ${
-            audio.muted
+            displayMuted
               ? "bg-ink text-panel"
               : "text-ink-muted hover:text-ink hover:bg-selection"
           }`}
         >
-          {audio.muted ? (
+          {displayMuted ? (
             <VolumeX className="w-3.5 h-3.5" strokeWidth={1.75} />
           ) : (
             <Volume2 className="w-3.5 h-3.5" strokeWidth={1.75} />
           )}
         </button>
 
-        <input
-          type="range"
-          min={0}
-          max={100}
-          step={1}
-          value={localVol}
-          disabled={volumeUnavailable}
-          aria-disabled={opticalActive ? "true" : undefined}
-          title={opticalActive ? t("dock.opticalVolumeHint") : undefined}
-          aria-label={t("dock.volume")}
-          onPointerDown={() => {
-            draggingRef.current = true;
-          }}
-          onPointerUp={handleSliderCommit}
-          onBlur={handleSliderCommit}
-          onChange={handleSliderChange}
-          style={
-            { "--slider-pct": `${opticalActive || audio.muted ? 0 : localVol}%` } as React.CSSProperties
-          }
-          className={`g6-slider min-w-0 flex-1 ${audio.muted ? "opacity-60" : ""}`}
-        />
+        {opticalApoActive ? (
+          <input
+            type="range"
+            min={-60}
+            max={0}
+            step={1}
+            value={localOptDb}
+            disabled={volumeUnavailable}
+            aria-label={t("dock.volume")}
+            aria-valuetext={`${localOptDb} dB`}
+            onPointerDown={() => {
+              draggingRef.current = true;
+            }}
+            onPointerUp={() => {
+              draggingRef.current = false;
+              if (throttleRef.current !== null) {
+                window.clearTimeout(throttleRef.current);
+                throttleRef.current = null;
+              }
+              if (pendingVolRef.current !== null) {
+                const next = pendingVolRef.current;
+                pendingVolRef.current = null;
+                onSetOpticalVolume(next, undefined);
+              }
+            }}
+            onBlur={() => {
+              draggingRef.current = false;
+              if (throttleRef.current !== null) {
+                window.clearTimeout(throttleRef.current);
+                throttleRef.current = null;
+              }
+              if (pendingVolRef.current !== null) {
+                const next = pendingVolRef.current;
+                pendingVolRef.current = null;
+                onSetOpticalVolume(next, undefined);
+              }
+            }}
+            onChange={(e) => {
+              const next = Number(e.target.value);
+              setLocalOptDb(next);
+              if (optDsp.opticalVolumeMuted && next > -60) {
+                clearPendingVolumeTimer();
+                onSetOpticalVolume(next, false);
+              } else {
+                scheduleOptDbSend(next);
+              }
+            }}
+            style={
+              {
+                "--slider-pct": `${displayMuted ? 0 : ((localOptDb + 60) / 60) * 100}%`,
+              } as React.CSSProperties
+            }
+            className={`g6-slider min-w-0 flex-1 ${displayMuted ? "opacity-60" : ""}`}
+          />
+        ) : (
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={1}
+            value={localVol}
+            disabled={volumeUnavailable}
+            aria-disabled={opticalActive ? "true" : undefined}
+            title={opticalActive ? t("dock.opticalVolumeHint") : undefined}
+            aria-label={t("dock.volume")}
+            onPointerDown={() => {
+              draggingRef.current = true;
+            }}
+            onPointerUp={handleSliderCommit}
+            onBlur={handleSliderCommit}
+            onChange={handleSliderChange}
+            style={
+              { "--slider-pct": `${opticalActive || audio.muted ? 0 : localVol}%` } as React.CSSProperties
+            }
+            className={`g6-slider min-w-0 flex-1 ${audio.muted ? "opacity-60" : ""}`}
+          />
+        )}
 
         <span
-          className={`text-[0.75rem] tabular-nums shrink-0 text-right min-w-[2.25rem] ${
-            !opticalActive && audio.muted ? "text-ink-faint line-through" : "text-ink-soft"
+          className={`text-[0.75rem] tabular-nums shrink-0 text-right ${
+            opticalApoActive ? "min-w-[3.25rem]" : "min-w-[2.25rem]"
+          } ${
+            (opticalApoActive ? displayMuted : !opticalActive && audio.muted)
+              ? "text-ink-faint line-through"
+              : "text-ink-soft"
           }`}
         >
-          {opticalActive ? "—" : `${localVol}%`}
+          {opticalApoActive
+            ? `${Math.round(localOptDb)} dB`
+            : opticalActive
+              ? "—"
+              : `${localVol}%`}
         </span>
       </div>
 
       {opticalActive && (
         <p className="text-[0.6875rem] text-ink-muted leading-[1.3] m-0">
-          {t("dock.opticalVolumeHint")}
+          {opticalApoActive ? t("dock.opticalApoHint") : t("dock.opticalVolumeHint")}
         </p>
       )}
     </section>
