@@ -486,8 +486,17 @@ impl BackendState {
                 && guard.hid.connection == HidConnectionState::Connected
             {
                 let reconciled_id = store.active_profile_for(guard.hid.output).map(str::to_string);
-                if store.active_profile_id != reconciled_id {
-                    store.active_profile_id = reconciled_id;
+                let next_active = if guard.hid.direct_mode && store.pending_direct_apply {
+                    reconciled_id
+                } else if store.active_profile_id.is_some()
+                    && store.active_profile_id != reconciled_id
+                {
+                    None
+                } else {
+                    store.active_profile_id.clone()
+                };
+                if store.active_profile_id != next_active {
+                    store.active_profile_id = next_active;
                     let _ = store.save(&self.profiles_path);
                 }
                 sync_profile_fields(&mut guard, &store);
