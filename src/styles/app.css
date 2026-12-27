@@ -151,6 +151,10 @@ body {
   outline-offset: 2px;
 }
 
+.palette-input:focus-visible {
+  outline: none;
+}
+
 .g6-scroll {
   scrollbar-width: thin;
   scrollbar-color: var(--border-control) transparent;
