@@ -12,6 +12,9 @@ interface SoftwareDspPanelProps {
   settings: SoftwareDspSettings;
   status: SoftwareDspStatus;
   output: OutputTarget;
+  opticalActive: boolean;
+  sampleRate: number;
+  bitsPerSample: number;
   directMode: boolean;
   busy: boolean;
   onRefresh: () => void;
@@ -21,6 +24,11 @@ interface SoftwareDspPanelProps {
   onSetEnabled: (enabled: boolean) => void;
   onSetCrossfeed: (mode: CrossfeedMode) => void;
   onSetOpticalVolumeEnabled: (enabled: boolean) => void;
+}
+
+function formatRateLabel(hz: number): string {
+  const khz = hz / 1000;
+  return Number.isInteger(khz) ? `${khz} kHz` : `${khz.toFixed(1)} kHz`;
 }
 
 const CROSSFEED_OPTIONS: { id: CrossfeedMode; labelKey: I18nKey }[] = [
@@ -35,6 +43,9 @@ export function SoftwareDspPanel({
   settings,
   status,
   output,
+  opticalActive,
+  sampleRate,
+  bitsPerSample,
   directMode,
   busy,
   onRefresh,
@@ -161,7 +172,7 @@ export function SoftwareDspPanel({
                   aria-hidden="true"
                   className="w-1.5 h-1.5 rounded-full bg-[var(--status-success)] shrink-0"
                 />
-                {t("sound.apoDirectReady")}
+                <span>{`${t("sound.apoDirectReady")} · ${bitsPerSample}-bit ${formatRateLabel(sampleRate)}`}</span>
               </span>
             )}
             <span className="truncate">{t("sound.apoFileNote")}</span>
@@ -193,7 +204,7 @@ export function SoftwareDspPanel({
                   <button
                     key={opt.id}
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !settings.enabled}
                     aria-pressed={active}
                     onClick={() => onSetCrossfeed(opt.id)}
                     className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.6875rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-45 pressable ${
@@ -215,12 +226,19 @@ export function SoftwareDspPanel({
             }`}
           >
             <div className="min-w-0">
-              <label
-                htmlFor="apo-optical-vol-switch"
-                className="text-[0.75rem] font-medium text-ink cursor-pointer block"
-              >
-                {t("sound.apoOpticalVolume")}
-              </label>
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="apo-optical-vol-switch"
+                  className="text-[0.75rem] font-medium text-ink cursor-pointer truncate"
+                >
+                  {t("sound.apoOpticalVolume")}
+                </label>
+                {!opticalActive && (
+                  <span className="px-1.5 py-0.5 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
+                    {t("sound.apoOpticalOnly")}
+                  </span>
+                )}
+              </div>
               <p className="text-[0.6875rem] text-ink-muted m-0 mt-0.5">
                 {t("sound.apoOpticalVolumeDesc")}
               </p>
@@ -230,7 +248,7 @@ export function SoftwareDspPanel({
               type="button"
               role="switch"
               aria-checked={settings.opticalVolumeEnabled}
-              disabled={busy}
+              disabled={busy || !settings.enabled}
               onClick={() => onSetOpticalVolumeEnabled(!settings.opticalVolumeEnabled)}
               className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-150 ${
                 settings.opticalVolumeEnabled

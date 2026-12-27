@@ -244,10 +244,17 @@ export interface OutputVolumeMemory {
 
 export type CrossfeedMode = "off" | "light" | "studio" | "warm";
 
+export interface OutputPeqState {
+  enabled: boolean;
+  peq: ParametricEqPreset;
+}
+
 export interface SoftwareDspSettings {
   enabled: boolean;
   peqEnabled: boolean;
   peq: ParametricEqPreset;
+  headphonesPeq?: OutputPeqState;
+  speakersPeq?: OutputPeqState;
   crossfeed: CrossfeedMode;
   opticalVolumeEnabled: boolean;
   opticalVolumeDb: number;
@@ -270,6 +277,7 @@ export interface PersistedState {
   balance: number;
   notificationsEnabled: boolean;
   speakerConnection: SpeakerConnection;
+  restoreDirectOnHeadphones?: boolean;
   softwareDsp: SoftwareDspSettings;
 }
 

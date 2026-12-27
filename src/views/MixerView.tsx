@@ -364,9 +364,18 @@ export function MixerView({
       </div>
 
       {/* Card 2: CrystalVoice */}
-      <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
-        <div className="py-2.5 border-b border-subtle">
+      <div
+        className={`bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col transition-opacity duration-150 ${
+          hid.directMode ? "opacity-55" : ""
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2 py-2.5 border-b border-subtle">
           <h2 className="text-[0.875rem] font-semibold text-ink m-0">{t("mixer.voiceTitle")}</h2>
+          {hid.directMode && (
+            <span className="px-2 py-0.5 text-[0.6875rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
+              {t("mixer.voiceDirectBypass")}
+            </span>
+          )}
         </div>
 
         {/* Noise Reduction + Level */}
@@ -378,7 +387,7 @@ export function MixerView({
             <MonoSwitch
               id="cv-nr"
               checked={voice.noiseReductionEnabled}
-              disabled={hidUnavailable}
+              disabled={hidUnavailable || hid.directMode}
               onChange={(next) => onSetVoiceSwitch("noise_reduction", next)}
             />
           </div>
@@ -389,7 +398,7 @@ export function MixerView({
               max={100}
               step={1}
               value={nrDraft}
-              disabled={hidUnavailable || !voice.noiseReductionEnabled}
+              disabled={hidUnavailable || hid.directMode || !voice.noiseReductionEnabled}
               aria-label={t("mixer.noiseReduction")}
               aria-valuetext={`${nrDraft}%`}
               onPointerDown={() => draggingRef.current.add("nr")}
@@ -432,7 +441,7 @@ export function MixerView({
           <MonoSwitch
             id="cv-svm"
             checked={voice.smartVolumeEnabled}
-            disabled={hidUnavailable}
+            disabled={hidUnavailable || hid.directMode}
             onChange={(next) => onSetVoiceSwitch("smart_volume", next)}
           />
         </div>
@@ -445,7 +454,7 @@ export function MixerView({
           <MonoSwitch
             id="cv-aec"
             checked={voice.aecEnabled}
-            disabled={hidUnavailable}
+            disabled={hidUnavailable || hid.directMode}
             onChange={(next) => onSetVoiceSwitch("echo_cancellation", next)}
           />
         </div>
@@ -467,7 +476,7 @@ export function MixerView({
                 <button
                   key={db}
                   type="button"
-                  disabled={hidUnavailable}
+                  disabled={hidUnavailable || hid.directMode}
                   aria-pressed={active}
                   onClick={() => onSetMicBoost(db)}
                   className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium tabular-nums whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${

@@ -27,6 +27,46 @@ pub enum CrossfeedMode {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OutputPeqState {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "flat_peq_preset")]
+    pub peq: ParametricEqPreset,
+}
+
+pub fn flat_peq_preset() -> ParametricEqPreset {
+    ParametricEqPreset {
+        preamp: 0.0,
+        bands: crate::protocol::EQ_BAND_FREQUENCIES
+            .iter()
+            .map(|&hz| PeqBand {
+                filter_type: PeqFilterType::Pk,
+                freq_hz: f32::from(hz),
+                gain_db: 0.0,
+                q: 1.41,
+            })
+            .collect(),
+    }
+}
+
+pub fn geq10_to_peq(eq: &crate::protocol::EqState) -> ParametricEqPreset {
+    ParametricEqPreset {
+        preamp: crate::protocol::clamp_eq_gain_db(eq.preamp),
+        bands: crate::protocol::EQ_BAND_FREQUENCIES
+            .iter()
+            .enumerate()
+            .map(|(i, &hz)| PeqBand {
+                filter_type: PeqFilterType::Pk,
+                freq_hz: f32::from(hz),
+                gain_db: crate::protocol::clamp_eq_gain_db(eq.bands.get(i).copied().unwrap_or(0.0)),
+                q: 1.41,
+            })
+            .collect(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SoftwareDspSettings {
     #[serde(default)]
     pub enabled: bool,
@@ -34,6 +74,10 @@ pub struct SoftwareDspSettings {
     pub peq_enabled: bool,
     #[serde(default = "default_peq_preset")]
     pub peq: ParametricEqPreset,
+    #[serde(default)]
+    pub headphones_peq: Option<OutputPeqState>,
+    #[serde(default)]
+    pub speakers_peq: Option<OutputPeqState>,
     #[serde(default)]
     pub crossfeed: CrossfeedMode,
     #[serde(default)]
@@ -85,10 +129,19 @@ pub fn pad_peq_bands(peq: &mut ParametricEqPreset) {
 
 impl Default for SoftwareDspSettings {
     fn default() -> Self {
+        let default_peq = default_peq_preset();
         Self {
             enabled: false,
             peq_enabled: true,
-            peq: default_peq_preset(),
+            peq: default_peq.clone(),
+            headphones_peq: Some(OutputPeqState {
+                enabled: true,
+                peq: default_peq,
+            }),
+            speakers_peq: Some(OutputPeqState {
+                enabled: false,
+                peq: flat_peq_preset(),
+            }),
             crossfeed: CrossfeedMode::Off,
             optical_volume_enabled: false,
             optical_volume_db: 0.0,
@@ -101,6 +154,22 @@ impl SoftwareDspSettings {
     pub fn normalized(mut self) -> Self {
         self.peq = self.peq.normalized();
         pad_peq_bands(&mut self.peq);
+        let mut hp = self.headphones_peq.unwrap_or_else(|| OutputPeqState {
+            enabled: self.peq_enabled,
+            peq: self.peq.clone(),
+        });
+        hp.peq = hp.peq.normalized();
+        pad_peq_bands(&mut hp.peq);
+        self.headphones_peq = Some(hp);
+
+        let mut spk = self.speakers_peq.unwrap_or_else(|| OutputPeqState {
+            enabled: false,
+            peq: flat_peq_preset(),
+        });
+        spk.peq = spk.peq.normalized();
+        pad_peq_bands(&mut spk.peq);
+        self.speakers_peq = Some(spk);
+
         self.optical_volume_db = if self.optical_volume_db.is_finite() {
             self.optical_volume_db.clamp(OPTICAL_VOL_MIN_DB, OPTICAL_VOL_MAX_DB)
         } else {
@@ -110,6 +179,48 @@ impl SoftwareDspSettings {
             self.optical_volume_db = 0.0;
         }
         self
+    }
+
+    pub fn peq_for(&self, output: OutputTarget) -> OutputPeqState {
+        match output {
+            OutputTarget::Headphones => self.headphones_peq.clone().unwrap_or_else(|| OutputPeqState {
+                enabled: self.peq_enabled,
+                peq: self.peq.clone(),
+            }),
+            OutputTarget::Speakers => self.speakers_peq.clone().unwrap_or_else(|| OutputPeqState {
+                enabled: false,
+                peq: flat_peq_preset(),
+            }),
+        }
+    }
+
+    pub fn peq_for_mut(&mut self, output: OutputTarget) -> &mut OutputPeqState {
+        match output {
+            OutputTarget::Headphones => {
+                if self.headphones_peq.is_none() {
+                    self.headphones_peq = Some(OutputPeqState {
+                        enabled: self.peq_enabled,
+                        peq: self.peq.clone(),
+                    });
+                }
+                self.headphones_peq.as_mut().unwrap()
+            }
+            OutputTarget::Speakers => {
+                if self.speakers_peq.is_none() {
+                    self.speakers_peq = Some(OutputPeqState {
+                        enabled: false,
+                        peq: flat_peq_preset(),
+                    });
+                }
+                self.speakers_peq.as_mut().unwrap()
+            }
+        }
+    }
+
+    pub fn sync_active_peq_mirror(&mut self, output: OutputTarget) {
+        let active = self.peq_for(output);
+        self.peq_enabled = active.enabled;
+        self.peq = active.peq;
     }
 }
 
@@ -497,11 +608,12 @@ pub fn render_dsp_config(
         }
     }
 
-    if norm.peq_enabled {
+    let out_peq = norm.peq_for(output);
+    if out_peq.enabled {
         wrote_block = true;
         out.push_str("\n# 10-band Parametric EQ\n");
-        out.push_str(&format!("Preamp: {:.1} dB\n", clean_zero(norm.peq.preamp)));
-        for (idx, band) in norm.peq.bands.iter().take(PEQ_BAND_COUNT).enumerate() {
+        out.push_str(&format!("Preamp: {:.1} dB\n", clean_zero(out_peq.peq.preamp)));
+        for (idx, band) in out_peq.peq.bands.iter().take(PEQ_BAND_COUNT).enumerate() {
             let state = if band.gain_db.abs() < 0.05 { "OFF" } else { "ON" };
             out.push_str(&format!(
                 "Filter {}: {} {} Fc {} Hz Gain {:.1} dB Q {:.2}\n",
@@ -1185,5 +1297,42 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_per_output_peq_isolation_legacy_migration_and_geq10_to_peq() {
+        // Legacy JSON without headphonesPeq / speakersPeq migrates into headphonesPeq
+        let legacy_json = r#"{"enabled":true,"peqEnabled":true,"peq":{"preamp":-3.0,"bands":[]},"crossfeed":"off","opticalVolumeEnabled":false,"opticalVolumeDb":0.0,"opticalVolumeMuted":false}"#;
+        let mut settings: SoftwareDspSettings = serde_json::from_str(legacy_json)
+            .unwrap();
+        settings = settings.normalized();
+        assert!(settings.peq_for(OutputTarget::Headphones).enabled);
+        assert_eq!(settings.peq_for(OutputTarget::Headphones).peq.preamp, -3.0);
+        assert!(!settings.peq_for(OutputTarget::Speakers).enabled);
+
+        // Speakers render has NO headphone PEQ filters when speakers PEQ is disabled
+        let hp_txt = render_dsp_config(&settings, OutputTarget::Headphones, false);
+        assert!(hp_txt.contains("# 10-band Parametric EQ"));
+        let spk_txt = render_dsp_config(&settings, OutputTarget::Speakers, true);
+        assert!(!spk_txt.contains("# 10-band Parametric EQ"));
+
+        // Convert 10-band GEQ into PK PEQ preset and assign to Speakers independently
+        let geq = crate::protocol::EqState {
+            enabled: true,
+            preamp: -2.5,
+            bands: [1.0, 0.5, 0.0, -1.0, 0.0, 1.5, 2.0, 1.0, 0.5, 0.0],
+        };
+        let converted = geq10_to_peq(&geq);
+        assert_eq!(converted.preamp, -2.5);
+        assert_eq!(converted.bands.len(), 10);
+        assert_eq!(converted.bands[0].filter_type, PeqFilterType::Pk);
+        assert!((converted.bands[5].gain_db - 1.5).abs() < 0.01);
+        assert!((converted.bands[0].q - 1.41).abs() < 0.01);
+
+        settings.peq_for_mut(OutputTarget::Speakers).enabled = true;
+        settings.peq_for_mut(OutputTarget::Speakers).peq = converted;
+        settings.sync_active_peq_mirror(OutputTarget::Speakers);
+        assert_eq!(settings.peq.preamp, -2.5);
+        assert_eq!(settings.peq_for(OutputTarget::Headphones).peq.preamp, -3.0);
     }
 }

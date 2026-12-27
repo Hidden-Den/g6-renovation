@@ -164,6 +164,30 @@ export function peqToGeq10(peq: ParametricEqPreset): EqState {
   return { enabled: true, preamp: safePreamp, bands };
 }
 
+export function flatPeqPreset(): ParametricEqPreset {
+  return {
+    preamp: 0,
+    bands: EQ_BAND_FREQUENCIES.map((freqHz) => ({
+      filterType: "PK" as const,
+      freqHz,
+      gainDb: 0,
+      q: 1.41,
+    })),
+  };
+}
+
+export function geq10ToPeq(eq: EqState): ParametricEqPreset {
+  return {
+    preamp: clampEqDb(eq.preamp),
+    bands: EQ_BAND_FREQUENCIES.map((freqHz, idx) => ({
+      filterType: "PK" as const,
+      freqHz,
+      gainDb: clampEqDb(eq.bands[idx] ?? 0),
+      q: 1.41,
+    })),
+  };
+}
+
 /** Smooth Fritsch-Carlson monotone cubic interpolation passing through all 10 GEQ points. */
 export function buildSmoothCurvePath(points: readonly { x: number; y: number }[]): string {
   const n = points.length;
