@@ -1,7 +1,7 @@
 //! Sound profiles storage (`%APPDATA%\G6Renovation\profiles.json`) and strictly read-only
 //! Sound Blaster Command JSON importer (`%LOCALAPPDATA%\Creative\...\Product\G6\`).
 
-use crate::autoeq::{find_autoeq_entry, AutoEqEntry, ParametricEqPreset, TxtEqImportPreview};
+use crate::autoeq::{AutoEqEntry, ParametricEqPreset, TxtEqImportPreview};
 use crate::protocol::{
     clamp_bass_xover, clamp_eq_gain_db, level_from_wire, EqState, OutputTarget, SbxState,
     SmartVolumeMode, EQ_BAND_COUNT, EQ_BAND_FREQUENCIES,
@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 pub const IMPORT_COLLISION_SUFFIX: &str = "· Импорт";
 pub const MAX_SB_IMPORT_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB safety cap for read-only scan
 
-const BUILTIN_NAME_ALIASES: &[&str] = &["Музыка", "Music", "Игры", "Игра", "Gaming", "Кино", "Movie"];
+pub const DEFAULT_HEADPHONES_QUICK_IDS: &[&str] =
+    &["music", "gaming", "movie", "monitor-flat"];
+pub const DEFAULT_SPEAKERS_QUICK_IDS: &[&str] =
+    &["music", "movie", "gaming", "night-mode"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +51,8 @@ impl DspOutputSnapshot {
 pub struct SoundProfile {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub custom_name: bool,
     pub builtin: bool,
     #[serde(default)]
     pub category: ProfileCategory,
@@ -87,6 +92,12 @@ pub struct ProfileStore {
     pub headphones_dsp_snapshot: Option<DspOutputSnapshot>,
     #[serde(default)]
     pub speakers_dsp_snapshot: Option<DspOutputSnapshot>,
+    #[serde(default)]
+    pub deleted_builtin_ids: Vec<String>,
+    #[serde(default)]
+    pub headphones_quick_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub speakers_quick_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,43 +161,12 @@ fn eq_preset(preamp: f32, bands: [f32; EQ_BAND_COUNT]) -> EqState {
 }
 
 pub fn default_builtin_profiles() -> Vec<SoundProfile> {
-    let hd560s_harman = find_autoeq_entry("sennheiser-hd-560s");
-    let (hd_peq, hd_eq) = match hd560s_harman {
-        Some(entry) => (Some(entry.parametric_eq), entry.eq),
-        None => (None, eq_preset(-5.5, [5.5, 5.0, 2.0, 0.0, 0.0, -0.5, 1.5, -3.5, 2.5, 4.0])),
-    };
-
     vec![
-        // --- Gear (9) ---
-        SoundProfile {
-            id: "hd560s-harman".to_string(),
-            name: "Sennheiser HD 560S · Harman".to_string(),
-            builtin: true,
-            category: ProfileCategory::Gear,
-            sbx_master: false,
-            scout_mode: false,
-            sbx: SbxState::default(),
-            eq: hd_eq,
-            parametric_eq: hd_peq,
-            recommended_output: Some(OutputTarget::Headphones),
-            source: Some("oratory1990".to_string()),
-        },
-        SoundProfile {
-            id: "hd560s-warm".to_string(),
-            name: "Sennheiser HD 560S · Тёплый".to_string(),
-            builtin: true,
-            category: ProfileCategory::Gear,
-            sbx_master: false,
-            scout_mode: false,
-            sbx: SbxState::default(),
-            eq: eq_preset(-4.0, [4.0, 3.5, 1.5, 0.5, 0.0, -0.5, -1.0, -3.0, -1.0, 0.5]),
-            parametric_eq: None,
-            recommended_output: Some(OutputTarget::Headphones),
-            source: Some("curated".to_string()),
-        },
+        // --- Gear (7) ---
         SoundProfile {
             id: "speakers-21-balanced".to_string(),
             name: "Колонки 2.1 · Чистый баланс".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Gear,
             sbx_master: true,
@@ -200,6 +180,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "speakers-21-cinema".to_string(),
             name: "Колонки 2.1 · Кино и бас".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Gear,
             sbx_master: true,
@@ -213,6 +194,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "speakers-21-night".to_string(),
             name: "Колонки 2.1 · Ночной".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Gear,
             sbx_master: true,
@@ -226,6 +208,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "open-back".to_string(),
             name: "Открытые наушники".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Gear,
             sbx_master: false,
@@ -239,6 +222,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "closed-back".to_string(),
             name: "Закрытые наушники".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Gear,
             sbx_master: false,
@@ -252,6 +236,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "iem".to_string(),
             name: "IEM".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Gear,
             sbx_master: false,
@@ -265,6 +250,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "monitor-flat".to_string(),
             name: "Монитор · Flat".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Gear,
             sbx_master: false,
@@ -279,6 +265,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "music".to_string(),
             name: "Музыка".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Genres,
             sbx_master: true,
@@ -292,6 +279,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "vocal-acoustic".to_string(),
             name: "Вокал и акустика".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Genres,
             sbx_master: false,
@@ -305,6 +293,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "electronic".to_string(),
             name: "Электроника".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Genres,
             sbx_master: true,
@@ -318,6 +307,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "hiphop-bass".to_string(),
             name: "Хип-хоп и бас".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Genres,
             sbx_master: true,
@@ -331,6 +321,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "rock-metal".to_string(),
             name: "Рок и метал".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Genres,
             sbx_master: true,
@@ -344,6 +335,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "jazz-classical".to_string(),
             name: "Джаз и классика".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::Genres,
             sbx_master: false,
@@ -358,6 +350,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "gaming".to_string(),
             name: "Игры · FPS шаги".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::GamingCinema,
             sbx_master: true,
@@ -371,6 +364,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "movie".to_string(),
             name: "Кино · IMAX".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::GamingCinema,
             sbx_master: true,
@@ -384,6 +378,7 @@ pub fn default_builtin_profiles() -> Vec<SoundProfile> {
         SoundProfile {
             id: "night-mode".to_string(),
             name: "Ночной режим".to_string(),
+            custom_name: false,
             builtin: true,
             category: ProfileCategory::GamingCinema,
             sbx_master: true,
@@ -401,12 +396,25 @@ impl Default for ProfileStore {
     fn default() -> Self {
         Self {
             profiles: default_builtin_profiles(),
-            active_profile_id: None,
+            active_profile_id: Some("music".to_string()),
             pending_direct_apply: false,
-            headphones_profile_id: Some("hd560s-harman".to_string()),
-            speakers_profile_id: Some("speakers-21-balanced".to_string()),
+            headphones_profile_id: Some("music".to_string()),
+            speakers_profile_id: Some("music".to_string()),
             headphones_dsp_snapshot: None,
             speakers_dsp_snapshot: None,
+            deleted_builtin_ids: Vec::new(),
+            headphones_quick_ids: Some(
+                DEFAULT_HEADPHONES_QUICK_IDS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            ),
+            speakers_quick_ids: Some(
+                DEFAULT_SPEAKERS_QUICK_IDS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            ),
         }
     }
 }
@@ -438,22 +446,82 @@ impl ProfileStore {
         };
         let builtins = default_builtin_profiles();
         let builtin_ids: HashSet<String> = builtins.iter().map(|b| b.id.clone()).collect();
+        let mut deleted_set: HashSet<String> = HashSet::new();
+        parsed.deleted_builtin_ids.retain(|id| {
+            builtin_ids.contains(id) && deleted_set.insert(id.clone())
+        });
         parsed.profiles = parsed
             .profiles
             .into_iter()
-            .filter(|p| !p.builtin || builtin_ids.contains(&p.id))
+            .filter(|p| {
+                if !p.builtin {
+                    true
+                } else {
+                    builtin_ids.contains(&p.id) && !deleted_set.contains(&p.id)
+                }
+            })
             .map(SoundProfile::normalized)
             .collect();
         for builtin in builtins {
+            if deleted_set.contains(&builtin.id) {
+                continue;
+            }
             if let Some(existing) = parsed.profiles.iter_mut().find(|p| p.id == builtin.id) {
                 if existing.builtin {
-                    *existing = builtin;
+                    if existing.custom_name {
+                        let custom_label = existing.name.clone();
+                        *existing = builtin;
+                        existing.name = custom_label;
+                        existing.custom_name = true;
+                    } else {
+                        *existing = builtin;
+                    }
                 }
             } else {
                 parsed.profiles.push(builtin);
             }
         }
         let exists = |id: &str| parsed.profiles.iter().any(|p| p.id == id);
+        let reconcile_quick = |raw: Option<Vec<String>>,
+                               defaults: &[&str],
+                               target_out: OutputTarget|
+         -> Vec<String> {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            if let Some(ids) = raw {
+                for id in ids {
+                    if exists(&id) && seen.insert(id.clone()) {
+                        out.push(id);
+                    }
+                }
+            } else {
+                for &id in defaults {
+                    if exists(id) && seen.insert(id.to_string()) {
+                        out.push(id.to_string());
+                    }
+                }
+                for p in &parsed.profiles {
+                    if !p.builtin
+                        && (p.recommended_output.is_none()
+                            || p.recommended_output == Some(target_out))
+                        && seen.insert(p.id.clone())
+                    {
+                        out.push(p.id.clone());
+                    }
+                }
+            }
+            out
+        };
+        parsed.headphones_quick_ids = Some(reconcile_quick(
+            parsed.headphones_quick_ids.take(),
+            DEFAULT_HEADPHONES_QUICK_IDS,
+            OutputTarget::Headphones,
+        ));
+        parsed.speakers_quick_ids = Some(reconcile_quick(
+            parsed.speakers_quick_ids.take(),
+            DEFAULT_SPEAKERS_QUICK_IDS,
+            OutputTarget::Speakers,
+        ));
         if parsed.active_profile_id.as_deref().is_some_and(|id| !exists(id)) {
             parsed.active_profile_id = None;
         }
@@ -527,6 +595,107 @@ impl ProfileStore {
         self.profiles.iter().find(|p| p.id == id)
     }
 
+    pub fn quick_ids_for(&self, output: OutputTarget) -> Vec<String> {
+        let raw = match output {
+            OutputTarget::Headphones => self.headphones_quick_ids.as_deref(),
+            OutputTarget::Speakers => self.speakers_quick_ids.as_deref(),
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        if let Some(ids) = raw {
+            for id in ids {
+                if self.find(id).is_some() && seen.insert(id.clone()) {
+                    out.push(id.clone());
+                }
+            }
+            return out;
+        }
+        let defaults = match output {
+            OutputTarget::Headphones => DEFAULT_HEADPHONES_QUICK_IDS,
+            OutputTarget::Speakers => DEFAULT_SPEAKERS_QUICK_IDS,
+        };
+        for &id in defaults {
+            if self.find(id).is_some() && seen.insert(id.to_string()) {
+                out.push(id.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn pin_profile(&mut self, output: OutputTarget, id: &str, pinned: bool) -> Result<(), String> {
+        if self.find(id).is_none() {
+            return Err("Profile not found".to_string());
+        }
+        let mut list = self.quick_ids_for(output);
+        if pinned {
+            if !list.iter().any(|existing| existing == id) {
+                list.push(id.to_string());
+            }
+        } else {
+            list.retain(|existing| existing != id);
+        }
+        match output {
+            OutputTarget::Headphones => self.headphones_quick_ids = Some(list),
+            OutputTarget::Speakers => self.speakers_quick_ids = Some(list),
+        }
+        Ok(())
+    }
+
+    pub fn reorder_quick_profiles(
+        &mut self,
+        output: OutputTarget,
+        ordered_ids: &[String],
+    ) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        let mut next = Vec::with_capacity(ordered_ids.len());
+        for id in ordered_ids {
+            if self.find(id).is_none() {
+                return Err("Profile not found".to_string());
+            }
+            if seen.insert(id.clone()) {
+                next.push(id.clone());
+            }
+        }
+        match output {
+            OutputTarget::Headphones => self.headphones_quick_ids = Some(next),
+            OutputTarget::Speakers => self.speakers_quick_ids = Some(next),
+        }
+        Ok(())
+    }
+
+    pub fn rename_profile(&mut self, id: &str, new_name: &str) -> Result<SoundProfile, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Profile name cannot be empty".to_string());
+        }
+        if trimmed.chars().count() > 64 {
+            return Err("Profile name is too long".to_string());
+        }
+        let lower = trimmed.to_lowercase();
+        if self
+            .profiles
+            .iter()
+            .any(|p| p.id != id && p.name.trim().to_lowercase() == lower)
+        {
+            return Err("A profile with this name already exists".to_string());
+        }
+        let Some(prof) = self.profiles.iter_mut().find(|p| p.id == id) else {
+            return Err("Profile not found".to_string());
+        };
+        prof.name = trimmed.to_string();
+        prof.custom_name = true;
+        Ok(prof.clone())
+    }
+
+    pub fn restore_builtin_profiles(&mut self) {
+        self.deleted_builtin_ids.clear();
+        for builtin in default_builtin_profiles() {
+            if !self.profiles.iter().any(|p| p.id == builtin.id) {
+                self.profiles.push(builtin);
+            }
+        }
+    }
+
     pub fn save_custom(
         &mut self,
         name: &str,
@@ -543,6 +712,7 @@ impl ProfileStore {
         let profile = SoundProfile {
             id: id.clone(),
             name: trimmed.to_string(),
+            custom_name: false,
             builtin: false,
             category: ProfileCategory::Custom,
             sbx_master,
@@ -565,6 +735,7 @@ impl ProfileStore {
         let profile = SoundProfile {
             id,
             name: final_name,
+            custom_name: false,
             builtin: false,
             category: ProfileCategory::Gear,
             sbx_master: false,
@@ -586,6 +757,7 @@ impl ProfileStore {
         let profile = SoundProfile {
             id,
             name: final_name,
+            custom_name: false,
             builtin: false,
             category: ProfileCategory::Custom,
             sbx_master: false,
@@ -604,10 +776,18 @@ impl ProfileStore {
         let Some(pos) = self.profiles.iter().position(|p| p.id == id) else {
             return Err("Profile not found".to_string());
         };
-        if self.profiles[pos].builtin {
-            return Err("Built-in profiles cannot be deleted".to_string());
+        let removed = self.profiles.remove(pos);
+        if removed.builtin
+            && !self.deleted_builtin_ids.iter().any(|existing| existing == id)
+        {
+            self.deleted_builtin_ids.push(id.to_string());
         }
-        self.profiles.remove(pos);
+        if let Some(list) = self.headphones_quick_ids.as_mut() {
+            list.retain(|existing| existing != id);
+        }
+        if let Some(list) = self.speakers_quick_ids.as_mut() {
+            list.retain(|existing| existing != id);
+        }
         if self.active_profile_id.as_deref() == Some(id) {
             self.active_profile_id = None;
             self.pending_direct_apply = false;
@@ -624,17 +804,15 @@ impl ProfileStore {
     pub fn import_candidates(&mut self, selected: &[SbImportCandidate]) -> Vec<SoundProfile> {
         let mut created = Vec::new();
         for item in selected {
-            let mut existing_names: Vec<String> =
+            let existing_names: Vec<String> =
                 self.profiles.iter().map(|p| p.name.clone()).collect();
-            for alias in BUILTIN_NAME_ALIASES {
-                existing_names.push((*alias).to_string());
-            }
             let final_name = resolve_unique_name(&existing_names, &item.name);
             let id = slugify_id("import", &final_name, &self.profiles);
             let profile = match item.kind {
                 SbImportKind::SbxProfile => SoundProfile {
                     id,
                     name: final_name,
+                    custom_name: false,
                     builtin: false,
                     category: ProfileCategory::Custom,
                     sbx_master: item.sbx_master.unwrap_or(true),
@@ -648,6 +826,7 @@ impl ProfileStore {
                 SbImportKind::EqPreset => SoundProfile {
                     id,
                     name: final_name,
+                    custom_name: false,
                     builtin: false,
                     category: ProfileCategory::Custom,
                     sbx_master: false,
@@ -1055,19 +1234,17 @@ mod tests {
         fs::write(&path, "{broken-json").unwrap();
         let mut store = ProfileStore::load_or_default(&path);
         let expected_builtins = default_builtin_profiles().len();
-        assert_eq!(expected_builtins, 18);
+        assert_eq!(expected_builtins, 16);
         assert_eq!(store.profiles.len(), expected_builtins);
         assert!(store.find("music").unwrap().builtin);
         assert!(store.find("gaming").unwrap().builtin);
         assert!(store.find("movie").unwrap().builtin);
-        assert!(store.find("hd560s-harman").unwrap().parametric_eq.is_some());
+        assert!(store.find("hd560s-harman").is_none());
+        assert!(store.find("hd560s-warm").is_none());
         assert_eq!(
             store.find("speakers-21-balanced").unwrap().recommended_output,
             Some(OutputTarget::Speakers)
         );
-
-        // Cannot delete built-in
-        assert!(store.delete_custom("music").is_err());
 
         // Save custom profile & reload
         let mut eq = EqState::default();
@@ -1258,5 +1435,78 @@ mod tests {
         assert_eq!(res.skipped_files, 2);
 
         let _ = fs::remove_dir_all(&scan_dir);
+    }
+
+    #[test]
+    fn test_delete_builtin_persists_and_restore_excludes_removed_hd560s() {
+        let dir = std::env::temp_dir().join(format!("g6-profiles-m7-{}", std::process::id()));
+        let path = dir.join("profiles.json");
+        let _ = fs::create_dir_all(&dir);
+
+        let mut store = ProfileStore::default();
+        store.delete_custom("music").unwrap();
+        assert!(store.find("music").is_none());
+        assert!(!store.quick_ids_for(OutputTarget::Headphones).contains(&"music".to_string()));
+        assert!(!store.quick_ids_for(OutputTarget::Speakers).contains(&"music".to_string()));
+        assert!(store.deleted_builtin_ids.contains(&"music".to_string()));
+        store.save(&path).unwrap();
+
+        let mut reloaded = ProfileStore::load_or_default(&path);
+        assert!(reloaded.find("music").is_none());
+        assert_eq!(reloaded.deleted_builtin_ids, vec!["music".to_string()]);
+
+        reloaded.restore_builtin_profiles();
+        assert!(reloaded.find("music").is_some());
+        assert!(reloaded.deleted_builtin_ids.is_empty());
+        assert!(reloaded.find("hd560s-harman").is_none());
+        assert!(reloaded.find("hd560s-warm").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rename_profile_persists_custom_and_builtin_and_validates() {
+        let dir = std::env::temp_dir().join(format!("g6-profiles-rename-{}", std::process::id()));
+        let path = dir.join("profiles.json");
+        let _ = fs::create_dir_all(&dir);
+
+        let mut store = ProfileStore::default();
+        assert!(store.rename_profile("music", "   ").is_err());
+        assert!(store.rename_profile("music", &"a".repeat(65)).is_err());
+        assert!(store.rename_profile("music", "кино · imax").is_err());
+
+        let renamed = store.rename_profile("music", "Мой Микс").unwrap();
+        assert_eq!(renamed.name, "Мой Микс");
+        assert!(renamed.custom_name);
+        store.save(&path).unwrap();
+
+        let reloaded = ProfileStore::load_or_default(&path);
+        let loaded_music = reloaded.find("music").unwrap();
+        assert_eq!(loaded_music.name, "Мой Микс");
+        assert!(loaded_music.custom_name);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_autoeq_delete_and_reimport_keeps_clean_name_and_quick_pin_reorder() {
+        let mut store = ProfileStore::default();
+        let entry = crate::autoeq::find_autoeq_entry("sennheiser-hd-560s").unwrap();
+        let first = store.import_autoeq_entry(&entry);
+        assert_eq!(first.name, "Sennheiser HD 560S");
+
+        store.pin_profile(OutputTarget::Headphones, &first.id, true).unwrap();
+        assert!(store.quick_ids_for(OutputTarget::Headphones).contains(&first.id));
+
+        let reordered = vec![first.id.clone(), "gaming".to_string(), "music".to_string()];
+        store.reorder_quick_profiles(OutputTarget::Headphones, &reordered).unwrap();
+        assert_eq!(store.quick_ids_for(OutputTarget::Headphones), reordered);
+
+        store.delete_custom(&first.id).unwrap();
+        assert!(!store.quick_ids_for(OutputTarget::Headphones).contains(&first.id));
+
+        let second = store.import_autoeq_entry(&entry);
+        assert_eq!(second.name, "Sennheiser HD 560S");
+        assert!(!second.name.contains("Импорт"));
     }
 }

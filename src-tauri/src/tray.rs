@@ -34,8 +34,8 @@ pub fn show_or_recreate_main_window(app: &AppHandle) {
 
     let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("G6 Renovation")
-        .inner_size(1020.0, 680.0)
-        .min_inner_size(640.0, 480.0)
+        .inner_size(1120.0, 740.0)
+        .min_inner_size(1020.0, 660.0)
         .decorations(false)
         .resizable(true)
         .center()

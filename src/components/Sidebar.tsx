@@ -41,9 +41,9 @@ export function Sidebar({
   return (
     <aside
       style={{ width: `${width}px` }}
-      className="g6-scroll shrink-0 flex flex-col justify-between gap-3 px-2 py-0.5 min-h-0 overflow-y-auto"
+      className="shrink-0 flex flex-col justify-between gap-2.5 px-2 py-0.5 min-h-0 overflow-hidden"
     >
-      <nav aria-label={t("nav.main")} className="flex flex-col gap-0.5">
+      <nav aria-label={t("nav.main")} className="g6-scroll flex-1 min-h-0 overflow-y-auto flex flex-col gap-0.5">
         {NAV_ITEMS.map((item) => {
           const active = activeTab === item.id;
           return (

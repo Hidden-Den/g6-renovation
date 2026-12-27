@@ -278,7 +278,8 @@ input[type="range"].g6-eq-slider {
   appearance: none;
   writing-mode: vertical-lr;
   direction: rtl;
-  width: 1.375rem;
+  width: min(1.375rem, 100%);
+  max-width: 100%;
   height: 9.25rem;
   margin: 0;
   padding: 0;
@@ -389,6 +390,29 @@ input[type="range"].g6-eq-slider:focus-visible {
   cursor: col-resize;
   touch-action: none;
   -webkit-app-region: no-drag;
+}
+
+.g6-dragging-cursor,
+.g6-dragging-cursor * {
+  cursor: grabbing !important;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.g6-chip-drop-marker {
+  position: fixed;
+  width: 2px;
+  border-radius: 999px;
+  background: var(--ink);
+  pointer-events: none;
+  z-index: 60;
+}
+
+.g6-drag-handle {
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

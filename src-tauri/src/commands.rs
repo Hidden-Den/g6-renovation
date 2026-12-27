@@ -268,6 +268,9 @@ fn sync_profile_fields(guard: &mut AppStateSnapshot, store: &ProfileStore) {
     guard.active_profile_id = store.active_profile_id.clone();
     guard.headphones_profile_id = store.headphones_profile_id.clone();
     guard.speakers_profile_id = store.speakers_profile_id.clone();
+    guard.headphones_quick_ids = store.quick_ids_for(OutputTarget::Headphones);
+    guard.speakers_quick_ids = store.quick_ids_for(OutputTarget::Speakers);
+    guard.deleted_builtin_count = store.deleted_builtin_ids.len();
 }
 
 /// Silently store a selected profile behind an active Direct Mode bypass without disabling Direct Mode.
@@ -2216,6 +2219,9 @@ pub async fn save_custom_profile(
                 message: msg,
             })?;
         let created_id = store.active_profile_id.clone();
+        if let Some(ref cid) = created_id {
+            let _ = store.pin_profile(hid.output, cid, true);
+        }
         store.set_active_profile_for(hid.output, created_id);
         store.save(&state.profiles_path).map_err(|msg| CommandError {
             code: "ERR_PROFILE_IO".into(),
@@ -2305,6 +2311,108 @@ pub async fn scan_sb_command_imports(
 }
 
 #[tauri::command]
+pub async fn rename_profile(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    profile_id: String,
+    name: String,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let mut store = state.profiles.lock().unwrap();
+        store
+            .rename_profile(&profile_id, &name)
+            .map_err(|msg| CommandError {
+                code: "ERR_PROFILE_RENAME".into(),
+                message: msg,
+            })?;
+        store.save(&state.profiles_path).map_err(|msg| CommandError {
+            code: "ERR_PROFILE_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        sync_profile_fields(&mut guard, &store);
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn set_profile_pinned(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    output: OutputTarget,
+    profile_id: String,
+    pinned: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let mut store = state.profiles.lock().unwrap();
+        store
+            .pin_profile(output, &profile_id, pinned)
+            .map_err(|msg| CommandError {
+                code: "ERR_PROFILE_PIN".into(),
+                message: msg,
+            })?;
+        store.save(&state.profiles_path).map_err(|msg| CommandError {
+            code: "ERR_PROFILE_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        sync_profile_fields(&mut guard, &store);
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn reorder_quick_profiles(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    output: OutputTarget,
+    profile_ids: Vec<String>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let mut store = state.profiles.lock().unwrap();
+        store
+            .reorder_quick_profiles(output, &profile_ids)
+            .map_err(|msg| CommandError {
+                code: "ERR_PROFILE_REORDER".into(),
+                message: msg,
+            })?;
+        store.save(&state.profiles_path).map_err(|msg| CommandError {
+            code: "ERR_PROFILE_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        sync_profile_fields(&mut guard, &store);
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn restore_builtin_profiles(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let snap = {
+        let mut store = state.profiles.lock().unwrap();
+        store.restore_builtin_profiles();
+        store.save(&state.profiles_path).map_err(|msg| CommandError {
+            code: "ERR_PROFILE_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        sync_profile_fields(&mut guard, &store);
+        guard.clone()
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
 pub async fn import_sb_command_items(
     app: AppHandle,
     state: State<'_, Arc<BackendState>>,
@@ -2312,12 +2420,16 @@ pub async fn import_sb_command_items(
 ) -> Result<AppStateSnapshot, CommandError> {
     let snap = {
         let mut store = state.profiles.lock().unwrap();
-        store.import_candidates(&items);
+        let created = store.import_candidates(&items);
+        let mut guard = state.snapshot.lock().unwrap();
+        let output = guard.hid.output;
+        for prof in &created {
+            let _ = store.pin_profile(output, &prof.id, true);
+        }
         store.save(&state.profiles_path).map_err(|msg| CommandError {
             code: "ERR_PROFILE_IO".into(),
             message: msg,
         })?;
-        let mut guard = state.snapshot.lock().unwrap();
         sync_profile_fields(&mut guard, &store);
         guard.clone()
     };
@@ -2423,11 +2535,12 @@ pub async fn import_autoeq_profile(
     let (created_id, saved_snap) = {
         let mut store = state.profiles.lock().unwrap();
         let created = store.import_autoeq_entry(&entry);
+        let mut guard = state.snapshot.lock().unwrap();
+        let _ = store.pin_profile(guard.hid.output, &created.id, true);
         store.save(&state.profiles_path).map_err(|msg| CommandError {
             code: "ERR_PROFILE_IO".into(),
             message: msg,
         })?;
-        let mut guard = state.snapshot.lock().unwrap();
         sync_profile_fields(&mut guard, &store);
         (created.id, guard.clone())
     };
@@ -2472,11 +2585,12 @@ pub async fn import_eq_txt(
     let (created_id, saved_snap) = {
         let mut store = state.profiles.lock().unwrap();
         let created = store.import_txt_preview(&preview);
+        let mut guard = state.snapshot.lock().unwrap();
+        let _ = store.pin_profile(guard.hid.output, &created.id, true);
         store.save(&state.profiles_path).map_err(|msg| CommandError {
             code: "ERR_PROFILE_IO".into(),
             message: msg,
         })?;
-        let mut guard = state.snapshot.lock().unwrap();
         sync_profile_fields(&mut guard, &store);
         (created.id, guard.clone())
     };
@@ -3446,7 +3560,7 @@ mod tests {
     #[test]
     fn test_prepare_output_profile_switch_preserves_per_output_profiles_and_direct_overlay() {
         let mut store = ProfileStore::default();
-        store.set_active_profile_for(OutputTarget::Headphones, Some("hd560s-harman".into()));
+        store.set_active_profile_for(OutputTarget::Headphones, Some("music".into()));
         store.set_active_profile_for(OutputTarget::Speakers, Some("speakers-21-balanced".into()));
 
         let manual_hp_dsp = DspOutputSnapshot {
@@ -3485,7 +3599,7 @@ mod tests {
             true,
         );
         assert!(to_hp_direct.is_none());
-        assert_eq!(store.active_profile_id.as_deref(), Some("hd560s-harman"));
+        assert_eq!(store.active_profile_id.as_deref(), Some("music"));
         assert!(store.pending_direct_apply);
 
         // Manual DSP snapshot (active_profile_id = None) survives Direct Mode switch & overlay

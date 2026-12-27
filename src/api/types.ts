@@ -171,6 +171,7 @@ export interface DspAbSlot {
 export interface SoundProfile {
   id: string;
   name: string;
+  customName?: boolean;
   builtin: boolean;
   category: ProfileCategory;
   sbxMaster: boolean;
@@ -281,6 +282,9 @@ export interface AppStateSnapshot {
   activeProfileId: string | null;
   headphonesProfileId: string | null;
   speakersProfileId: string | null;
+  headphonesQuickIds: string[];
+  speakersQuickIds: string[];
+  deletedBuiltinCount: number;
   autoprofiles: AutoProfilesConfig;
   autostartEnabled: boolean;
   hotkeyErrors: string[];

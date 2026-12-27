@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Search, Trash2, Upload, X } from "lucide-react";
+import { Pencil, Pin, PinOff, RotateCcw, Search, Trash2, Upload, X } from "lucide-react";
 import type {
   AutoEqEntry,
   AutoEqFormFactor,
+  OutputTarget,
   ProfileCategory,
   SbImportCandidate,
   SbImportScanResult,
@@ -23,6 +24,9 @@ interface PresetCatalogDialogProps {
   initialTab: CatalogTab;
   profiles: SoundProfile[];
   activeProfileId: string | null;
+  currentOutput: OutputTarget;
+  quickProfileIds: string[];
+  deletedBuiltinCount: number;
   autoeqCatalog: AutoEqEntry[];
   sbLoading: boolean;
   sbImporting: boolean;
@@ -31,6 +35,9 @@ interface PresetCatalogDialogProps {
   onImportSb: (items: SbImportCandidate[]) => void;
   onApplyProfile: (profileId: string) => void;
   onDeleteProfile: (profileId: string) => void;
+  onRenameProfile: (profileId: string, name: string) => void;
+  onTogglePinProfile: (output: OutputTarget, profileId: string, pinned: boolean) => void;
+  onRestoreBuiltinProfiles: () => void;
   onImportAutoeq: (entryId: string, applyNow: boolean) => void;
   onPreviewTxt: (name: string, content: string) => Promise<TxtEqImportPreview>;
   onImportTxt: (name: string, content: string, applyNow: boolean) => void;
@@ -67,6 +74,9 @@ export function PresetCatalogDialog({
   initialTab,
   profiles,
   activeProfileId,
+  currentOutput,
+  quickProfileIds,
+  deletedBuiltinCount,
   autoeqCatalog,
   sbLoading,
   sbImporting,
@@ -75,6 +85,9 @@ export function PresetCatalogDialog({
   onImportSb,
   onApplyProfile,
   onDeleteProfile,
+  onRenameProfile,
+  onTogglePinProfile,
+  onRestoreBuiltinProfiles,
   onImportAutoeq,
   onPreviewTxt,
   onImportTxt,
@@ -95,6 +108,9 @@ export function PresetCatalogDialog({
   const [txtPreview, setTxtPreview] = useState<TxtEqImportPreview | null>(null);
   const [txtError, setTxtError] = useState<string | null>(null);
   const [txtParsing, setTxtParsing] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -107,6 +123,9 @@ export function PresetCatalogDialog({
       setFormFilter("all");
       setTxtPreview(null);
       setTxtError(null);
+      setRenamingId(null);
+      setRenameDraft("");
+      setConfirmDeleteId(null);
       if (!dialog.open) dialog.showModal();
     } else if (dialog.open) {
       dialog.close();
@@ -326,6 +345,9 @@ export function PresetCatalogDialog({
                   ) : (
                     filteredProfiles.map((prof) => {
                       const isActive = activeProfileId === prof.id;
+                      const isPinned = quickProfileIds.includes(prof.id);
+                      const isRenaming = renamingId === prof.id;
+                      const isConfirmingDelete = confirmDeleteId === prof.id;
                       const src = sourceLabel(t, prof.source);
                       return (
                         <div
@@ -334,49 +356,157 @@ export function PresetCatalogDialog({
                             isActive ? "border-ink bg-paper" : "border-hairline bg-panel hover:bg-paper"
                           }`}
                         >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onApplyProfile(prof.id);
-                              onClose();
-                            }}
-                            className="flex items-center gap-3 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer"
-                          >
-                            <MiniEqCurve bands={prof.eq.bands} />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                                <span className="text-[0.8125rem] font-medium text-ink truncate">
-                                  {getProfileDisplayName(t, prof)}
+                          {isRenaming ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                const trimmed = renameDraft.trim();
+                                if (!trimmed) return;
+                                onRenameProfile(prof.id, trimmed);
+                                setRenamingId(null);
+                                setRenameDraft("");
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setRenamingId(null);
+                                  setRenameDraft("");
+                                }
+                              }}
+                              className="flex items-center gap-2 flex-1 min-w-0"
+                            >
+                              <input
+                                type="text"
+                                autoFocus
+                                value={renameDraft}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                aria-label={t("sound.profileRename")}
+                                className="flex-1 min-w-0 min-h-7 px-2 rounded-md border border-control bg-panel text-[0.75rem] text-ink"
+                              />
+                              <button
+                                type="submit"
+                                disabled={!renameDraft.trim()}
+                                className="min-h-7 px-2.5 rounded-md bg-ink text-panel text-[0.6875rem] font-medium cursor-pointer disabled:opacity-45 shrink-0 pressable"
+                              >
+                                {t("sound.profileRenameConfirm")}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRenamingId(null);
+                                  setRenameDraft("");
+                                }}
+                                className="min-h-7 px-2 rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink text-[0.6875rem] font-medium cursor-pointer shrink-0 pressable"
+                              >
+                                {t("sound.profileCancel")}
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onApplyProfile(prof.id);
+                                  onClose();
+                                }}
+                                className="flex items-center gap-3 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer"
+                              >
+                                <MiniEqCurve bands={prof.eq.bands} />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="text-[0.8125rem] font-medium text-ink truncate">
+                                      {getProfileDisplayName(t, prof)}
+                                    </span>
+                                    {src && (
+                                      <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-window text-ink-muted shrink-0">
+                                        {src}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[0.6875rem] text-ink-muted tabular-nums truncate mt-0.5">
+                                    {`${t(`catalog.cat.${prof.category}` as I18nKey)} · Pre ${prof.eq.preamp > 0 ? "+" : ""}${prof.eq.preamp.toFixed(1)} dB`}
+                                  </div>
+                                </div>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[0.6875rem] font-medium shrink-0 ${
+                                    isActive
+                                      ? "bg-ink text-panel"
+                                      : "text-ink-muted"
+                                  }`}
+                                >
+                                  {isActive ? t("catalog.active") : t("catalog.apply")}
                                 </span>
-                                {src && (
-                                  <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-window text-ink-muted shrink-0">
-                                    {src}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[0.6875rem] text-ink-muted tabular-nums truncate mt-0.5">
-                                {`${t(`catalog.cat.${prof.category}` as I18nKey)} · Pre ${prof.eq.preamp > 0 ? "+" : ""}${prof.eq.preamp.toFixed(1)} dB`}
-                              </div>
-                            </div>
-                            <span
-                              className={`px-2 py-0.5 rounded text-[0.6875rem] font-medium shrink-0 ${
-                                isActive
-                                  ? "bg-ink text-panel"
-                                  : "text-ink-muted"
-                              }`}
-                            >
-                              {isActive ? t("catalog.active") : t("catalog.apply")}
-                            </span>
-                          </button>
-                          {!prof.builtin && (
-                            <button
-                              type="button"
-                              aria-label={t("sound.profileDelete")}
-                              onClick={() => onDeleteProfile(prof.id)}
-                              className="w-7 h-7 inline-flex items-center justify-center rounded-md text-ink-muted hover:text-[var(--status-error)] hover:bg-selection cursor-pointer shrink-0 pressable"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                            </button>
+                              </button>
+
+                              {isConfirmingDelete ? (
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setConfirmDeleteId(null);
+                                      onDeleteProfile(prof.id);
+                                    }}
+                                    className="min-h-7 px-2 rounded-md bg-[var(--status-error)] text-white text-[0.6875rem] font-medium cursor-pointer pressable"
+                                  >
+                                    {t("sound.profileConfirmDeleteYes")}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(null)}
+                                    className="min-h-7 px-2 rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink text-[0.6875rem] font-medium cursor-pointer pressable"
+                                  >
+                                    {t("sound.profileCancel")}
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center gap-0.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    aria-pressed={isPinned}
+                                    aria-label={isPinned ? t("catalog.unpin") : t("catalog.pin")}
+                                    title={isPinned ? t("catalog.unpin") : t("catalog.pin")}
+                                    onClick={() => onTogglePinProfile(currentOutput, prof.id, !isPinned)}
+                                    className={`w-7 h-7 inline-flex items-center justify-center rounded-md cursor-pointer shrink-0 pressable ${
+                                      isPinned
+                                        ? "bg-selection text-ink"
+                                        : "text-ink-muted hover:text-ink hover:bg-selection"
+                                    }`}
+                                  >
+                                    {isPinned ? (
+                                      <PinOff className="w-3.5 h-3.5" strokeWidth={1.75} />
+                                    ) : (
+                                      <Pin className="w-3.5 h-3.5" strokeWidth={1.75} />
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={t("sound.profileRename")}
+                                    title={t("sound.profileRename")}
+                                    onClick={() => {
+                                      setConfirmDeleteId(null);
+                                      setRenamingId(prof.id);
+                                      setRenameDraft(getProfileDisplayName(t, prof));
+                                    }}
+                                    className="w-7 h-7 inline-flex items-center justify-center rounded-md text-ink-muted hover:text-ink hover:bg-selection cursor-pointer shrink-0 pressable"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={t("sound.profileDelete")}
+                                    title={t("sound.profileDelete")}
+                                    onClick={() => {
+                                      setRenamingId(null);
+                                      setConfirmDeleteId(prof.id);
+                                    }}
+                                    className="w-7 h-7 inline-flex items-center justify-center rounded-md text-ink-muted hover:text-[var(--status-error)] hover:bg-selection cursor-pointer shrink-0 pressable"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                                  </button>
+                                </div>
+                              )}
+                            </>
                           )}
                         </div>
                       );
@@ -428,43 +558,68 @@ export function PresetCatalogDialog({
                       {t("catalog.noMatches")}
                     </div>
                   ) : (
-                    filteredAutoeq.map((entry) => (
-                      <div
-                        key={entry.id}
-                        className="flex flex-wrap items-center gap-2.5 min-h-12 px-2.5 py-2 rounded-lg border border-hairline bg-panel hover:bg-paper transition-colors"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onImportAutoeq(entry.id, true);
-                            onClose();
-                          }}
-                          className="flex items-center gap-3 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer"
+                    filteredAutoeq.map((entry) => {
+                      const existing = profiles.find(
+                        (p) => p.name.trim().toLowerCase() === entry.name.trim().toLowerCase()
+                      );
+                      const isActiveExisting = existing && activeProfileId === existing.id;
+                      return (
+                        <div
+                          key={entry.id}
+                          className={`flex items-center gap-2.5 min-h-12 px-2.5 py-2 rounded-lg border transition-colors ${
+                            isActiveExisting ? "border-ink bg-paper" : "border-hairline bg-panel hover:bg-paper"
+                          }`}
                         >
-                          <MiniEqCurve bands={entry.eq.bands} />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                              <span className="text-[0.8125rem] font-medium text-ink truncate">
-                                {entry.name}
-                              </span>
-                              <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-window text-ink-muted shrink-0">
-                                {sourceLabel(t, entry.source) ?? entry.source}
-                              </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (existing) {
+                                if (!quickProfileIds.includes(existing.id)) {
+                                  onTogglePinProfile(currentOutput, existing.id, true);
+                                }
+                                onApplyProfile(existing.id);
+                              } else {
+                                onImportAutoeq(entry.id, true);
+                              }
+                              onClose();
+                            }}
+                            className="flex items-center gap-3 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer"
+                          >
+                            <MiniEqCurve bands={entry.eq.bands} />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-[0.8125rem] font-medium text-ink truncate">
+                                  {entry.name}
+                                </span>
+                                <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-window text-ink-muted shrink-0">
+                                  {sourceLabel(t, entry.source) ?? entry.source}
+                                </span>
+                              </div>
+                              <div className="text-[0.6875rem] text-ink-muted tabular-nums truncate mt-0.5">
+                                {`${t(`catalog.form.${entry.formFactor}` as I18nKey)} · Pre ${entry.parametricEq.preamp.toFixed(1)} dB · ${entry.parametricEq.bands.length} PEQ`}
+                              </div>
                             </div>
-                            <div className="text-[0.6875rem] text-ink-muted tabular-nums truncate mt-0.5">
-                              {`${t(`catalog.form.${entry.formFactor}` as I18nKey)} · Pre ${entry.parametricEq.preamp.toFixed(1)} dB · ${entry.parametricEq.bands.length} PEQ`}
-                            </div>
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onImportAutoeq(entry.id, false)}
-                          className="min-h-7 px-2.5 rounded-md border border-hairline bg-panel text-ink text-[0.6875rem] font-medium hover:bg-selection cursor-pointer shrink-0 pressable"
-                        >
-                          {t("catalog.add")}
-                        </button>
-                      </div>
-                    ))
+                          </button>
+                          {existing ? (
+                            <span
+                              className={`px-2 py-0.5 rounded text-[0.6875rem] font-medium shrink-0 ${
+                                isActiveExisting ? "bg-ink text-panel" : "text-ink-muted"
+                              }`}
+                            >
+                              {isActiveExisting ? t("catalog.active") : t("catalog.added")}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onImportAutoeq(entry.id, false)}
+                              className="min-h-7 px-2.5 rounded-md border border-hairline bg-panel text-ink text-[0.6875rem] font-medium hover:bg-selection cursor-pointer shrink-0 pressable"
+                            >
+                              {t("catalog.add")}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
               </>
@@ -575,7 +730,19 @@ export function PresetCatalogDialog({
               </div>
             )}
 
-            <div className="flex items-center justify-end gap-2 px-4 py-2.5 border-t border-subtle bg-paper shrink-0">
+            <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-t border-subtle bg-paper shrink-0">
+              <div>
+                {tab === "curated" && deletedBuiltinCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={onRestoreBuiltinProfiles}
+                    className="inline-flex items-center gap-1.5 min-h-8 px-2.5 py-1 rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink hover:bg-selection text-[0.75rem] font-medium cursor-pointer pressable"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                    <span>{t("catalog.restoreDefaults")}</span>
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={onClose}

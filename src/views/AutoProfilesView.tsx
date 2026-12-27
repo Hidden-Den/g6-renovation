@@ -140,8 +140,8 @@ export function AutoProfilesView({
 
   return (
     <section aria-labelledby="auto-heading" className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0 flex-1">
           <h1 id="auto-heading" className="text-[1.25rem] font-semibold text-ink leading-[1.2] m-0">
             {t("auto.title")}
           </h1>
@@ -192,7 +192,7 @@ export function AutoProfilesView({
 
       {/* Application Rules */}
       <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
-        <div className="py-2.5 border-b border-subtle flex flex-wrap items-baseline justify-between gap-2">
+        <div className="py-2.5 border-b border-subtle flex items-baseline justify-between gap-3">
           <h2 className="text-[0.875rem] font-semibold text-ink m-0">{t("auto.rulesTitle")}</h2>
           <span className="text-[0.6875rem] text-ink-muted">{t("auto.rulesDesc")}</span>
         </div>
@@ -217,7 +217,7 @@ export function AutoProfilesView({
             return (
               <div
                 key={rule.id}
-                className={`flex flex-wrap items-center justify-between gap-2.5 py-2.5 ${
+                className={`flex items-center justify-between gap-3 py-2.5 ${
                   !isLast ? "border-b border-subtle" : ""
                 } ${!autoprofiles.enabled || !rule.enabled ? "opacity-60" : ""}`}
               >
@@ -324,7 +324,7 @@ export function AutoProfilesView({
 
       {/* Global Hotkeys */}
       <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
-        <div className="py-2.5 border-b border-subtle flex flex-wrap items-baseline justify-between gap-2">
+        <div className="py-2.5 border-b border-subtle flex items-baseline justify-between gap-3">
           <h2 className="text-[0.875rem] font-semibold text-ink m-0">{t("auto.hotkeysTitle")}</h2>
           <span className="text-[0.6875rem] text-ink-muted">{t("auto.hotkeysDesc")}</span>
         </div>
@@ -344,7 +344,7 @@ export function AutoProfilesView({
           return (
             <div
               key={row.field}
-              className={`flex flex-wrap items-center justify-between gap-3 py-3 ${
+              className={`flex items-center justify-between gap-4 py-3 ${
                 !isLast ? "border-b border-subtle" : ""
               }`}
             >

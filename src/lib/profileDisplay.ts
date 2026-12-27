@@ -5,8 +5,6 @@ const BUILTIN_PROFILE_KEYS: Record<string, I18nKey> = {
   music: "sound.profile.music",
   gaming: "sound.profile.gaming",
   movie: "sound.profile.movie",
-  "hd560s-harman": "sound.profile.hd560s-harman",
-  "hd560s-warm": "sound.profile.hd560s-warm",
   "speakers-21-balanced": "sound.profile.speakers-21-balanced",
   "speakers-21-cinema": "sound.profile.speakers-21-cinema",
   "speakers-21-night": "sound.profile.speakers-21-night",
@@ -24,8 +22,9 @@ const BUILTIN_PROFILE_KEYS: Record<string, I18nKey> = {
 
 export function getProfileDisplayName(
   t: (key: I18nKey) => string,
-  profile: Pick<SoundProfile, "id" | "name">
+  profile: Pick<SoundProfile, "id" | "name" | "customName">
 ): string {
+  if (profile.customName) return profile.name;
   const key = BUILTIN_PROFILE_KEYS[profile.id];
   return key ? t(key) : profile.name;
 }

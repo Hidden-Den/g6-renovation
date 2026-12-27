@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Download, Library, Plus, RotateCcw, Sparkles, Trash2 } from "lucide-react";
+import { Download, Library, Pencil, Plus, RotateCcw, Sparkles, Trash2 } from "lucide-react";
 import type {
   AppStateSnapshot,
   CrossfeedMode,
+  OutputTarget,
   PeqBand,
   SbxEffect,
   SmartVolumeMode,
@@ -39,6 +40,8 @@ interface SoundViewProps {
   onApplyProfile: (profileId: string) => void;
   onSaveCustomProfile: (name: string) => void;
   onDeleteProfile: (profileId: string) => void;
+  onRenameProfile: (profileId: string, name: string) => void;
+  onReorderQuickProfiles: (output: OutputTarget, profileIds: string[]) => void;
   onOpenCatalog: (tab: CatalogTab) => void;
   onRefreshApo: () => void;
   onConnectApo: () => void;
@@ -143,14 +146,6 @@ function MonoSwitch({
   );
 }
 
-const QUICK_HEADPHONE_IDS = ["hd560s-harman", "hd560s-warm", "music", "gaming"];
-const QUICK_SPEAKER_IDS = [
-  "speakers-21-balanced",
-  "speakers-21-cinema",
-  "speakers-21-night",
-  "movie",
-];
-
 function profileDisplayName(t: (k: I18nKey) => string, profile: SoundProfile): string {
   return getProfileDisplayName(t, profile);
 }
@@ -176,6 +171,8 @@ export function SoundView({
   onApplyProfile,
   onSaveCustomProfile,
   onDeleteProfile,
+  onRenameProfile,
+  onReorderQuickProfiles,
   onOpenCatalog,
   onRefreshApo,
   onConnectApo,
@@ -209,10 +206,25 @@ export function SoundView({
   const draggingKeysRef = useRef<Set<string>>(new Set());
   const inFlightRef = useRef<Map<string, number>>(new Map());
 
-  // Inline custom profile save state
+  // Inline custom profile save / rename / delete confirmation state
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileName, setProfileName] = useState("");
+  const [renamingProfileId, setRenamingProfileId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
   const [focusedEqLabel, setFocusedEqLabel] = useState<string | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
+  const [dropMarkerStyle, setDropMarkerStyle] = useState<{ left: number; top: number; height: number } | null>(null);
+  const [draggingChipId, setDraggingChipId] = useState<string | null>(null);
+  const chipStripRef = useRef<HTMLDivElement>(null);
+  const dragChipRef = useRef<{
+    id: string;
+    pointerId: number;
+    startX: number;
+    dragging: boolean;
+    dropIndex: number | null;
+  } | null>(null);
+  const suppressClickIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     const timers = timersRef.current;
@@ -302,11 +314,19 @@ export function SoundView({
 
   const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? null;
 
+  useEffect(() => {
+    setConfirmDeleteActive(false);
+    setRenamingProfileId(null);
+  }, [activeProfileId, hid.output]);
+
+  const pinnedIds = useMemo(
+    () => (hid.output === "speakers" ? state.speakersQuickIds : state.headphonesQuickIds),
+    [hid.output, state.speakersQuickIds, state.headphonesQuickIds]
+  );
+
   const quickProfiles = useMemo(() => {
-    const preferredIds =
-      hid.output === "speakers" ? QUICK_SPEAKER_IDS : QUICK_HEADPHONE_IDS;
     const picked: SoundProfile[] = [];
-    for (const id of preferredIds) {
+    for (const id of pinnedIds) {
       const found = profiles.find((p) => p.id === id);
       if (found) picked.push(found);
     }
@@ -314,7 +334,122 @@ export function SoundView({
       picked.push(activeProfile);
     }
     return picked;
-  }, [hid.output, profiles, activeProfile]);
+  }, [pinnedIds, profiles, activeProfile]);
+
+  const endChipDrag = useCallback(() => {
+    document.documentElement.classList.remove("g6-dragging-cursor");
+    dragChipRef.current = null;
+    setDraggingChipId(null);
+    setDropMarkerStyle(null);
+  }, []);
+
+  useEffect(() => {
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && dragChipRef.current) {
+        endChipDrag();
+      }
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => {
+      window.removeEventListener("keydown", onEscape);
+      document.documentElement.classList.remove("g6-dragging-cursor");
+    };
+  }, [endChipDrag]);
+
+  const computeDropSlot = useCallback((clientX: number, draggedId: string) => {
+    const strip = chipStripRef.current;
+    if (!strip) return null;
+    const buttons = Array.from(
+      strip.querySelectorAll<HTMLButtonElement>("button[data-profile-chip-id]")
+    );
+    if (buttons.length < 2) return null;
+    const stripRect = strip.getBoundingClientRect();
+    const clampedX = Math.max(stripRect.left, Math.min(stripRect.right, clientX));
+    const pointerInContent = clampedX - stripRect.left + strip.scrollLeft;
+
+    let insertIdx = buttons.length;
+    for (let i = 0; i < buttons.length; i++) {
+      const btn = buttons[i];
+      const mid = btn.offsetLeft + btn.offsetWidth / 2;
+      if (pointerInContent < mid) {
+        insertIdx = i;
+        break;
+      }
+    }
+    const draggedIdx = buttons.findIndex((b) => b.dataset.profileChipId === draggedId);
+    if (draggedIdx < 0 || insertIdx === draggedIdx || insertIdx === draggedIdx + 1) {
+      return { insertIdx, marker: null };
+    }
+    let markerLeft: number;
+    if (insertIdx === 0) {
+      markerLeft = buttons[0].getBoundingClientRect().left - 2;
+    } else if (insertIdx >= buttons.length) {
+      markerLeft = buttons[buttons.length - 1].getBoundingClientRect().right + 1;
+    } else {
+      const prevRect = buttons[insertIdx - 1].getBoundingClientRect();
+      const nextRect = buttons[insertIdx].getBoundingClientRect();
+      markerLeft = (prevRect.right + nextRect.left) / 2 - 1;
+    }
+    return {
+      insertIdx,
+      marker: {
+        left: markerLeft,
+        top: stripRect.top + 3,
+        height: Math.max(16, stripRect.height - 6),
+      },
+    };
+  }, []);
+
+  const commitReorder = useCallback(
+    (fromId: string, insertIdx: number) => {
+      const currentIds = quickProfiles.map((p) => p.id);
+      const fromIdx = currentIds.indexOf(fromId);
+      if (fromIdx < 0) return;
+      const targetIdx = insertIdx > fromIdx ? insertIdx - 1 : insertIdx;
+      if (targetIdx === fromIdx) return;
+      const next = [...currentIds];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(targetIdx, 0, moved);
+      onReorderQuickProfiles(hid.output, next);
+      const movedProf = profiles.find((p) => p.id === fromId);
+      const label = movedProf ? profileDisplayName(t, movedProf) : fromId;
+      setLiveAnnouncement(`${label} · ${t("sound.profileReordered")} ${targetIdx + 1}`);
+    },
+    [quickProfiles, onReorderQuickProfiles, hid.output, profiles, t]
+  );
+
+  const handleChipKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, profId: string) => {
+    if (!e.altKey || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+    e.preventDefault();
+    const ids = quickProfiles.map((p) => p.id);
+    const idx = ids.indexOf(profId);
+    if (idx < 0) return;
+    const nextIdx = e.key === "ArrowLeft" ? idx - 1 : idx + 1;
+    if (nextIdx < 0 || nextIdx >= ids.length) return;
+    const next = [...ids];
+    const [moved] = next.splice(idx, 1);
+    next.splice(nextIdx, 0, moved);
+    onReorderQuickProfiles(hid.output, next);
+    const movedProf = profiles.find((p) => p.id === profId);
+    const label = movedProf ? profileDisplayName(t, movedProf) : profId;
+    setLiveAnnouncement(`${label} · ${t("sound.profileReordered")} ${nextIdx + 1}`);
+  };
+
+  const startRename = (prof: SoundProfile) => {
+    setSavingProfile(false);
+    setConfirmDeleteActive(false);
+    setRenamingProfileId(prof.id);
+    setRenameDraft(profileDisplayName(t, prof));
+  };
+
+  const submitRename = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = renameDraft.trim();
+    if (!trimmed || !renamingProfileId) return;
+    onRenameProfile(renamingProfileId, trimmed);
+    setRenamingProfileId(null);
+    setRenameDraft("");
+  };
 
   const liveBands = EQ_BAND_LABELS.map((_, idx) => getVal(`eq_band_${idx}`, eq.bands[idx] ?? 0));
   const subtitleText = `${
@@ -374,16 +509,31 @@ export function SoundView({
   const preampVal = getVal("eq_preamp", eq.preamp);
 
   return (
-    <section aria-labelledby="sound-heading" className="@container flex flex-col gap-3.5">
+    <section aria-labelledby="sound-heading" className="flex flex-col gap-3.5 min-w-0">
+      <div aria-live="polite" className="sr-only">
+        {liveAnnouncement}
+      </div>
+      {dropMarkerStyle && (
+        <div
+          aria-hidden="true"
+          className="g6-chip-drop-marker"
+          style={{
+            left: `${dropMarkerStyle.left}px`,
+            top: `${dropMarkerStyle.top}px`,
+            height: `${dropMarkerStyle.height}px`,
+          }}
+        />
+      )}
+
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
           <h1 id="sound-heading" className="text-[1.25rem] font-semibold text-ink leading-[1.2] m-0">
             {t("sound.title")}
           </h1>
           <p className="text-[0.75rem] text-ink-muted mt-1 mb-0 truncate">{subtitleText}</p>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => onOpenCatalog("curated")}
@@ -442,30 +592,83 @@ export function SoundView({
       )}
 
       {/* Profiles & Scout Mode toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+      <div className="flex items-center justify-between gap-2 min-w-0">
+        <div className="flex items-center gap-1 min-w-0 flex-1">
           <div
+            ref={chipStripRef}
             role="group"
             aria-label={t("sound.profiles")}
-            className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+            title={t("sound.profileDragHint")}
+            className="g6-scroll inline-flex items-center p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5 min-w-0 max-w-full overflow-x-auto"
           >
             {quickProfiles.map((prof) => {
               const active = activeProfileId === prof.id;
+              const isDragging = draggingChipId === prof.id;
               return (
                 <button
                   key={prof.id}
                   type="button"
+                  data-profile-chip-id={prof.id}
                   disabled={hidUnavailable}
                   aria-pressed={active}
+                  onPointerDown={(e) => {
+                    if (e.button !== 0 || hidUnavailable) return;
+                    dragChipRef.current = {
+                      id: prof.id,
+                      pointerId: e.pointerId,
+                      startX: e.clientX,
+                      dragging: false,
+                      dropIndex: null,
+                    };
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  }}
+                  onPointerMove={(e) => {
+                    const st = dragChipRef.current;
+                    if (!st || st.pointerId !== e.pointerId || st.id !== prof.id) return;
+                    if (!st.dragging && Math.abs(e.clientX - st.startX) >= 5) {
+                      st.dragging = true;
+                      setDraggingChipId(prof.id);
+                      document.documentElement.classList.add("g6-dragging-cursor");
+                    }
+                    if (!st.dragging) return;
+                    const slot = computeDropSlot(e.clientX, prof.id);
+                    if (slot) {
+                      st.dropIndex = slot.insertIdx;
+                      setDropMarkerStyle(slot.marker);
+                    }
+                  }}
+                  onPointerUp={(e) => {
+                    const st = dragChipRef.current;
+                    if (!st || st.pointerId !== e.pointerId) return;
+                    if (st.dragging) {
+                      suppressClickIdRef.current = prof.id;
+                      if (st.dropIndex !== null) {
+                        commitReorder(st.id, st.dropIndex);
+                      }
+                    }
+                    endChipDrag();
+                  }}
+                  onPointerCancel={() => {
+                    if (dragChipRef.current) endChipDrag();
+                  }}
+                  onLostPointerCapture={() => {
+                    if (dragChipRef.current) endChipDrag();
+                  }}
+                  onDoubleClick={() => startRename(prof)}
+                  onKeyDown={(e) => handleChipKeyDown(e, prof.id)}
                   onClick={() => {
+                    if (suppressClickIdRef.current === prof.id) {
+                      suppressClickIdRef.current = null;
+                      return;
+                    }
                     clearAllDrafts();
                     onApplyProfile(prof.id);
                   }}
-                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
+                  className={`min-h-7 px-2 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
                     active
                       ? "bg-ink text-panel"
                       : "bg-transparent text-ink-muted hover:text-ink"
-                  }`}
+                  } ${isDragging ? "opacity-55 scale-[0.98]" : ""}`}
                 >
                   {profileDisplayName(t, prof)}
                 </button>
@@ -473,71 +676,147 @@ export function SoundView({
             })}
           </div>
 
-          {activeProfile && !activeProfile.builtin && (
-            <button
-              type="button"
-              aria-label={t("sound.profileDelete")}
-              title={t("sound.profileDelete")}
-              onClick={() => onDeleteProfile(activeProfile.id)}
-              className="w-7 h-7 inline-flex items-center justify-center rounded-md border border-hairline bg-panel text-ink-muted hover:text-[var(--status-error)] hover:bg-selection cursor-pointer shrink-0 pressable"
-            >
-              <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-            </button>
-          )}
-
-          {savingProfile ? (
+          {activeProfile && renamingProfileId === activeProfile.id ? (
             <form
-              onSubmit={submitSaveProfile}
+              onSubmit={submitRename}
               onKeyDown={(e) => {
                 if (e.key === "Escape") {
                   e.preventDefault();
                   e.stopPropagation();
-                  setSavingProfile(false);
-                  setProfileName("");
+                  setRenamingProfileId(null);
+                  setRenameDraft("");
                 }
               }}
-              className="inline-flex items-center gap-1.5"
+              className="inline-flex items-center gap-1 shrink-0"
             >
               <input
                 type="text"
-                value={profileName}
-                onChange={(e) => setProfileName(e.target.value)}
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
                 placeholder={t("sound.profileNamePlaceholder")}
-                aria-label={t("sound.profileNamePlaceholder")}
+                aria-label={t("sound.profileRename")}
                 autoFocus
-                className="w-36 min-h-7 px-2 rounded-md border border-control bg-panel text-[0.75rem] text-ink placeholder:text-ink-muted"
+                className="w-32 min-h-7 px-2 rounded-md border border-control bg-panel text-[0.75rem] text-ink"
               />
               <button
                 type="submit"
-                disabled={!profileName.trim()}
-                className="min-h-7 px-2.5 rounded-md bg-ink text-panel text-[0.6875rem] font-medium cursor-pointer disabled:opacity-45 pressable"
+                disabled={!renameDraft.trim()}
+                className="min-h-7 px-2 rounded-md bg-ink text-panel text-[0.6875rem] font-medium cursor-pointer disabled:opacity-45 pressable"
               >
-                {t("sound.profileConfirmSave")}
+                {t("sound.profileRenameConfirm")}
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  setSavingProfile(false);
-                  setProfileName("");
+                  setRenamingProfileId(null);
+                  setRenameDraft("");
                 }}
                 className="min-h-7 px-2 rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink text-[0.6875rem] font-medium cursor-pointer pressable"
               >
                 {t("sound.profileCancel")}
               </button>
             </form>
+          ) : activeProfile && confirmDeleteActive ? (
+            <div className="inline-flex items-center gap-1 shrink-0">
+              <span className="text-[0.6875rem] text-ink-muted">{t("sound.profileConfirmDelete")}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteActive(false);
+                  onDeleteProfile(activeProfile.id);
+                }}
+                className="min-h-7 px-2 rounded-md bg-[var(--status-error)] text-white text-[0.6875rem] font-medium cursor-pointer pressable"
+              >
+                {t("sound.profileConfirmDeleteYes")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteActive(false)}
+                className="min-h-7 px-2 rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink text-[0.6875rem] font-medium cursor-pointer pressable"
+              >
+                {t("sound.profileCancel")}
+              </button>
+            </div>
           ) : (
-            <button
-              type="button"
-              onClick={() => setSavingProfile(true)}
-              className="inline-flex items-center gap-1 min-h-7 px-2.5 py-1 rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink hover:bg-selection text-[0.6875rem] font-medium cursor-pointer shrink-0 pressable"
-            >
-              <Plus className="w-3 h-3 shrink-0" />
-              <span>{t("sound.profileSave")}</span>
-            </button>
+            <>
+              {activeProfile && (
+                <>
+                  <button
+                    type="button"
+                    aria-label={t("sound.profileRename")}
+                    title={t("sound.profileRename")}
+                    onClick={() => startRename(activeProfile)}
+                    className="w-7 h-7 inline-flex items-center justify-center rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink hover:bg-selection cursor-pointer shrink-0 pressable"
+                  >
+                    <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t("sound.profileDelete")}
+                    title={t("sound.profileDelete")}
+                    onClick={() => setConfirmDeleteActive(true)}
+                    className="w-7 h-7 inline-flex items-center justify-center rounded-md border border-hairline bg-panel text-ink-muted hover:text-[var(--status-error)] hover:bg-selection cursor-pointer shrink-0 pressable"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  </button>
+                </>
+              )}
+
+              {savingProfile ? (
+                <form
+                  onSubmit={submitSaveProfile}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setSavingProfile(false);
+                      setProfileName("");
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <input
+                    type="text"
+                    value={profileName}
+                    onChange={(e) => setProfileName(e.target.value)}
+                    placeholder={t("sound.profileNamePlaceholder")}
+                    aria-label={t("sound.profileNamePlaceholder")}
+                    autoFocus
+                    className="w-32 min-h-7 px-2 rounded-md border border-control bg-panel text-[0.75rem] text-ink placeholder:text-ink-muted"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!profileName.trim()}
+                    className="min-h-7 px-2.5 rounded-md bg-ink text-panel text-[0.6875rem] font-medium cursor-pointer disabled:opacity-45 pressable"
+                  >
+                    {t("sound.profileConfirmSave")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSavingProfile(false);
+                      setProfileName("");
+                    }}
+                    className="min-h-7 px-2 rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink text-[0.6875rem] font-medium cursor-pointer pressable"
+                  >
+                    {t("sound.profileCancel")}
+                  </button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setSavingProfile(true)}
+                  className="inline-flex items-center gap-1 min-h-7 px-2.5 py-1 rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink hover:bg-selection text-[0.6875rem] font-medium cursor-pointer shrink-0 pressable"
+                >
+                  <Plus className="w-3 h-3 shrink-0" />
+                  <span>{t("sound.profileSave")}</span>
+                </button>
+              )}
+            </>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
           <div
             role="group"
             aria-label={t("sound.abLabel")}
@@ -603,7 +882,7 @@ export function SoundView({
       {/* Simultaneous SBX + EQ Grid (PEQ stays crisp over Direct Mode) */}
       <div
         data-bypassed={directBypass ? "true" : "false"}
-        className="grid grid-cols-1 @[42rem]:grid-cols-2 gap-3"
+        className="grid grid-cols-2 gap-3 min-w-0"
       >
         {/* Card 1: SBX Acoustic Engine */}
         <div
@@ -800,7 +1079,7 @@ export function SoundView({
               />
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
               <div
                 role="group"
                 aria-label={t("sound.eqModeLabel")}
@@ -826,7 +1105,7 @@ export function SoundView({
                 })}
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
                   disabled={
@@ -839,7 +1118,7 @@ export function SoundView({
                     if (eqMode === "peq") onAutoSoftwarePeqPreamp();
                     else onAutoPreamp();
                   }}
-                  className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
+                  className="inline-flex items-center gap-1 min-h-6 px-1.5 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 whitespace-nowrap pressable"
                 >
                   <Sparkles className="w-3 h-3 shrink-0" />
                   <span>{t("sound.eqAutoPreamp")}</span>
@@ -856,7 +1135,7 @@ export function SoundView({
                     if (eqMode === "peq") onResetSoftwarePeqFlat();
                     else onResetEqFlat();
                   }}
-                  className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
+                  className="inline-flex items-center gap-1 min-h-6 px-1.5 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 whitespace-nowrap pressable"
                 >
                   <RotateCcw className="w-3 h-3 shrink-0" />
                   <span>{t("sound.eqReset")}</span>
