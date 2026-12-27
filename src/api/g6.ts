@@ -33,6 +33,8 @@ import {
   clampPeqBand,
   computeAutoPreampDb,
   computePeqAutoPreampDb,
+  flatPeqPreset,
+  geq10ToPeq,
   padPeqBands,
   parseAutoEqTxtClient,
 } from "../lib/eqMath";
@@ -583,10 +585,19 @@ export class MockG6Backend {
         balance: 0,
         notificationsEnabled: true,
         speakerConnection: opticalParam ? "optical" : "line_out",
+        restoreDirectOnHeadphones: false,
         softwareDsp: {
           enabled: apoConnected,
           peqEnabled: true,
           peq: defaultPeq,
+          headphonesPeq: {
+            enabled: true,
+            peq: structuredClone(defaultPeq),
+          },
+          speakersPeq: {
+            enabled: false,
+            peq: flatPeqPreset(),
+          },
           crossfeed: "off",
           opticalVolumeEnabled: optVolParam,
           opticalVolumeDb: optVolParam ? -14 : 0,
@@ -661,11 +672,39 @@ export class MockG6Backend {
   private reconcileSoftwareDspStatus(): void {
     const opticalActive = this.isOpticalActive();
     const dsp = this.state.outputMemory.softwareDsp;
+    this.syncActivePeqMirror(this.state.hid.output);
     this.state.softwareDspStatus.opticalVolumeActive =
       this.state.softwareDspStatus.apoConnected &&
       dsp.enabled &&
       dsp.opticalVolumeEnabled &&
       opticalActive;
+  }
+
+  private getPeqSlot(output: OutputTarget) {
+    const dsp = this.state.outputMemory.softwareDsp;
+    if (output === "headphones") {
+      if (!dsp.headphonesPeq) {
+        dsp.headphonesPeq = {
+          enabled: dsp.peqEnabled,
+          peq: padPeqBands(structuredClone(dsp.peq)),
+        };
+      }
+      return dsp.headphonesPeq;
+    }
+    if (!dsp.speakersPeq) {
+      dsp.speakersPeq = {
+        enabled: false,
+        peq: flatPeqPreset(),
+      };
+    }
+    return dsp.speakersPeq;
+  }
+
+  private syncActivePeqMirror(output: OutputTarget): void {
+    const dsp = this.state.outputMemory.softwareDsp;
+    const slot = this.getPeqSlot(output);
+    dsp.peqEnabled = slot.enabled;
+    dsp.peq = structuredClone(slot.peq);
   }
 
   private emit(): AppStateSnapshot {
@@ -764,8 +803,26 @@ export class MockG6Backend {
           eq: structuredClone(this.state.hid.dsp.eq),
         };
       }
+      const targetOptical =
+        target === "speakers" &&
+        (this.state.outputMemory.speakerConnection === "optical" ||
+          this.state.hid.spdifMode === "direct");
+      if (targetOptical && this.state.hid.directMode) {
+        this.state.hid.directMode = false;
+        if (prev === "headphones") {
+          this.state.outputMemory.restoreDirectOnHeadphones = true;
+        }
+      }
       const restored = this.state.outputMemory[target];
       this.state.hid.output = target;
+      if (
+        target === "headphones" &&
+        this.state.outputMemory.restoreDirectOnHeadphones &&
+        !this.state.hid.directMode
+      ) {
+        this.state.outputMemory.restoreDirectOnHeadphones = false;
+        this.state.hid.directMode = true;
+      }
       this.state.audio.volume = restored.volume;
       this.state.audio.muted = restored.muted;
       const nextProfId =
@@ -799,10 +856,19 @@ export class MockG6Backend {
   }
 
   async setDirectMode(enabled: boolean): Promise<AppStateSnapshot> {
+    if (enabled && this.isOpticalActive()) {
+      throw {
+        code: "ERR_DIRECT_OPTICAL_CONFLICT",
+        message: "Direct Mode is unavailable on Optical S/PDIF speakers",
+      } satisfies CommandError;
+    }
     this.state.hid.connection = "reconnecting";
     this.emit();
     await new Promise((r) => setTimeout(r, 120));
     this.state.hid.directMode = enabled;
+    if (!enabled && this.state.hid.output === "headphones") {
+      this.state.outputMemory.restoreDirectOnHeadphones = false;
+    }
     this.reconcileAudio();
     this.state.hid.connection = "connected";
     return this.emit();
@@ -850,6 +916,13 @@ export class MockG6Backend {
     this.state.outputMemory.speakerConnection = connection;
     if (connection === "line_out" && this.state.hid.spdifMode === "direct") {
       this.state.hid.spdifMode = "off";
+    }
+    if (
+      connection === "optical" &&
+      this.state.hid.output === "speakers" &&
+      this.state.hid.directMode
+    ) {
+      this.state.hid.directMode = false;
     }
     this.reconcileAudio();
     this.reconcileSoftwareDspStatus();
@@ -1047,11 +1120,25 @@ export class MockG6Backend {
       sbx: structuredClone(prof.sbx),
       eq: structuredClone(prof.eq),
     };
-    if (prof.parametricEq) {
-      this.state.outputMemory.softwareDsp.peq = padPeqBands(
-        structuredClone(prof.parametricEq)
-      );
+    const output = this.state.hid.output;
+    const hwBypassed =
+      this.state.hid.directMode ||
+      (output === "speakers" && this.state.hid.spdifMode === "direct");
+    const slot = this.getPeqSlot(output);
+    if (hwBypassed) {
+      if (prof.parametricEq) {
+        slot.peq = padPeqBands(structuredClone(prof.parametricEq));
+        slot.enabled = true;
+      } else {
+        slot.peq = geq10ToPeq(prof.eq);
+        slot.enabled = prof.eq.enabled;
+      }
+    } else if (prof.parametricEq) {
+      slot.peq = padPeqBands(structuredClone(prof.parametricEq));
+    } else {
+      slot.enabled = false;
     }
+    this.syncActivePeqMirror(output);
     return this.emit();
   }
 
@@ -1494,36 +1581,47 @@ export class MockG6Backend {
   }
 
   async setSoftwarePeqEnabled(enabled: boolean): Promise<AppStateSnapshot> {
-    this.state.outputMemory.softwareDsp.peqEnabled = enabled;
+    const output = this.state.hid.output;
+    this.getPeqSlot(output).enabled = enabled;
+    this.syncActivePeqMirror(output);
     return this.emit();
   }
 
   async setSoftwarePeqPreamp(db: number): Promise<AppStateSnapshot> {
     const clean = Number.isFinite(db) ? Math.round(Math.max(-12, Math.min(12, db)) * 10) / 10 : 0;
-    this.state.outputMemory.softwareDsp.peq.preamp = clean === 0 ? 0 : clean;
+    const output = this.state.hid.output;
+    this.getPeqSlot(output).peq.preamp = clean === 0 ? 0 : clean;
+    this.syncActivePeqMirror(output);
     return this.emit();
   }
 
   async setSoftwarePeqBand(bandIndex: number, band: PeqBand): Promise<AppStateSnapshot> {
     if (bandIndex >= 0 && bandIndex < 10) {
-      this.state.outputMemory.softwareDsp.peq = padPeqBands(this.state.outputMemory.softwareDsp.peq);
-      this.state.outputMemory.softwareDsp.peq.bands[bandIndex] = clampPeqBand(band);
+      const output = this.state.hid.output;
+      const slot = this.getPeqSlot(output);
+      slot.peq = padPeqBands(slot.peq);
+      slot.peq.bands[bandIndex] = clampPeqBand(band);
+      this.syncActivePeqMirror(output);
     }
     return this.emit();
   }
 
   async resetSoftwarePeqFlat(): Promise<AppStateSnapshot> {
-    const peq = padPeqBands(this.state.outputMemory.softwareDsp.peq);
+    const output = this.state.hid.output;
+    const slot = this.getPeqSlot(output);
+    const peq = padPeqBands(slot.peq);
     peq.preamp = 0;
     peq.bands = peq.bands.map((b) => ({ ...b, gainDb: 0 }));
-    this.state.outputMemory.softwareDsp.peq = peq;
+    slot.peq = peq;
+    this.syncActivePeqMirror(output);
     return this.emit();
   }
 
   async autoSoftwarePeqPreamp(): Promise<AppStateSnapshot> {
-    this.state.outputMemory.softwareDsp.peq.preamp = computePeqAutoPreampDb(
-      this.state.outputMemory.softwareDsp.peq
-    );
+    const output = this.state.hid.output;
+    const slot = this.getPeqSlot(output);
+    slot.peq.preamp = computePeqAutoPreampDb(slot.peq);
+    this.syncActivePeqMirror(output);
     return this.emit();
   }
 
@@ -1535,7 +1633,72 @@ export class MockG6Backend {
         message: "Selected profile does not contain parametric EQ data",
       } satisfies CommandError;
     }
-    this.state.outputMemory.softwareDsp.peq = padPeqBands(structuredClone(prof.parametricEq));
+    const output = this.state.hid.output;
+    this.getPeqSlot(output).peq = padPeqBands(structuredClone(prof.parametricEq));
+    this.syncActivePeqMirror(output);
+    return this.emit();
+  }
+
+  async resetAllToDefaults(): Promise<AppStateSnapshot> {
+    this.deletedBuiltinIds.clear();
+    this.perOutputDspMemory = {};
+    this.state.deletedBuiltinCount = 0;
+    this.state.profiles = structuredClone(DEFAULT_BUILTIN_PROFILES);
+    this.state.activeProfileId = null;
+    this.state.headphonesProfileId = "music";
+    this.state.speakersProfileId = "music";
+    this.state.headphonesQuickIds = [...DEFAULT_HEADPHONES_QUICK_IDS];
+    this.state.speakersQuickIds = [...DEFAULT_SPEAKERS_QUICK_IDS];
+    this.state.hid.directMode = false;
+    this.state.hid.spdifMode = "off";
+    this.state.hid.dacFilter = "fast_min";
+    this.state.hid.decoderMode = "normal";
+    this.state.hid.sbxActive = false;
+    this.state.hid.scoutActive = false;
+    this.state.hid.dsp = {
+      sbx: structuredClone(FLAT_SBX),
+      eq: { enabled: false, preamp: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    };
+    this.state.audio.balance = 0;
+    const defaultPeq = padPeqBands(structuredClone(HD560S_ENTRY.parametricEq));
+    this.state.outputMemory = {
+      headphones: { volume: 30, muted: false },
+      speakers: { volume: 40, muted: false },
+      destroyOnClose: true,
+      balance: 0,
+      notificationsEnabled: true,
+      speakerConnection: "line_out",
+      restoreDirectOnHeadphones: false,
+      softwareDsp: {
+        enabled: false,
+        peqEnabled: true,
+        peq: defaultPeq,
+        headphonesPeq: {
+          enabled: true,
+          peq: structuredClone(defaultPeq),
+        },
+        speakersPeq: {
+          enabled: false,
+          peq: flatPeqPreset(),
+        },
+        crossfeed: "off",
+        opticalVolumeEnabled: false,
+        opticalVolumeDb: 0,
+        opticalVolumeMuted: false,
+      },
+    };
+    this.state.autoprofiles = {
+      enabled: true,
+      rules: [],
+      hotkeys: {
+        toggleOutput: "Ctrl+Alt+O",
+        toggleDirect: "Ctrl+Alt+D",
+        toggleMicMute: "Ctrl+Alt+M",
+      },
+    };
+    this.state.hotkeyErrors = [];
+    this.reconcileAudio();
+    this.reconcileSoftwareDspStatus();
     return this.emit();
   }
 
@@ -1914,6 +2077,11 @@ export const g6Api = {
     return isTauriRuntime()
       ? invoke("set_optical_volume_level", { db, muted: muted ?? null })
       : mockBackend.setOpticalVolumeLevel(db, muted);
+  },
+  async resetAllToDefaults(): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("reset_all_to_defaults")
+      : mockBackend.resetAllToDefaults();
   },
   async subscribe(onChange: (snap: AppStateSnapshot) => void): Promise<() => void> {
     if (isTauriRuntime()) {

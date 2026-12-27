@@ -269,6 +269,11 @@ export function App() {
   const [catalogOpen, setCatalogOpen] = useState<boolean>(initialCatalog.open);
   const [catalogTab, setCatalogTab] = useState<CatalogTab>(initialCatalog.tab);
   const [eqMode, setEqMode] = useState<EqViewMode>(readInitialEqMode);
+  const explicitEqModeParam = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    return new URLSearchParams(window.location.search).has("peq");
+  }, []);
+  const prevHwBypassedRef = useRef<boolean | null>(null);
   const [autoeqCatalog, setAutoeqCatalog] = useState<AutoEqEntry[]>([]);
   const [abSlots, setAbSlots] = useState<
     Record<OutputTarget, { slot: "a" | "b"; a: DspAbSlot | null; b: DspAbSlot | null }>
@@ -438,6 +443,33 @@ export function App() {
       setBusy(false);
     }
   }, []);
+
+  // Auto-switch EQ tab to PEQ when entering Direct Mode / S/PDIF Direct while APO is ready.
+  useEffect(() => {
+    const hwBypassed =
+      state.hid.directMode ||
+      (state.hid.output === "speakers" && state.hid.spdifMode === "direct");
+    const apoReady =
+      state.softwareDspStatus.apoConnected && state.outputMemory.softwareDsp.enabled;
+    const prev = prevHwBypassedRef.current;
+    prevHwBypassedRef.current = hwBypassed;
+    if (prev === null) {
+      if (hwBypassed && apoReady && !explicitEqModeParam) {
+        setEqMode("peq");
+      }
+      return;
+    }
+    if (!prev && hwBypassed && apoReady) {
+      setEqMode("peq");
+    }
+  }, [
+    state.hid.directMode,
+    state.hid.output,
+    state.hid.spdifMode,
+    state.softwareDspStatus.apoConnected,
+    state.outputMemory.softwareDsp.enabled,
+    explicitEqModeParam,
+  ]);
 
   const handleSetOutput = useCallback(
     (target: OutputTarget) => void runAction(() => g6Api.setOutput(target)),
@@ -663,6 +695,35 @@ export function App() {
       return null;
     }
   }, []);
+
+  const handleResetAllDefaults = useCallback(async (): Promise<boolean> => {
+    setBusy(true);
+    try {
+      const next = await g6Api.resetAllToDefaults();
+      setState(next);
+      setTheme("system");
+      updateZoom(1.0, false);
+      setSidebarWidth(SIDEBAR_DEFAULT);
+      try {
+        localStorage.removeItem(SIDEBAR_STORAGE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      setEqMode("hardware");
+      setAbSlots({
+        headphones: { slot: "a", a: null, b: null },
+        speakers: { slot: "a", a: null, b: null },
+      });
+      setBannerDismissed(false);
+      setErrorToast(null);
+      return true;
+    } catch (err) {
+      setErrorToast(normalizeCommandError(err));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }, [setTheme, updateZoom]);
 
   const handleRefresh = useCallback(() => {
     setBannerDismissed(false);
@@ -1041,11 +1102,15 @@ export function App() {
         run: () =>
           handleSetOutput(state.hid.output === "headphones" ? "speakers" : "headphones"),
       },
-      {
-        id: "act-direct",
-        label: t("palette.toggleDirect"),
-        run: () => handleSetDirectMode(!state.hid.directMode),
-      },
+      ...(!(opticalActive && !state.hid.directMode)
+        ? [
+            {
+              id: "act-direct",
+              label: t("palette.toggleDirect"),
+              run: () => handleSetDirectMode(!state.hid.directMode),
+            },
+          ]
+        : []),
       ...(state.hid.connection === "connected" && !state.hid.directMode
         ? [
             {
@@ -1311,6 +1376,8 @@ export function App() {
                   onOpenLogs={handleOpenLogs}
                   onCopyReport={handleCopyReport}
                   onExportLogs={handleExportLogs}
+                  busy={busy}
+                  onResetAll={handleResetAllDefaults}
                 />
               )}
             </div>

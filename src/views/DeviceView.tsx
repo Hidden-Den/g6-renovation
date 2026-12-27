@@ -121,9 +121,20 @@ export function DeviceView({
 
       {/* Hardware Controls: Dolby Decoder & X-Logo Lighting */}
       <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
-        <div className="flex items-center justify-between gap-4 py-3 border-b border-subtle">
+        <div
+          className={`flex items-center justify-between gap-4 py-3 border-b border-subtle transition-opacity duration-150 ${
+            hid.directMode ? "opacity-55" : ""
+          }`}
+        >
           <div className="min-w-0 flex-1">
-            <div className="text-[0.8125rem] font-medium text-ink">{t("device.decoder")}</div>
+            <div className="flex items-center gap-2">
+              <span className="text-[0.8125rem] font-medium text-ink">{t("device.decoder")}</span>
+              {hid.directMode && (
+                <span className="px-1.5 py-0.5 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
+                  {t("device.decoderDirectBypass")}
+                </span>
+              )}
+            </div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">{t("device.decoderDesc")}</div>
           </div>
           <div
@@ -137,7 +148,7 @@ export function DeviceView({
                 <button
                   key={m.id}
                   type="button"
-                  disabled={hidUnavailable}
+                  disabled={hidUnavailable || hid.directMode}
                   aria-pressed={active}
                   onClick={() => onSetDecoderMode(m.id)}
                   className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${

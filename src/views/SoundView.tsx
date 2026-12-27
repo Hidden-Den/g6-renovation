@@ -196,7 +196,19 @@ export function SoundView({
   const directBypass = hid.directMode;
   const spdifDirectBypass =
     !directBypass && hid.output === "speakers" && hid.spdifMode === "direct";
+  const opticalActive =
+    hid.output === "speakers" &&
+    (state.outputMemory.speakerConnection === "optical" || hid.spdifMode === "direct");
   const scoutConflict = hid.scoutActive && !directBypass;
+  const apoReady = softwareDspStatus.apoConnected && softwareDsp.enabled;
+  const hwEqLive =
+    hid.connection === "connected" &&
+    !directBypass &&
+    !spdifDirectBypass &&
+    !scoutConflict &&
+    eq.enabled;
+  const peqLive = apoReady && softwareDsp.peqEnabled;
+  const peqDisabled = busy || !apoReady;
 
   // Optimistic local slider values + 35ms per-key throttle for 60fps dragging
   const [drafts, setDrafts] = useState<Record<string, number>>({});
@@ -591,7 +603,7 @@ export function SoundView({
           <div className="min-w-0">
             <div className="font-medium text-ink">{t("sound.directActive")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
-              {t("sound.directProfileNote")}
+              {apoReady ? t("sound.directApoNote") : t("sound.directProfileNote")}
             </div>
           </div>
         </div>
@@ -914,7 +926,7 @@ export function SoundView({
         {/* Card 1: SBX Acoustic Engine */}
         <div
           className={`bg-paper border border-hairline rounded-[10px] p-3.5 flex flex-col gap-3 min-w-0 transition-opacity duration-150 ${
-            directBypass ? "opacity-45" : ""
+            directBypass ? "opacity-50" : ""
           }`}
         >
           <div className="flex items-center justify-between gap-2 pb-1 border-b border-subtle">
@@ -934,7 +946,7 @@ export function SoundView({
 
           <div
             className={`flex flex-col gap-2.5 transition-opacity duration-150 ${
-              !hid.sbxActive ? "opacity-55" : ""
+              !directBypass && !hid.sbxActive ? "opacity-60" : ""
             }`}
           >
             {sbxRows.map((row) => {
@@ -947,7 +959,7 @@ export function SoundView({
                 <div
                   key={row.effect}
                   data-scout-suspended={row.scoutSuspended ? "true" : "false"}
-                  className={`flex flex-col gap-1 ${row.scoutSuspended ? "opacity-45" : ""}`}
+                  className={`flex flex-col gap-1 ${!directBypass && row.scoutSuspended ? "opacity-50" : ""}`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
@@ -990,7 +1002,7 @@ export function SoundView({
                     onPointerCancel={() => commitSlider(sliderKey)}
                     onBlur={() => commitSlider(sliderKey)}
                     style={{ "--slider-pct": `${row.enabled ? val : 0}%` } as React.CSSProperties}
-                    className={`g6-slider ${!row.enabled ? "opacity-60" : ""}`}
+                    className={`g6-slider ${!directBypass && !row.enabled ? "opacity-75" : ""}`}
                   />
 
                   {/* Bass Crossover sub-control */}
@@ -1081,7 +1093,17 @@ export function SoundView({
                 >
                   {t("sound.eqTitle")}
                 </label>
-                {eqMode === "hardware" && scoutConflict ? (
+                {eqMode === "hardware" && (directBypass || spdifDirectBypass) ? (
+                  <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
+                    {t("sound.eqBypassedBadge")}
+                  </span>
+                ) : eqMode === "peq" && !apoReady ? (
+                  <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
+                    {softwareDspStatus.apoConnected
+                      ? t("sound.peqApoPaused")
+                      : t("sound.peqApoDisconnected")}
+                  </span>
+                ) : eqMode === "hardware" && scoutConflict ? (
                   <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
                     {t("sound.scoutPaused")}
                   </span>
@@ -1100,7 +1122,7 @@ export function SoundView({
                 disabled={
                   eqMode === "hardware"
                     ? hidUnavailable || directBypass || scoutConflict
-                    : busy
+                    : peqDisabled
                 }
                 onChange={eqMode === "peq" ? onSetSoftwarePeqEnabled : onSetEqEnabled}
               />
@@ -1114,19 +1136,28 @@ export function SoundView({
               >
                 {(["hardware", "peq"] as const).map((m) => {
                   const active = eqMode === m;
+                  const live = m === "hardware" ? hwEqLive : peqLive;
                   return (
                     <button
                       key={m}
                       type="button"
                       aria-pressed={active}
                       onClick={() => onSetEqMode(m)}
-                      className={`min-h-6 px-2 py-0.5 rounded-[5px] text-[0.6875rem] font-medium whitespace-nowrap cursor-pointer pressable ${
+                      className={`inline-flex items-center gap-1.5 min-h-6 px-2 py-0.5 rounded-[5px] text-[0.6875rem] font-medium whitespace-nowrap cursor-pointer pressable ${
                         active
                           ? "bg-ink text-panel"
                           : "bg-transparent text-ink-muted hover:text-ink"
                       }`}
                     >
-                      {m === "hardware" ? t("sound.eqMode.hardware") : t("sound.eqMode.peq")}
+                      <span
+                        aria-hidden="true"
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          live ? "bg-[var(--status-success)]" : "bg-transparent"
+                        }`}
+                      />
+                      <span>
+                        {m === "hardware" ? t("sound.eqMode.hardware") : t("sound.eqMode.peq")}
+                      </span>
                     </button>
                   );
                 })}
@@ -1138,7 +1169,7 @@ export function SoundView({
                   disabled={
                     eqMode === "hardware"
                       ? hidUnavailable || directBypass || scoutConflict
-                      : busy
+                      : peqDisabled
                   }
                   onClick={() => {
                     clearAllDrafts();
@@ -1155,7 +1186,7 @@ export function SoundView({
                   disabled={
                     eqMode === "hardware"
                       ? hidUnavailable || directBypass || scoutConflict
-                      : busy
+                      : peqDisabled
                   }
                   onClick={() => {
                     clearAllDrafts();
@@ -1192,18 +1223,27 @@ export function SoundView({
           )}
 
           {eqMode === "peq" ? (
-            <PeqEditor
-              t={t}
-              peq={softwareDsp.peq}
-              enabled={softwareDsp.peqEnabled}
-              disabled={busy}
-              canLoadFromProfile={Boolean(activeProfile?.parametricEq)}
-              onLoadFromProfile={() => {
-                if (activeProfile) onLoadSoftwarePeqFromProfile(activeProfile.id);
-              }}
-              onChangePreamp={onSetSoftwarePeqPreamp}
-              onChangeBand={onSetSoftwarePeqBand}
-            />
+            <div className="flex flex-col gap-2 min-w-0">
+              {!apoReady && (
+                <div className="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-panel text-[0.6875rem] text-ink-muted">
+                  {t("sound.peqApoHint")}
+                </div>
+              )}
+              <div className={!apoReady ? "opacity-45" : ""}>
+                <PeqEditor
+                  t={t}
+                  peq={softwareDsp.peq}
+                  enabled={softwareDsp.peqEnabled}
+                  disabled={peqDisabled}
+                  canLoadFromProfile={Boolean(activeProfile?.parametricEq)}
+                  onLoadFromProfile={() => {
+                    if (activeProfile) onLoadSoftwarePeqFromProfile(activeProfile.id);
+                  }}
+                  onChangePreamp={onSetSoftwarePeqPreamp}
+                  onChangeBand={onSetSoftwarePeqBand}
+                />
+              </div>
+            </div>
           ) : (
             <div
               className={`flex-1 flex flex-col justify-center gap-2 transition-opacity duration-150 ${
@@ -1331,6 +1371,9 @@ export function SoundView({
         settings={softwareDsp}
         status={softwareDspStatus}
         output={hid.output}
+        opticalActive={opticalActive}
+        sampleRate={state.audio.sampleRate}
+        bitsPerSample={state.audio.bitsPerSample}
         directMode={directBypass}
         busy={busy}
         onRefresh={onRefreshApo}

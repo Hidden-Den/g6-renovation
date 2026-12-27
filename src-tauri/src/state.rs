@@ -60,6 +60,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub speaker_connection: SpeakerConnection,
     #[serde(default)]
+    pub restore_direct_on_headphones: bool,
+    #[serde(default)]
     pub software_dsp: SoftwareDspSettings,
 }
 
@@ -79,6 +81,7 @@ impl Default for PersistedState {
             balance: 0,
             notifications_enabled: true,
             speaker_connection: SpeakerConnection::LineOut,
+            restore_direct_on_headphones: false,
             software_dsp: SoftwareDspSettings::default(),
         }
     }

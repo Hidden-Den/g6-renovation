@@ -227,19 +227,24 @@ input[type="range"].g6-slider {
 }
 
 input[type="range"].g6-slider:disabled {
-  opacity: 0.45;
+  opacity: 0.75;
   cursor: not-allowed;
+}
+
+[data-bypassed="true"] input[type="range"].g6-slider:disabled {
+  opacity: 1;
 }
 
 input[type="range"].g6-slider::-webkit-slider-runnable-track {
   height: 0.3125rem;
   border-radius: 999px;
+  --slider-rail: color-mix(in srgb, var(--border-control) 40%, var(--bg-selection));
   background: linear-gradient(
     to right,
     var(--ink) 0%,
     var(--ink) var(--slider-pct, 0%),
-    var(--bg-selection) var(--slider-pct, 0%),
-    var(--bg-selection) 100%
+    var(--slider-rail) var(--slider-pct, 0%),
+    var(--slider-rail) 100%
   );
 }
 

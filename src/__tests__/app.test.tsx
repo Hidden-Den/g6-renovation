@@ -425,7 +425,7 @@ describe("QA UI/UX polish regressions", () => {
     render(<App />);
     expect(await screen.findByRole("heading", { level: 1, name: /Настройки|Settings/ })).toBeInTheDocument();
     // Only the Settings reset button is rendered (Titlebar zoom pill hidden on Settings)
-    expect(screen.getAllByRole("button", { name: /Сбросить|Reset/ })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: /^(Сбросить|Reset)$/ })).toHaveLength(1);
     expect(
       within(screen.getByRole("banner")).queryByRole("button", { name: "150%" })
     ).not.toBeInTheDocument();
@@ -1169,7 +1169,9 @@ describe("M6 Advanced Software DSP", () => {
 
     rerender(<SoundView {...makeProps(directState, "peq")} />);
     expect(screen.queryByText(en["sound.doubleEqTitle"])).not.toBeInTheDocument();
-    expect(screen.getByText(en["sound.apoDirectReady"])).toBeInTheDocument();
+    expect(
+      screen.getByText(new RegExp(en["sound.apoDirectReady"]))
+    ).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: en["sound.eqTitle"] })).toBeEnabled();
 
     // Multi-digit Freq typing does not clamp on every keystroke until blur/Enter
@@ -1333,5 +1335,122 @@ describe("M7 Fixed Layout Stability & Full Preset Management", () => {
     fireEvent.change(inactiveRenameInput, { target: { value: "Late Night Movie" } });
     fireEvent.click(screen.getByRole("button", { name: /Готово|Done/ }));
     expect(await screen.findByRole("button", { name: "Late Night Movie" })).toBeInTheDocument();
+  });
+});
+
+describe("M8 Mode Coherence, Optical Direct Guard, Per-Output PEQ & Reset All Defaults", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.history.replaceState({}, "", "/");
+  });
+
+  it("auto-suspends Direct Mode on optical speakers, restores it on headphones, and rejects Direct Mode while optical is active", async () => {
+    const mock = new MockG6Backend();
+    await mock.setDirectMode(true);
+    await mock.setSpeakerConnection("optical");
+
+    const spkOpt = await mock.setOutput("speakers");
+    expect(spkOpt.hid.directMode).toBe(false);
+    expect(spkOpt.outputMemory.restoreDirectOnHeadphones).toBe(true);
+    expect(spkOpt.audio.bitsPerSample).toBe(24);
+    expect(spkOpt.audio.sampleRate).toBe(96000);
+
+    await expect(mock.setDirectMode(true)).rejects.toMatchObject({
+      code: "ERR_DIRECT_OPTICAL_CONFLICT",
+    });
+
+    const hpRestored = await mock.setOutput("headphones");
+    expect(hpRestored.hid.directMode).toBe(true);
+    expect(hpRestored.outputMemory.restoreDirectOnHeadphones).toBe(false);
+  });
+
+  it("isolates software PEQ per output and converts GEQ profiles via Variant A in Direct Mode", async () => {
+    const mock = new MockG6Backend();
+    await mock.setSoftwareDspEnabled(true);
+    await mock.setSoftwarePeqPreamp(-4.0);
+    await mock.setSoftwarePeqEnabled(true);
+
+    const spk = await mock.setOutput("speakers");
+    expect(spk.outputMemory.softwareDsp.peqEnabled).toBe(false);
+    expect(spk.outputMemory.softwareDsp.peq.preamp).toBe(0);
+
+    await mock.setDirectMode(true);
+    const spkMusic = await mock.applyProfile("music");
+    expect(spkMusic.outputMemory.softwareDsp.peqEnabled).toBe(true);
+    expect(spkMusic.outputMemory.softwareDsp.peq.bands).toHaveLength(10);
+    expect(spkMusic.outputMemory.softwareDsp.peq.bands[0].filterType).toBe("PK");
+
+    const hp = await mock.setOutput("headphones");
+    expect(hp.outputMemory.softwareDsp.peqEnabled).toBe(true);
+    expect(hp.outputMemory.softwareDsp.peq.preamp).toBe(-4.0);
+  });
+
+  it("disables Direct Mode in HardwareDock on optical speakers and disables CrystalVoice/Dolby in Direct Mode", async () => {
+    const { HardwareDock } = await import("../components/HardwareDock");
+    const { MixerView } = await import("../views/MixerView");
+    const { DeviceView } = await import("../views/DeviceView");
+    const base = await new MockG6Backend().getState();
+
+    const spkOpt = structuredClone(base);
+    spkOpt.hid.output = "speakers";
+    spkOpt.hid.directMode = false;
+    spkOpt.outputMemory.speakerConnection = "optical";
+    const { unmount: unmountDock } = render(
+      <HardwareDock
+        t={(k) => en[k]}
+        state={spkOpt}
+        busy={false}
+        onSetOutput={() => {}}
+        onSetDirectMode={() => {}}
+        onSetVolume={() => {}}
+        onSetMute={() => {}}
+        onSetOpticalVolume={() => {}}
+      />
+    );
+    expect(screen.getByRole("switch", { name: en["dock.directMode"] })).toBeDisabled();
+    unmountDock();
+
+    const directState = structuredClone(base);
+    directState.hid.directMode = true;
+    const { unmount: unmountMixer } = render(
+      <MixerView
+        t={(k) => en[k]}
+        state={directState}
+        busy={false}
+        onSetBalance={() => {}}
+        onSetInputLevel={() => {}}
+        onToggleMicMute={() => {}}
+        onSetVoiceSwitch={() => {}}
+        onSetNoiseReductionLevel={() => {}}
+        onSetMicBoost={() => {}}
+      />
+    );
+    expect(screen.getByText(en["mixer.voiceDirectBypass"])).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: en["mixer.noiseReduction"] })).toBeDisabled();
+    unmountMixer();
+
+    render(
+      <DeviceView
+        t={(k) => en[k]}
+        state={directState}
+        busy={false}
+        onRefresh={() => {}}
+        onSetDecoderMode={() => {}}
+        onSetLightingEnabled={() => {}}
+        onSetLightingColor={() => {}}
+      />
+    );
+    expect(screen.getByText(en["device.decoderDirectBypass"])).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Full" })).toBeDisabled();
+  });
+
+  it("supports Reset all defaults with inline confirmation in SettingsView", async () => {
+    window.history.replaceState({}, "", "/?tab=settings");
+    render(<App />);
+    const resetBtn = await screen.findByRole("button", { name: /Сбросить всё|Reset all/ });
+    fireEvent.click(resetBtn);
+    expect(screen.getByRole("button", { name: /Отмена|Cancel/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Подтвердить сброс|Confirm reset/ }));
+    expect(await screen.findByText(/Сброшено|Reset complete/)).toBeInTheDocument();
   });
 });

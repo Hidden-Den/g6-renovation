@@ -71,7 +71,7 @@ export function OutputView({
   const opticalConfigured = speakerConnection === "optical" || hid.spdifMode === "direct";
   const opticalActive = hid.output === "speakers" && opticalConfigured;
   const dacFilterDisabled = hidUnavailable || !hid.directMode || opticalActive;
-  const spdifDirectDisabled = hidUnavailable || hid.output !== "speakers";
+  const spdifDirectDisabled = hidUnavailable || hid.output !== "speakers" || hid.directMode;
   const spdifDirectActive = hid.output === "speakers" && hid.spdifMode === "direct";
   const spdifPendingForSpeakers = hid.output !== "speakers" && hid.spdifMode === "direct";
 
@@ -121,6 +121,19 @@ export function OutputView({
       {!audio.endpointFound && (
         <div className="px-3 py-2.5 rounded-[10px] border border-hairline bg-paper text-[0.75rem] text-ink-muted">
           {t("output.endpointMissing")}
+        </div>
+      )}
+
+      {opticalActive && hid.directMode && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 px-3 py-2.5 rounded-[10px] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[0.75rem] text-[var(--status-warn-text)]"
+        >
+          <span
+            aria-hidden="true"
+            className="w-2 h-2 mt-1 rounded-full shrink-0 bg-[var(--status-warn)]"
+          />
+          <span>{t("output.directOpticalWarning")}</span>
         </div>
       )}
 
@@ -300,11 +313,13 @@ export function OutputView({
             <div className="min-w-0 flex-1">
               <div className="text-[0.8125rem] font-medium text-ink">{t("output.spdif")}</div>
               <div className="text-[0.6875rem] text-ink-muted mt-0.5">
-                {spdifPendingForSpeakers
-                  ? t("output.spdifSavedForSpeakers")
-                  : spdifDirectActive
-                    ? t("output.spdifDirectActiveDesc")
-                    : t("output.spdifDesc")}
+                {hid.directMode
+                  ? t("output.spdifDisabledByDirect")
+                  : spdifPendingForSpeakers
+                    ? t("output.spdifSavedForSpeakers")
+                    : spdifDirectActive
+                      ? t("output.spdifDirectActiveDesc")
+                      : t("output.spdifDesc")}
               </div>
             </div>
             <div

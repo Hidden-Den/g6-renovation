@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy, Download, FolderOpen } from "lucide-react";
+import { Check, Copy, Download, FolderOpen, RotateCcw } from "lucide-react";
 import type { I18nKey, Locale } from "../i18n";
 import type { ThemeMode } from "../lib/theme";
 import { ZOOM_MAX, ZOOM_MIN } from "../lib/zoom";
@@ -23,6 +23,8 @@ interface SettingsViewProps {
   onOpenLogs: () => void;
   onCopyReport: () => Promise<boolean>;
   onExportLogs: () => Promise<string | null>;
+  busy: boolean;
+  onResetAll: () => Promise<boolean>;
 }
 
 const THEMES: { id: ThemeMode; labelKey: I18nKey }[] = [
@@ -50,18 +52,34 @@ export function SettingsView({
   onOpenLogs,
   onCopyReport,
   onExportLogs,
+  busy,
+  onResetAll,
 }: SettingsViewProps) {
   const zoomPct = Math.round(zoom * 100);
   const [copyStatus, setCopyStatus] = useState<"idle" | "ok" | "fail">("idle");
   const [exportPath, setExportPath] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetDone, setResetDone] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const resetTimerRef = useRef<number | null>(null);
   const lastCopyMsgRef = useRef<string>("");
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
     };
   }, []);
+
+  const handleConfirmReset = async () => {
+    const ok = await onResetAll();
+    setConfirmReset(false);
+    if (ok) {
+      setResetDone(true);
+      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = window.setTimeout(() => setResetDone(false), 2500);
+    }
+  };
 
   const handleCopy = async () => {
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -375,6 +393,64 @@ export function SettingsView({
             {`${t("settings.exported")}: ${exportPath}`}
           </div>
         )}
+      </div>
+
+      {/* Reset All Defaults */}
+      <div className="bg-paper border border-hairline rounded-[10px] px-4 py-3 flex items-center justify-between gap-4">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[0.8125rem] font-medium text-ink">
+              {t("settings.resetTitle")}
+            </span>
+            {resetDone && (
+              <span
+                role="status"
+                className="text-[0.6875rem] font-medium text-[var(--status-success-text)]"
+              >
+                {t("settings.resetDone")}
+              </span>
+            )}
+          </div>
+          <div className="text-[0.6875rem] text-ink-muted mt-0.5">
+            {t("settings.resetDesc")}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {confirmReset ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleConfirmReset()}
+                className="min-h-8 px-3 py-1 rounded-md bg-[var(--status-error)] text-white text-[0.75rem] font-medium cursor-pointer disabled:opacity-45 pressable shrink-0"
+              >
+                {t("settings.resetConfirm")}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmReset(false)}
+                className="min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink-muted hover:text-ink hover:bg-selection text-[0.75rem] font-medium cursor-pointer disabled:opacity-45 pressable shrink-0"
+              >
+                {t("settings.resetCancel")}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setResetDone(false);
+                setConfirmReset(true);
+              }}
+              className="inline-flex items-center gap-1.5 min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink hover:text-[var(--status-error)] hover:bg-selection text-[0.75rem] font-medium cursor-pointer disabled:opacity-45 pressable shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+              <span>{t("settings.resetAction")}</span>
+            </button>
+          )}
+        </div>
       </div>
     </section>
   );

@@ -190,9 +190,14 @@ export function HardwareDock({
         </button>
       </div>
 
-      <div className="flex items-center justify-between gap-2 min-h-7">
+      <div
+        className={`flex items-center justify-between gap-2 min-h-7 ${
+          opticalActive && !hid.directMode ? "opacity-55" : ""
+        }`}
+      >
         <label
           htmlFor="dock-direct-mode"
+          title={opticalActive && !hid.directMode ? t("dock.directOpticalHint") : undefined}
           className="text-[0.75rem] font-medium text-ink-soft truncate cursor-pointer"
         >
           {t("dock.directMode")}
@@ -202,7 +207,8 @@ export function HardwareDock({
           type="button"
           role="switch"
           aria-checked={hid.directMode}
-          disabled={hidUnavailable}
+          disabled={hidUnavailable || (opticalActive && !hid.directMode)}
+          title={opticalActive && !hid.directMode ? t("dock.directOpticalHint") : undefined}
           onClick={() => onSetDirectMode(!hid.directMode)}
           className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-150 ${
             hid.directMode
