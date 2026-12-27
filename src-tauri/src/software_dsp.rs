@@ -311,7 +311,7 @@ fn format_freq_hz(freq: f32) -> String {
 }
 
 fn clean_zero(val: f32) -> f32 {
-    if val.abs() < 0.005 { 0.0 } else { val }
+    if val.abs() < 0.05 { 0.0 } else { val }
 }
 
 fn format_filter_type(ft: PeqFilterType) -> &'static str {
@@ -480,11 +480,6 @@ pub fn disconnect_apo_with_uac_fallback(
 }
 
 #[cfg(windows)]
-fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-#[cfg(windows)]
 fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -502,26 +497,49 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 #[cfg(windows)]
+fn ps_utf8_b64_expr(s: &str) -> String {
+    let b64 = encode_base64(s.as_bytes());
+    format!("[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))")
+}
+
+#[cfg(windows)]
+fn resolve_powershell_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+#[cfg(windows)]
 fn build_elevated_ps_script(config_path: &str, active_dsp_path: &str, connect: bool) -> String {
-    let cfg = ps_single_quote(config_path);
-    let dsp = ps_single_quote(active_dsp_path);
-    let bak = ps_single_quote(&backup_path_for(Path::new(config_path)).to_string_lossy());
+    let cfg = ps_utf8_b64_expr(config_path);
+    let dsp = ps_utf8_b64_expr(active_dsp_path);
+    let bak = ps_utf8_b64_expr(&backup_path_for(Path::new(config_path)).to_string_lossy());
     if connect {
         format!(
             "$ErrorActionPreference='Stop';$cfg={cfg};$bak={bak};$dsp={dsp};$inc=('Include: '+$dsp);\
 if(-not (Test-Path -LiteralPath $cfg)){{exit 2}};\
 if(-not (Test-Path -LiteralPath $bak)){{Copy-Item -LiteralPath $cfg -Destination $bak -Force}};\
-$raw=[System.IO.File]::ReadAllText($cfg,[System.Text.Encoding]::UTF8);\
+$bytes=[System.IO.File]::ReadAllBytes($cfg);\
+$bom=($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF);\
+$off=if($bom){{3}}else{{0}};\
+$raw=[System.Text.Encoding]::UTF8.GetString($bytes,$off,$bytes.Length-$off);\
 $target=$dsp.TrimEnd('\\');$has=$false;\
 foreach($line in ($raw -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\');if($p.Equals($target,[System.StringComparison]::OrdinalIgnoreCase)){{$has=$true}}}}}};\
-if(-not $has){{$nl=if($raw.Contains(\"`r`n\")){{\"`r`n\"}}else{{\"`n\"}};$pre=if($raw.Length -eq 0 -or $raw.EndsWith(\"`n\")){{''}}else{{$nl}};[System.IO.File]::WriteAllText($cfg,($raw+$pre+$inc+$nl),(New-Object System.Text.UTF8Encoding($false)))}}"
+if(-not $has){{$nl=if($raw.Contains(\"`r`n\")){{\"`r`n\"}}else{{\"`n\"}};$pre=if($raw.Length -eq 0 -or $raw.EndsWith(\"`n\")){{''}}else{{$nl}};[System.IO.File]::WriteAllText($cfg,($raw+$pre+$inc+$nl),(New-Object System.Text.UTF8Encoding($bom)))}}"
         )
     } else {
         format!(
             "$ErrorActionPreference='Stop';$cfg={cfg};$dsp={dsp};\
 if(-not (Test-Path -LiteralPath $cfg)){{exit 0}};\
-$raw=[System.IO.File]::ReadAllText($cfg,[System.Text.Encoding]::UTF8);\
-$bom=$raw.StartsWith([char]0xFEFF);$body=if($bom){{$raw.Substring(1)}}else{{$raw}};\
+$bytes=[System.IO.File]::ReadAllBytes($cfg);\
+$bom=($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF);\
+$off=if($bom){{3}}else{{0}};\
+$body=[System.Text.Encoding]::UTF8.GetString($bytes,$off,$bytes.Length-$off);\
 $nl=if($body.Contains(\"`r`n\")){{\"`r`n\"}}else{{\"`n\"}};\
 $trail=$body.EndsWith(\"`n\");$target=$dsp.TrimEnd('\\');\
 $kept=New-Object System.Collections.Generic.List[string];\
@@ -555,12 +573,17 @@ fn run_elevated_apo_action(
     let encoded = encode_base64(&utf16_bytes);
     let params = format!("-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {encoded}");
     let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+    let ps_path_w: Vec<u16> = resolve_powershell_path()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpVerb: w!("runas"),
-        lpFile: w!("powershell.exe"),
+        lpFile: PCWSTR(ps_path_w.as_ptr()),
         lpParameters: PCWSTR(params_w.as_ptr()),
         nShow: SW_HIDE.0,
         ..Default::default()
@@ -705,6 +728,13 @@ mod tests {
         let muted_txt = render_dsp_config(&settings, OutputTarget::Speakers, true);
         assert!(muted_txt.contains("Preamp: -150.0 dB"));
         assert!(!muted_txt.contains("Preamp: -12.5 dB"));
+
+        // Tiny negative preamp must render 0.0 dB (never -0.0 dB)
+        settings.optical_volume_muted = false;
+        settings.optical_volume_db = -0.04;
+        let near_zero_txt = render_dsp_config(&settings, OutputTarget::Speakers, true);
+        assert!(near_zero_txt.contains("Preamp: 0.0 dB"));
+        assert!(!near_zero_txt.contains("-0.0 dB"));
     }
 
     #[test]
@@ -746,15 +776,57 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn test_elevated_script_escaping_and_base64() {
-        assert_eq!(ps_single_quote(r"C:\Users\O'Brien\dsp.txt"), r"'C:\Users\O''Brien\dsp.txt'");
+    fn test_elevated_script_base64_bom_empty_and_unicode_quotes() {
         assert_eq!(encode_base64(b"G6"), "RzY=");
-        let script = build_elevated_ps_script(
-            r"C:\Program Files\EqualizerAPO\config\config.txt",
-            r"C:\Users\O'Brien\AppData\Roaming\G6Renovation\dsp-active.txt",
-            true,
-        );
-        assert!(script.contains(r"C:\Users\O''Brien\AppData\Roaming\G6Renovation\dsp-active.txt"));
-        assert!(script.contains("Copy-Item -LiteralPath $cfg -Destination $bak"));
+        let ps = resolve_powershell_path();
+        assert!(ps.is_absolute() && ps.ends_with(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+
+        let dir = unique_temp_dir("ps-script");
+        let cfg = dir.join("config.txt");
+        let dsp = dir.join("O\u{2019}Brien's data").join("dsp-active.txt");
+        let run_ps = |connect: bool| {
+            let script = build_elevated_ps_script(
+                &cfg.to_string_lossy(),
+                &dsp.to_string_lossy(),
+                connect,
+            );
+            let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let b64 = encode_base64(&utf16);
+            let status = std::process::Command::new(&ps)
+                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &b64])
+                .status()
+                .expect("run powershell");
+            assert!(status.success(), "ps exit: {status}");
+        };
+
+        // 1. No-BOM CRLF file with Unicode smart quote path
+        fs::write(&cfg, "Preamp: 0 dB\r\n").unwrap();
+        run_ps(true);
+        let bytes = fs::read(&cfg).unwrap();
+        assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "must not inject BOM");
+        let after_connect = String::from_utf8(bytes).unwrap();
+        assert!(after_connect.starts_with("Preamp: 0 dB\r\n"));
+        assert!(config_has_include(&after_connect, &dsp));
+
+        run_ps(false);
+        let bytes = fs::read(&cfg).unwrap();
+        assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(String::from_utf8(bytes).unwrap(), "Preamp: 0 dB\r\n");
+
+        // 2. Empty file disconnect must not throw
+        fs::write(&cfg, "").unwrap();
+        run_ps(false);
+        assert_eq!(fs::read(&cfg).unwrap(), b"");
+
+        // 3. BOM file preserves BOM and first character on disconnect
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(b"Preamp: -1 dB\n");
+        fs::write(&cfg, &with_bom).unwrap();
+        run_ps(true);
+        assert!(fs::read(&cfg).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]));
+        run_ps(false);
+        assert_eq!(fs::read(&cfg).unwrap(), with_bom);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

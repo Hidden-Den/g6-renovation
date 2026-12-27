@@ -1152,10 +1152,30 @@ describe("M6 Advanced Software DSP", () => {
     const directState = structuredClone(doubleEqState);
     directState.hid.directMode = true;
     expect(isDoubleEqRisk(directState)).toBe(false);
+
+    // Scout Mode and disconnected states also suppress double-EQ warning
+    const scoutState = structuredClone(doubleEqState);
+    scoutState.hid.scoutActive = true;
+    expect(isDoubleEqRisk(scoutState)).toBe(false);
+    const discState = structuredClone(doubleEqState);
+    discState.hid.connection = "disconnected";
+    expect(isDoubleEqRisk(discState)).toBe(false);
+
     rerender(<SoundView {...makeProps(directState, "peq")} />);
     expect(screen.queryByText(en["sound.doubleEqTitle"])).not.toBeInTheDocument();
     expect(screen.getByText(en["sound.apoDirectReady"])).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: en["sound.eqTitle"] })).toBeEnabled();
+
+    // Multi-digit Freq typing does not clamp on every keystroke until blur/Enter
+    const onSetBand = vi.fn();
+    rerender(<SoundView {...makeProps(doubleEqState, "peq", { onSetSoftwarePeqBand: onSetBand })} />);
+    const freqInput = screen.getByLabelText(`${en["sound.peqBand"]} 1 ${en["sound.peqFreq"]}`);
+    fireEvent.focus(freqInput);
+    fireEvent.change(freqInput, { target: { value: "1" } });
+    expect(onSetBand).not.toHaveBeenCalled();
+    fireEvent.change(freqInput, { target: { value: "1000" } });
+    fireEvent.blur(freqInput);
+    expect(onSetBand).toHaveBeenCalledWith(0, expect.objectContaining({ freqHz: 1000 }));
   });
 
   it("unlocks HardwareDock slider for optical software volume when APO + toggle are active", async () => {

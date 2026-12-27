@@ -145,6 +145,8 @@ export function isDoubleEqRisk(state: AppStateSnapshot): boolean {
   const opticalDirect =
     state.hid.output === "speakers" && state.hid.spdifMode === "direct";
   return (
+    state.hid.connection === "connected" &&
+    !state.hid.scoutActive &&
     state.softwareDspStatus.apoConnected &&
     state.outputMemory.softwareDsp.enabled &&
     state.outputMemory.softwareDsp.peqEnabled &&

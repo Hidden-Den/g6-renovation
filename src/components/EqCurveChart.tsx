@@ -278,6 +278,7 @@ interface PeqCurveChartProps {
   ariaLabel: string;
   clippingHint: string;
   onChangeBandGain: (bandIndex: number, gainDb: number) => void;
+  onCommitBandGain?: (bandIndex: number) => void;
 }
 
 export function PeqCurveChart({
@@ -287,6 +288,7 @@ export function PeqCurveChart({
   ariaLabel,
   clippingHint,
   onChangeBandGain,
+  onCommitBandGain,
 }: PeqCurveChartProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const activeIdxRef = useRef<number | null>(null);
@@ -381,7 +383,11 @@ export function PeqCurveChart({
   };
 
   const handlePointerUp = () => {
-    activeIdxRef.current = null;
+    if (activeIdxRef.current !== null) {
+      const idx = activeIdxRef.current;
+      activeIdxRef.current = null;
+      onCommitBandGain?.(idx);
+    }
   };
 
   return (

@@ -66,10 +66,19 @@ export function HardwareDock({
     }
   };
 
+  const clearPendingVolumeTimer = () => {
+    if (throttleRef.current !== null) {
+      window.clearTimeout(throttleRef.current);
+      throttleRef.current = null;
+    }
+    pendingVolRef.current = null;
+  };
+
   const handleSliderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const next = Number(e.target.value);
     setLocalVol(next);
     if (audio.muted && next > 0) {
+      clearPendingVolumeTimer();
       onSetMute(false);
     }
     scheduleVolumeSend(next);
@@ -279,6 +288,7 @@ export function HardwareDock({
               const next = Number(e.target.value);
               setLocalOptDb(next);
               if (optDsp.opticalVolumeMuted && next > -60) {
+                clearPendingVolumeTimer();
                 onSetOpticalVolume(next, false);
               } else {
                 scheduleOptDbSend(next);

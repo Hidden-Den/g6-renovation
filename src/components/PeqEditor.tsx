@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ParametricEqPreset, PeqBand, PeqFilterType } from "../api/types";
 import type { I18nKey } from "../i18n";
 import { clampPeqBand } from "../lib/eqMath";
@@ -22,6 +23,64 @@ function formatSignedDb(db: number): string {
   return `${clean > 0 ? "+" : ""}${clean.toFixed(1)} dB`;
 }
 
+function CommittedNumberInput({
+  value,
+  min,
+  max,
+  step,
+  disabled,
+  ariaLabel,
+  onCommit,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  disabled: boolean;
+  ariaLabel: string;
+  onCommit: (next: number) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+
+  const commitDraft = (raw: string | null) => {
+    setDraft(null);
+    if (raw === null) return;
+    const trimmed = raw.trim().replace(",", ".");
+    if (!trimmed) return;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) return;
+    onCommit(parsed);
+  };
+
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      step={step}
+      value={draft ?? String(value)}
+      disabled={disabled}
+      aria-label={ariaLabel}
+      onFocus={() => setDraft(String(value))}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => commitDraft(draft)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commitDraft(draft);
+          e.currentTarget.blur();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setDraft(null);
+          e.currentTarget.blur();
+        }
+      }}
+      className="w-full min-w-0 min-h-6 px-1 rounded border border-control bg-paper text-[0.6875rem] text-ink tabular-nums disabled:opacity-45"
+    />
+  );
+}
+
 export function PeqEditor({
   t,
   peq,
@@ -32,12 +91,77 @@ export function PeqEditor({
   onChangePreamp,
   onChangeBand,
 }: PeqEditorProps) {
-  const preampPct = ((Math.max(-12, Math.min(12, peq.preamp)) + 12) / 24) * 100;
+  const [draftPreamp, setDraftPreamp] = useState<number | null>(null);
+  const [draftBands, setDraftBands] = useState<Record<number, PeqBand>>({});
+  const timersRef = useRef<Map<string, number>>(new Map());
+  const pendingRef = useRef<Map<string, () => void>>(new Map());
 
-  const updateBandField = (index: number, patch: Partial<PeqBand>) => {
-    const current = peq.bands[index];
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+    };
+  }, []);
+
+  const scheduleKey = useCallback((key: string, fn: () => void) => {
+    pendingRef.current.set(key, fn);
+    if (!timersRef.current.has(key)) {
+      const id = window.setTimeout(() => {
+        timersRef.current.delete(key);
+        const latest = pendingRef.current.get(key);
+        pendingRef.current.delete(key);
+        latest?.();
+      }, 35);
+      timersRef.current.set(key, id);
+    }
+  }, []);
+
+  const flushKey = useCallback((key: string, clearDraft: () => void) => {
+    const timer = timersRef.current.get(key);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      timersRef.current.delete(key);
+    }
+    const latest = pendingRef.current.get(key);
+    pendingRef.current.delete(key);
+    latest?.();
+    clearDraft();
+  }, []);
+
+  const livePeq = useMemo<ParametricEqPreset>(() => {
+    const bands = peq.bands.slice(0, 10).map((b, idx) => draftBands[idx] ?? b);
+    return {
+      preamp: draftPreamp ?? peq.preamp,
+      bands,
+    };
+  }, [peq, draftPreamp, draftBands]);
+
+  const preampPct = ((Math.max(-12, Math.min(12, livePeq.preamp)) + 12) / 24) * 100;
+
+  const updateBandField = (index: number, patch: Partial<PeqBand>, immediate = true) => {
+    const current = draftBands[index] ?? peq.bands[index];
     if (!current) return;
-    onChangeBand(index, clampPeqBand({ ...current, ...patch }));
+    const clamped = clampPeqBand({ ...current, ...patch });
+    if (immediate) {
+      const key = `peq_band_${index}`;
+      const timer = timersRef.current.get(key);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timersRef.current.delete(key);
+      }
+      pendingRef.current.delete(key);
+      setDraftBands((prev) => {
+        if (!(index in prev)) return prev;
+        const next = { ...prev };
+        delete next[index];
+        return next;
+      });
+      onChangeBand(index, clamped);
+    } else {
+      setDraftBands((prev) => ({ ...prev, [index]: clamped }));
+      scheduleKey(`peq_band_${index}`, () => onChangeBand(index, clamped));
+    }
   };
 
   return (
@@ -47,12 +171,22 @@ export function PeqEditor({
       }`}
     >
       <PeqCurveChart
-        peq={peq}
+        peq={livePeq}
         enabled={enabled}
         disabled={disabled}
         ariaLabel={t("sound.peqCurveLabel")}
         clippingHint={t("sound.eqClippingHint")}
-        onChangeBandGain={(idx, gainDb) => updateBandField(idx, { gainDb })}
+        onChangeBandGain={(idx, gainDb) => updateBandField(idx, { gainDb }, false)}
+        onCommitBandGain={(idx) =>
+          flushKey(`peq_band_${idx}`, () =>
+            setDraftBands((prev) => {
+              if (!(idx in prev)) return prev;
+              const next = { ...prev };
+              delete next[idx];
+              return next;
+            })
+          )
+        }
       />
 
       <div className="flex flex-wrap items-center gap-2">
@@ -68,16 +202,23 @@ export function PeqEditor({
           min={-12}
           max={12}
           step={0.1}
-          value={peq.preamp}
+          value={livePeq.preamp}
           disabled={disabled}
           aria-label={t("sound.eqPreamp")}
-          aria-valuetext={formatSignedDb(peq.preamp)}
-          onChange={(e) => onChangePreamp(Number(e.target.value))}
+          aria-valuetext={formatSignedDb(livePeq.preamp)}
+          onChange={(e) => {
+            const next = Number(e.target.value);
+            setDraftPreamp(next);
+            scheduleKey("peq_preamp", () => onChangePreamp(next));
+          }}
+          onPointerUp={() => flushKey("peq_preamp", () => setDraftPreamp(null))}
+          onPointerCancel={() => flushKey("peq_preamp", () => setDraftPreamp(null))}
+          onBlur={() => flushKey("peq_preamp", () => setDraftPreamp(null))}
           style={{ "--slider-pct": `${preampPct}%` } as React.CSSProperties}
           className="g6-slider flex-1 min-w-[5rem]"
         />
         <span className="text-[0.6875rem] text-ink tabular-nums shrink-0 min-w-[3.75rem] text-right">
-          {formatSignedDb(peq.preamp)}
+          {formatSignedDb(livePeq.preamp)}
         </span>
         {canLoadFromProfile && (
           <button
@@ -104,7 +245,7 @@ export function PeqEditor({
         </div>
 
         <div className="g6-scroll max-h-[12.75rem] overflow-y-auto divide-y divide-subtle">
-          {peq.bands.slice(0, 10).map((band, idx) => (
+          {livePeq.bands.map((band, idx) => (
             <div
               key={idx}
               className="grid grid-cols-[1.125rem_3.25rem_minmax(0,1.25fr)_minmax(0,1fr)_minmax(0,0.9fr)] gap-1 items-center px-2 py-1 min-w-0"
@@ -129,49 +270,34 @@ export function PeqEditor({
                 ))}
               </select>
 
-              <input
-                type="number"
+              <CommittedNumberInput
                 min={20}
                 max={20000}
                 step={1}
                 value={band.freqHz}
                 disabled={disabled}
-                aria-label={`${t("sound.peqBand")} ${idx + 1} ${t("sound.peqFreq")}`}
-                onChange={(e) => {
-                  const n = Number(e.target.value);
-                  if (Number.isFinite(n)) updateBandField(idx, { freqHz: n });
-                }}
-                className="w-full min-w-0 min-h-6 px-1 rounded border border-control bg-paper text-[0.6875rem] text-ink tabular-nums disabled:opacity-45"
+                ariaLabel={`${t("sound.peqBand")} ${idx + 1} ${t("sound.peqFreq")}`}
+                onCommit={(freqHz) => updateBandField(idx, { freqHz })}
               />
 
-              <input
-                type="number"
+              <CommittedNumberInput
                 min={-12}
                 max={12}
                 step={0.1}
                 value={band.gainDb}
                 disabled={disabled}
-                aria-label={`${t("sound.peqBand")} ${idx + 1} ${t("sound.peqGain")}`}
-                onChange={(e) => {
-                  const n = Number(e.target.value);
-                  if (Number.isFinite(n)) updateBandField(idx, { gainDb: n });
-                }}
-                className="w-full min-w-0 min-h-6 px-1 rounded border border-control bg-paper text-[0.6875rem] text-ink tabular-nums disabled:opacity-45"
+                ariaLabel={`${t("sound.peqBand")} ${idx + 1} ${t("sound.peqGain")}`}
+                onCommit={(gainDb) => updateBandField(idx, { gainDb })}
               />
 
-              <input
-                type="number"
+              <CommittedNumberInput
                 min={0.1}
                 max={10}
                 step={0.01}
                 value={band.q}
                 disabled={disabled}
-                aria-label={`${t("sound.peqBand")} ${idx + 1} ${t("sound.peqQ")}`}
-                onChange={(e) => {
-                  const n = Number(e.target.value);
-                  if (Number.isFinite(n)) updateBandField(idx, { q: n });
-                }}
-                className="w-full min-w-0 min-h-6 px-1 rounded border border-control bg-paper text-[0.6875rem] text-ink tabular-nums disabled:opacity-45"
+                ariaLabel={`${t("sound.peqBand")} ${idx + 1} ${t("sound.peqQ")}`}
+                onCommit={(q) => updateBandField(idx, { q })}
               />
             </div>
           ))}

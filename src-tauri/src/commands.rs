@@ -467,6 +467,36 @@ impl BackendState {
         status
     }
 
+    pub fn pre_sync_software_dsp_for_target(
+        &self,
+        target_output: OutputTarget,
+        target_speaker_conn: SpeakerConnection,
+        target_spdif: SpdifOutMode,
+    ) {
+        let _io_guard = self.apo_io_lock.lock().unwrap();
+        let settings = self
+            .snapshot
+            .lock()
+            .unwrap()
+            .output_memory
+            .software_dsp
+            .clone()
+            .normalized();
+        let optical_active = is_optical_active(target_output, target_speaker_conn, target_spdif);
+        let status = detect_apo_status(
+            &self.apo_config_path,
+            &self.apo_active_path,
+            &settings,
+            optical_active,
+        );
+        if status.apo_connected {
+            let rendered = render_dsp_config(&settings, target_output, optical_active);
+            if let Err(err) = write_active_dsp_atomic(&self.apo_active_path, &rendered) {
+                log_warn(&format!("failed to pre-write dsp-active.txt: {err}"));
+            }
+        }
+    }
+
     fn apply_profile_peq_if_present(&self, profile: &SoundProfile) {
         if let Some(ref peq) = profile.parametric_eq {
             let mut norm = peq.normalized();
@@ -1032,7 +1062,7 @@ impl BackendState {
         self.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
         let _in_flight_guard = InFlightGuard(&self.direct_mode_in_flight);
         let _audio_guard = self.audio_write_lock.lock().unwrap();
-        let (prev_output, current_live, next_mem, endpoint_found, balance, target_optical) = {
+        let (prev_output, current_live, next_mem, endpoint_found, balance, target_optical, speaker_conn_pre, spdif_pre) = {
             let guard = self.snapshot.lock().unwrap();
             if guard.hid.connection != HidConnectionState::Connected {
                 return Err(CommandError::from(HidError::ControlInterfaceNotFound));
@@ -1060,8 +1090,22 @@ impl BackendState {
                 // Optical speakers cannot be unmuted from the UI; clear remembered mute on entry.
                 next.muted = false;
             }
-            (prev, live, next, live_audio.endpoint_found, guard.output_memory.balance, target_opt)
+            (
+                prev,
+                live,
+                next,
+                live_audio.endpoint_found,
+                guard.output_memory.balance,
+                target_opt,
+                guard.output_memory.speaker_connection,
+                guard.hid.spdif_mode,
+            )
         };
+
+        if prev_output != target && target_optical {
+            // Engage optical APO attenuation before switching the relay or unmuting Windows.
+            self.pre_sync_software_dsp_for_target(target, speaker_conn_pre, spdif_pre);
+        }
 
         let apply_before = endpoint_found
             && prev_output != target
@@ -1091,6 +1135,9 @@ impl BackendState {
             let mut hid_snap = match self.hid.send(G6Command::SetOutput(target)) {
                 Ok(snap) => snap,
                 Err(err) => {
+                    if prev_output != target && target_optical {
+                        self.sync_software_dsp_file();
+                    }
                     if apply_before {
                         let _ = set_volume_and_mute_balanced(
                             Some(current_live.volume),
@@ -1341,7 +1388,9 @@ impl BackendState {
                 (profile, guard.clone())
             };
             let _ = snap;
-            self.apply_profile_peq_if_present(&profile);
+            if is_manual {
+                self.apply_profile_peq_if_present(&profile);
+            }
             let snap = self.snapshot();
             let _ = app.emit(EVENT_STATE_CHANGED, &snap);
             return Ok(snap);
@@ -1385,7 +1434,9 @@ impl BackendState {
             let mut guard = self.snapshot.lock().unwrap();
             sync_profile_fields(&mut guard, &store);
         }
-        self.apply_profile_peq_if_present(&prof);
+        if is_manual {
+            self.apply_profile_peq_if_present(&prof);
+        }
         let snap = self.snapshot();
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)
@@ -1734,6 +1785,8 @@ pub async fn set_speaker_connection(
         }
         let (direct_mode, optical_active) = st.current_audio_mode();
         if optical_active {
+            // Engage optical APO attenuation before unmuting Windows WASAPI.
+            st.sync_software_dsp_file();
             let _audio_guard = st.audio_write_lock.lock().unwrap();
             let _ = set_volume_and_mute(None, Some(false));
         }
@@ -3052,8 +3105,12 @@ pub async fn set_software_peq_preamp(
     state: State<'_, Arc<BackendState>>,
     db: f32,
 ) -> Result<AppStateSnapshot, CommandError> {
+    let seq = state.next_dsp_seq("sw_peq_preamp");
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        if !st.is_latest_dsp_seq("sw_peq_preamp", seq) {
+            return Ok(st.snapshot());
+        }
         save_and_sync_software_dsp(&app, &st, |dsp| {
             dsp.peq.preamp = if db.is_finite() { db.clamp(-12.0, 12.0) } else { 0.0 };
         })
@@ -3078,8 +3135,13 @@ pub async fn set_software_peq_band(
             message: "PEQ band index out of range".into(),
         });
     }
+    let key = format!("sw_peq_band_{band_index}");
+    let seq = state.next_dsp_seq(&key);
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        if !st.is_latest_dsp_seq(&key, seq) {
+            return Ok(st.snapshot());
+        }
         save_and_sync_software_dsp(&app, &st, |dsp| {
             pad_peq_bands(&mut dsp.peq);
             dsp.peq.bands[band_index] = band.normalized();
@@ -3097,6 +3159,10 @@ pub async fn reset_software_peq_flat(
     app: AppHandle,
     state: State<'_, Arc<BackendState>>,
 ) -> Result<AppStateSnapshot, CommandError> {
+    let _ = state.next_dsp_seq("sw_peq_preamp");
+    for i in 0..PEQ_BAND_COUNT {
+        let _ = state.next_dsp_seq(&format!("sw_peq_band_{i}"));
+    }
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         save_and_sync_software_dsp(&app, &st, |dsp| {
@@ -3119,8 +3185,12 @@ pub async fn auto_software_peq_preamp(
     app: AppHandle,
     state: State<'_, Arc<BackendState>>,
 ) -> Result<AppStateSnapshot, CommandError> {
+    let seq = state.next_dsp_seq("sw_peq_preamp");
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        if !st.is_latest_dsp_seq("sw_peq_preamp", seq) {
+            return Ok(st.snapshot());
+        }
         save_and_sync_software_dsp(&app, &st, |dsp| {
             dsp.peq.preamp = compute_peq_auto_preamp_db(&dsp.peq);
         })
@@ -3138,6 +3208,10 @@ pub async fn load_software_peq_from_profile(
     state: State<'_, Arc<BackendState>>,
     profile_id: String,
 ) -> Result<AppStateSnapshot, CommandError> {
+    let _ = state.next_dsp_seq("sw_peq_preamp");
+    for i in 0..PEQ_BAND_COUNT {
+        let _ = state.next_dsp_seq(&format!("sw_peq_band_{i}"));
+    }
     let peq = {
         let store = state.profiles.lock().unwrap();
         let prof = store.find(&profile_id).ok_or_else(|| CommandError {
@@ -3213,8 +3287,12 @@ pub async fn set_optical_volume_level(
     } else {
         0.0
     };
+    let seq = state.volume_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        if st.volume_seq.load(Ordering::SeqCst) != seq {
+            return Ok(st.snapshot());
+        }
         save_and_sync_software_dsp(&app, &st, |dsp| {
             dsp.optical_volume_db = clamped;
             if let Some(m) = muted {
