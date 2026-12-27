@@ -4,11 +4,13 @@ import type {
   AppStateSnapshot,
   AudioFormatOption,
   AudioFormatPreset,
+  AutoEqEntry,
   AutoProfileRule,
   ChannelLayout,
   CommandError,
   DacFilter,
   DecoderMode,
+  EqState,
   HotkeyBindings,
   InputKind,
   LightingMode,
@@ -17,11 +19,15 @@ import type {
   SbImportCandidate,
   SbImportScanResult,
   SbxEffect,
+  SbxState,
   SmartVolumeMode,
   SoundProfile,
   SpeakerConnection,
   SpdifOutMode,
+  TxtEqImportPreview,
 } from "./types";
+import { MOCK_AUTOEQ_CATALOG } from "../lib/autoeqMock";
+import { computeAutoPreampDb, parseAutoEqTxtClient } from "../lib/eqMath";
 
 export const EVENT_STATE_CHANGED = "g6-state-changed";
 export const EVENT_CHANNEL_TEST_STEP = "g6-channel-test-step";
@@ -116,84 +122,240 @@ export function normalizeCommandError(err: unknown): CommandError {
   };
 }
 
+function mkSbx(
+  surr: number | null,
+  cryst: number | null,
+  bass: [number, number] | null,
+  svm: [number, SmartVolumeMode] | null,
+  dlg: number | null
+): SbxState {
+  return {
+    surroundEnabled: surr !== null,
+    surroundLevel: surr ?? 20,
+    crystalizerEnabled: cryst !== null,
+    crystalizerLevel: cryst ?? 30,
+    bassEnabled: bass !== null,
+    bassLevel: bass ? bass[0] : 20,
+    bassXover: bass ? bass[1] : 80,
+    smartVolumeEnabled: svm !== null,
+    smartVolumeLevel: svm ? svm[0] : 0,
+    smartVolumeMode: svm ? svm[1] : "normal",
+    dialogPlusEnabled: dlg !== null,
+    dialogPlusLevel: dlg ?? 0,
+  };
+}
+
+const FLAT_SBX = mkSbx(null, null, null, null, null);
+const HD560S_ENTRY = MOCK_AUTOEQ_CATALOG.find((e) => e.id === "sennheiser-hd-560s")!;
+
 export const DEFAULT_BUILTIN_PROFILES: SoundProfile[] = [
+  {
+    id: "hd560s-harman",
+    name: "Sennheiser HD 560S · Harman",
+    builtin: true,
+    category: "gear",
+    sbxMaster: false,
+    scoutMode: false,
+    sbx: structuredClone(FLAT_SBX),
+    eq: structuredClone(HD560S_ENTRY.eq),
+    parametricEq: structuredClone(HD560S_ENTRY.parametricEq),
+    recommendedOutput: "headphones",
+    source: "oratory1990",
+  },
+  {
+    id: "hd560s-warm",
+    name: "Sennheiser HD 560S · Тёплый",
+    builtin: true,
+    category: "gear",
+    sbxMaster: false,
+    scoutMode: false,
+    sbx: structuredClone(FLAT_SBX),
+    eq: { enabled: true, preamp: -4, bands: [4, 3.5, 1.5, 0.5, 0, -0.5, -1, -3, -1, 0.5] },
+    recommendedOutput: "headphones",
+    source: "curated",
+  },
+  {
+    id: "speakers-21-balanced",
+    name: "Колонки 2.1 · Чистый баланс",
+    builtin: true,
+    category: "gear",
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: mkSbx(null, 20, null, null, 15),
+    eq: { enabled: true, preamp: -2, bands: [-1.5, -2.5, -3, -0.5, 0, 0.5, 1, 1, 1.5, 2] },
+    recommendedOutput: "speakers",
+    source: "curated",
+  },
+  {
+    id: "speakers-21-cinema",
+    name: "Колонки 2.1 · Кино и бас",
+    builtin: true,
+    category: "gear",
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: mkSbx(35, 30, [20, 70], [25, "normal"], 55),
+    eq: { enabled: true, preamp: -2.5, bands: [2.5, 1, -2.5, -0.5, 0, 0.5, 1.5, 1.5, 1, 0.5] },
+    recommendedOutput: "speakers",
+    source: "curated",
+  },
+  {
+    id: "speakers-21-night",
+    name: "Колонки 2.1 · Ночной",
+    builtin: true,
+    category: "gear",
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: mkSbx(null, 15, null, [55, "night"], 65),
+    eq: { enabled: true, preamp: -2, bands: [-5, -4.5, -3, -0.5, 0.5, 1.5, 2, 1.5, 0, -1] },
+    recommendedOutput: "speakers",
+    source: "curated",
+  },
+  {
+    id: "open-back",
+    name: "Открытые наушники",
+    builtin: true,
+    category: "gear",
+    sbxMaster: false,
+    scoutMode: false,
+    sbx: structuredClone(FLAT_SBX),
+    eq: { enabled: true, preamp: -3.5, bands: [3.5, 3, 1, 0, 0, 0, 0.5, -1, 0.5, 1.5] },
+    recommendedOutput: "headphones",
+    source: "curated",
+  },
+  {
+    id: "closed-back",
+    name: "Закрытые наушники",
+    builtin: true,
+    category: "gear",
+    sbxMaster: false,
+    scoutMode: false,
+    sbx: structuredClone(FLAT_SBX),
+    eq: { enabled: true, preamp: -2, bands: [0.5, -0.5, -2.5, -1.5, 0, 1, 2, 1.5, 0, 1] },
+    recommendedOutput: "headphones",
+    source: "curated",
+  },
+  {
+    id: "iem",
+    name: "IEM",
+    builtin: true,
+    category: "gear",
+    sbxMaster: false,
+    scoutMode: false,
+    sbx: structuredClone(FLAT_SBX),
+    eq: { enabled: true, preamp: -1.5, bands: [1.5, 1, -1, -0.5, 0, 0.5, 1, -1, 0.5, 1] },
+    recommendedOutput: "headphones",
+    source: "curated",
+  },
+  {
+    id: "monitor-flat",
+    name: "Монитор · Flat",
+    builtin: true,
+    category: "gear",
+    sbxMaster: false,
+    scoutMode: false,
+    sbx: structuredClone(FLAT_SBX),
+    eq: { enabled: true, preamp: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    recommendedOutput: null,
+    source: "curated",
+  },
   {
     id: "music",
     name: "Музыка",
     builtin: true,
+    category: "genres",
     sbxMaster: true,
     scoutMode: false,
-    sbx: {
-      surroundEnabled: false,
-      surroundLevel: 20,
-      crystalizerEnabled: true,
-      crystalizerLevel: 30,
-      bassEnabled: false,
-      bassLevel: 20,
-      bassXover: 80,
-      smartVolumeEnabled: false,
-      smartVolumeLevel: 0,
-      smartVolumeMode: "normal",
-      dialogPlusEnabled: false,
-      dialogPlusLevel: 0,
-    },
-    eq: {
-      enabled: true,
-      preamp: 0,
-      bands: [1, 0.5, 0, 0, 0, 0.5, 1, 1.5, 1, 0.5],
-    },
+    sbx: mkSbx(null, 30, null, null, null),
+    eq: { enabled: true, preamp: -1.5, bands: [1, 0.5, 0, 0, 0, 0.5, 1, 1.5, 1, 0.5] },
+    source: "curated",
+  },
+  {
+    id: "vocal-acoustic",
+    name: "Вокал и акустика",
+    builtin: true,
+    category: "genres",
+    sbxMaster: false,
+    scoutMode: false,
+    sbx: structuredClone(FLAT_SBX),
+    eq: { enabled: true, preamp: -2.5, bands: [-1, -0.5, 0, 0.5, 1.5, 2.5, 2, 1, 1.5, 1] },
+    source: "curated",
+  },
+  {
+    id: "electronic",
+    name: "Электроника",
+    builtin: true,
+    category: "genres",
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: mkSbx(15, 35, [25, 80], null, null),
+    eq: { enabled: true, preamp: -4, bands: [4, 3.5, 1.5, -1, -0.5, 0, 1, 2, 3, 2.5] },
+    source: "curated",
+  },
+  {
+    id: "hiphop-bass",
+    name: "Хип-хоп и бас",
+    builtin: true,
+    category: "genres",
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: mkSbx(null, 25, [30, 85], null, 20),
+    eq: { enabled: true, preamp: -5, bands: [5, 4.5, 2, -1, -1, 0, 1, 1.5, 1.5, 1] },
+    source: "curated",
+  },
+  {
+    id: "rock-metal",
+    name: "Рок и метал",
+    builtin: true,
+    category: "genres",
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: mkSbx(null, 30, [15, 80], null, null),
+    eq: { enabled: true, preamp: -3, bands: [2.5, 2, 0.5, -1.5, -1, 0.5, 2.5, 3, 2, 1.5] },
+    source: "curated",
+  },
+  {
+    id: "jazz-classical",
+    name: "Джаз и классика",
+    builtin: true,
+    category: "genres",
+    sbxMaster: false,
+    scoutMode: false,
+    sbx: structuredClone(FLAT_SBX),
+    eq: { enabled: true, preamp: -2, bands: [1.5, 1, 0.5, 0, 0, 0.5, 1, 1, 1.5, 2] },
+    source: "curated",
   },
   {
     id: "gaming",
-    name: "Игры",
+    name: "Игры · FPS шаги",
     builtin: true,
+    category: "gaming_cinema",
     sbxMaster: true,
     scoutMode: false,
-    sbx: {
-      surroundEnabled: true,
-      surroundLevel: 34,
-      crystalizerEnabled: true,
-      crystalizerLevel: 50,
-      bassEnabled: true,
-      bassLevel: 20,
-      bassXover: 80,
-      smartVolumeEnabled: true,
-      smartVolumeLevel: 15,
-      smartVolumeMode: "normal",
-      dialogPlusEnabled: true,
-      dialogPlusLevel: 40,
-    },
-    eq: {
-      enabled: true,
-      preamp: 0,
-      bands: [1, 0.5, 0, -1, 0, 1, 2, 3, 2, 1],
-    },
+    sbx: mkSbx(34, 50, [20, 80], [15, "normal"], 40),
+    eq: { enabled: true, preamp: -3, bands: [1, 0.5, 0, -1, 0, 1, 2, 3, 2, 1] },
+    source: "curated",
   },
   {
     id: "movie",
-    name: "Кино",
+    name: "Кино · IMAX",
     builtin: true,
+    category: "gaming_cinema",
     sbxMaster: true,
     scoutMode: false,
-    sbx: {
-      surroundEnabled: true,
-      surroundLevel: 65,
-      crystalizerEnabled: true,
-      crystalizerLevel: 50,
-      bassEnabled: true,
-      bassLevel: 35,
-      bassXover: 80,
-      smartVolumeEnabled: true,
-      smartVolumeLevel: 40,
-      smartVolumeMode: "night",
-      dialogPlusEnabled: true,
-      dialogPlusLevel: 70,
-    },
-    eq: {
-      enabled: true,
-      preamp: 0,
-      bands: [1.5, 1, 0.5, 0, 0, 0.5, 1.5, 1, 0.5, 0],
-    },
+    sbx: mkSbx(65, 50, [35, 80], [40, "night"], 70),
+    eq: { enabled: true, preamp: -1.5, bands: [1.5, 1, 0.5, 0, 0, 0.5, 1.5, 1, 0.5, 0] },
+    source: "curated",
+  },
+  {
+    id: "night-mode",
+    name: "Ночной режим",
+    builtin: true,
+    category: "gaming_cinema",
+    sbxMaster: true,
+    scoutMode: false,
+    sbx: mkSbx(null, 15, null, [60, "night"], 65),
+    eq: { enabled: true, preamp: -2, bands: [-4, -3.5, -2, 0, 0.5, 1.5, 2, 1, -0.5, -1.5] },
+    source: "curated",
   },
 ];
 
@@ -338,7 +500,7 @@ export class MockG6Backend {
     const inactiveInputs = params.get("inactive_inputs") === "1";
     const emptyRules = params.get("empty_rules") === "1";
 
-    const gaming = structuredClone(DEFAULT_BUILTIN_PROFILES[1]);
+    const initialProfile = structuredClone(DEFAULT_BUILTIN_PROFILES[0]);
 
     this.state = {
       hid: {
@@ -349,11 +511,11 @@ export class MockG6Backend {
         directMode,
         spdifMode: "off",
         dacFilter: "fast_min",
-        sbxActive: true,
+        sbxActive: initialProfile.sbxMaster,
         scoutActive: scoutMode,
         dsp: {
-          sbx: gaming.sbx,
-          eq: gaming.eq,
+          sbx: initialProfile.sbx,
+          eq: initialProfile.eq,
         },
         decoderMode: "full",
         lighting: {
@@ -426,7 +588,9 @@ export class MockG6Backend {
       },
       sbCommandRunning: sbConflict,
       profiles: structuredClone(DEFAULT_BUILTIN_PROFILES),
-      activeProfileId: "gaming",
+      activeProfileId: "hd560s-harman",
+      headphonesProfileId: "hd560s-harman",
+      speakersProfileId: "speakers-21-balanced",
       autoprofiles: {
         enabled: true,
         rules: emptyRules
@@ -542,6 +706,20 @@ export class MockG6Backend {
     }
   }
 
+  private perOutputDspMemory: Partial<Record<OutputTarget, { sbxMaster: boolean; scoutMode: boolean; sbx: SbxState; eq: EqState }>> = {};
+
+  private clearActiveProfileForCurrentOutput(): void {
+    this.state.activeProfileId = null;
+    if (this.state.hid.output === "headphones") this.state.headphonesProfileId = null;
+    else this.state.speakersProfileId = null;
+  }
+
+  private setActiveProfileForOutput(output: OutputTarget, id: string | null): void {
+    this.state.activeProfileId = id;
+    if (output === "headphones") this.state.headphonesProfileId = id;
+    else this.state.speakersProfileId = id;
+  }
+
   async setOutput(target: OutputTarget): Promise<AppStateSnapshot> {
     const prev = this.state.hid.output;
     if (prev !== target) {
@@ -549,10 +727,42 @@ export class MockG6Backend {
         volume: this.state.audio.volume,
         muted: this.state.audio.muted,
       };
+      if (!this.state.hid.directMode) {
+        this.perOutputDspMemory[prev] = {
+          sbxMaster: this.state.hid.sbxActive,
+          scoutMode: this.state.hid.scoutActive,
+          sbx: structuredClone(this.state.hid.dsp.sbx),
+          eq: structuredClone(this.state.hid.dsp.eq),
+        };
+      }
       const restored = this.state.outputMemory[target];
       this.state.hid.output = target;
       this.state.audio.volume = restored.volume;
       this.state.audio.muted = restored.muted;
+      const nextProfId =
+        target === "headphones"
+          ? this.state.headphonesProfileId
+          : this.state.speakersProfileId;
+      this.state.activeProfileId = nextProfId;
+      const nextProf = nextProfId
+        ? this.state.profiles.find((p) => p.id === nextProfId)
+        : undefined;
+      const nextSnap = nextProf
+        ? {
+            sbxMaster: nextProf.sbxMaster,
+            scoutMode: nextProf.scoutMode,
+            sbx: nextProf.sbx,
+            eq: nextProf.eq,
+          }
+        : this.perOutputDspMemory[target];
+      if (nextSnap) {
+        this.state.hid.sbxActive = nextSnap.sbxMaster;
+        this.state.hid.scoutActive = nextSnap.scoutMode;
+        this.state.hid.dsp = {
+          sbx: structuredClone(nextSnap.sbx),
+          eq: structuredClone(nextSnap.eq),
+        };
+      }
       this.reconcileAudio();
     }
     return this.emit();
@@ -681,13 +891,13 @@ export class MockG6Backend {
 
   async setSbxMaster(enabled: boolean): Promise<AppStateSnapshot> {
     this.state.hid.sbxActive = enabled;
-    this.state.activeProfileId = null;
+    this.clearActiveProfileForCurrentOutput();
     return this.emit();
   }
 
   async setScoutMode(enabled: boolean): Promise<AppStateSnapshot> {
     this.state.hid.scoutActive = enabled;
-    this.state.activeProfileId = null;
+    this.clearActiveProfileForCurrentOutput();
     return this.emit();
   }
 
@@ -714,38 +924,38 @@ export class MockG6Backend {
       if (enabled !== undefined) sbx.dialogPlusEnabled = enabled;
       if (clamped !== undefined) sbx.dialogPlusLevel = clamped;
     }
-    this.state.activeProfileId = null;
+    this.clearActiveProfileForCurrentOutput();
     return this.emit();
   }
 
   async setSmartVolumeMode(mode: SmartVolumeMode): Promise<AppStateSnapshot> {
     this.state.hid.dsp.sbx.smartVolumeMode = mode;
-    this.state.activeProfileId = null;
+    this.clearActiveProfileForCurrentOutput();
     return this.emit();
   }
 
   async setBassXover(hz: number): Promise<AppStateSnapshot> {
     this.state.hid.dsp.sbx.bassXover = Math.max(10, Math.min(300, Math.round(hz)));
-    this.state.activeProfileId = null;
+    this.clearActiveProfileForCurrentOutput();
     return this.emit();
   }
 
   async setEqEnabled(enabled: boolean): Promise<AppStateSnapshot> {
     this.state.hid.dsp.eq.enabled = enabled;
-    this.state.activeProfileId = null;
+    this.clearActiveProfileForCurrentOutput();
     return this.emit();
   }
 
   async setEqPreamp(db: number): Promise<AppStateSnapshot> {
     this.state.hid.dsp.eq.preamp = clampDb(db);
-    this.state.activeProfileId = null;
+    this.clearActiveProfileForCurrentOutput();
     return this.emit();
   }
 
   async setEqBand(bandIndex: number, db: number): Promise<AppStateSnapshot> {
     if (bandIndex >= 0 && bandIndex < 10) {
       this.state.hid.dsp.eq.bands[bandIndex] = clampDb(db);
-      this.state.activeProfileId = null;
+      this.clearActiveProfileForCurrentOutput();
     }
     return this.emit();
   }
@@ -753,7 +963,37 @@ export class MockG6Backend {
   async resetEqFlat(): Promise<AppStateSnapshot> {
     this.state.hid.dsp.eq.preamp = 0;
     this.state.hid.dsp.eq.bands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    this.state.activeProfileId = null;
+    this.clearActiveProfileForCurrentOutput();
+    return this.emit();
+  }
+
+  async autoPreamp(): Promise<AppStateSnapshot> {
+    this.state.hid.dsp.eq.preamp = computeAutoPreampDb(this.state.hid.dsp.eq.bands);
+    this.clearActiveProfileForCurrentOutput();
+    return this.emit();
+  }
+
+  async applyDspSnapshot(
+    sbxMaster: boolean,
+    scoutMode: boolean,
+    sbx: SbxState,
+    eq: EqState,
+    profileId: string | null
+  ): Promise<AppStateSnapshot> {
+    const validId = profileId && this.state.profiles.some((p) => p.id === profileId) ? profileId : null;
+    this.state.hid.sbxActive = sbxMaster;
+    this.state.hid.scoutActive = scoutMode;
+    this.state.hid.dsp = {
+      sbx: structuredClone(sbx),
+      eq: structuredClone(eq),
+    };
+    this.setActiveProfileForOutput(this.state.hid.output, validId);
+    this.perOutputDspMemory[this.state.hid.output] = {
+      sbxMaster,
+      scoutMode,
+      sbx: structuredClone(sbx),
+      eq: structuredClone(eq),
+    };
     return this.emit();
   }
 
@@ -762,11 +1002,16 @@ export class MockG6Backend {
     if (!prof) {
       throw { code: "ERR_PROFILE_NOT_FOUND", message: "Profile not found" } satisfies CommandError;
     }
-    // Preserves Direct Mode bypass silently without toggling Direct Mode off
-    this.state.activeProfileId = prof.id;
+    this.setActiveProfileForOutput(this.state.hid.output, prof.id);
     this.state.hid.sbxActive = prof.sbxMaster;
     this.state.hid.scoutActive = prof.scoutMode;
     this.state.hid.dsp = {
+      sbx: structuredClone(prof.sbx),
+      eq: structuredClone(prof.eq),
+    };
+    this.perOutputDspMemory[this.state.hid.output] = {
+      sbxMaster: prof.sbxMaster,
+      scoutMode: prof.scoutMode,
       sbx: structuredClone(prof.sbx),
       eq: structuredClone(prof.eq),
     };
@@ -783,12 +1028,14 @@ export class MockG6Backend {
       id,
       name: trimmed,
       builtin: false,
+      category: "custom",
       sbxMaster: this.state.hid.sbxActive,
       scoutMode: this.state.hid.scoutActive,
       sbx: structuredClone(this.state.hid.dsp.sbx),
       eq: structuredClone(this.state.hid.dsp.eq),
+      source: "user",
     });
-    this.state.activeProfileId = id;
+    this.setActiveProfileForOutput(this.state.hid.output, id);
     return this.emit();
   }
 
@@ -800,6 +1047,82 @@ export class MockG6Backend {
     this.state.profiles.splice(idx, 1);
     if (this.state.activeProfileId === profileId) {
       this.state.activeProfileId = null;
+    }
+    if (this.state.headphonesProfileId === profileId) {
+      this.state.headphonesProfileId = null;
+    }
+    if (this.state.speakersProfileId === profileId) {
+      this.state.speakersProfileId = null;
+    }
+    return this.emit();
+  }
+
+  async getAutoeqCatalog(): Promise<AutoEqEntry[]> {
+    return structuredClone(MOCK_AUTOEQ_CATALOG);
+  }
+
+  async importAutoeqProfile(entryId: string, applyNow: boolean): Promise<AppStateSnapshot> {
+    const entry = MOCK_AUTOEQ_CATALOG.find((e) => e.id === entryId);
+    if (!entry) {
+      throw { code: "ERR_AUTOEQ_NOT_FOUND", message: "AutoEQ model not found" } satisfies CommandError;
+    }
+    const finalName = resolveImportName(
+      this.state.profiles.map((p) => p.name),
+      entry.name
+    );
+    const id = `autoeq-${entry.id}-${this.state.profiles.length + 1}`;
+    this.state.profiles.push({
+      id,
+      name: finalName,
+      builtin: false,
+      category: "gear",
+      sbxMaster: false,
+      scoutMode: false,
+      sbx: structuredClone(FLAT_SBX),
+      eq: structuredClone(entry.eq),
+      parametricEq: structuredClone(entry.parametricEq),
+      recommendedOutput: "headphones",
+      source: entry.source,
+    });
+    if (applyNow) {
+      return this.applyProfile(id);
+    }
+    return this.emit();
+  }
+
+  async previewEqTxt(name: string, content: string): Promise<TxtEqImportPreview> {
+    try {
+      return parseAutoEqTxtClient(name, content);
+    } catch (e) {
+      throw {
+        code: "ERR_TXT_IMPORT",
+        message: e instanceof Error ? e.message : String(e),
+      } satisfies CommandError;
+    }
+  }
+
+  async importEqTxt(name: string, content: string, applyNow: boolean): Promise<AppStateSnapshot> {
+    const preview = await this.previewEqTxt(name, content);
+    const finalName = resolveImportName(
+      this.state.profiles.map((p) => p.name),
+      preview.name
+    );
+    const id = `txt-${this.state.profiles.length + 1}`;
+    this.state.profiles.push({
+      id,
+      name: finalName,
+      builtin: false,
+      category: "custom",
+      sbxMaster: false,
+      scoutMode: false,
+      sbx: structuredClone(FLAT_SBX),
+      eq: structuredClone(preview.eq),
+      parametricEq: preview.parametricEq ? structuredClone(preview.parametricEq) : null,
+      recommendedOutput: "headphones",
+      source: "txt_import",
+    });
+    if (applyNow) {
+      return this.applyProfile(id);
     }
     return this.emit();
   }
@@ -828,12 +1151,14 @@ export class MockG6Backend {
         id: `import-${this.state.profiles.length + 1}`,
         name: finalName,
         builtin: false,
+        category: "custom",
         sbxMaster: item.kind === "sbx_profile" ? (item.sbxMaster ?? true) : false,
         scoutMode: item.kind === "sbx_profile" ? (item.scoutMode ?? false) : false,
         sbx: item.sbx ? structuredClone(item.sbx) : structuredClone(DEFAULT_BUILTIN_PROFILES[0].sbx),
         eq: item.eq
           ? structuredClone(item.eq)
           : { enabled: false, preamp: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+        source: "sb_command",
       });
     }
     return this.emit();
@@ -1102,6 +1427,26 @@ export const g6Api = {
   async resetEqFlat(): Promise<AppStateSnapshot> {
     return isTauriRuntime() ? invoke("reset_eq_flat") : mockBackend.resetEqFlat();
   },
+  async autoPreamp(): Promise<AppStateSnapshot> {
+    return isTauriRuntime() ? invoke("auto_preamp") : mockBackend.autoPreamp();
+  },
+  async applyDspSnapshot(
+    sbxMaster: boolean,
+    scoutMode: boolean,
+    sbx: SbxState,
+    eq: EqState,
+    profileId: string | null
+  ): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("apply_dsp_snapshot", {
+          sbxMaster,
+          scoutMode,
+          sbx,
+          eq,
+          profileId,
+        })
+      : mockBackend.applyDspSnapshot(sbxMaster, scoutMode, sbx, eq, profileId);
+  },
   async applyProfile(profileId: string): Promise<AppStateSnapshot> {
     return isTauriRuntime()
       ? invoke("apply_profile", { profileId })
@@ -1116,6 +1461,24 @@ export const g6Api = {
     return isTauriRuntime()
       ? invoke("delete_profile", { profileId })
       : mockBackend.deleteProfile(profileId);
+  },
+  async getAutoeqCatalog(): Promise<AutoEqEntry[]> {
+    return isTauriRuntime() ? invoke("get_autoeq_catalog") : mockBackend.getAutoeqCatalog();
+  },
+  async importAutoeqProfile(entryId: string, applyNow: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("import_autoeq_profile", { entryId, applyNow })
+      : mockBackend.importAutoeqProfile(entryId, applyNow);
+  },
+  async previewEqTxt(name: string, content: string): Promise<TxtEqImportPreview> {
+    return isTauriRuntime()
+      ? invoke("preview_eq_txt", { name, content })
+      : mockBackend.previewEqTxt(name, content);
+  },
+  async importEqTxt(name: string, content: string, applyNow: boolean): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("import_eq_txt", { name, content, applyNow })
+      : mockBackend.importEqTxt(name, content, applyNow);
   },
   async scanSbCommandImports(customDir?: string): Promise<SbImportScanResult> {
     return isTauriRuntime()

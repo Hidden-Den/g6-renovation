@@ -1,5 +1,9 @@
 //! Tauri IPC commands and shared backend orchestration.
 
+use crate::autoeq::{
+    autoeq_catalog, compute_auto_preamp_db, find_autoeq_entry, parse_autoeq_txt, AutoEqEntry,
+    TxtEqImportPreview,
+};
 use crate::autoprofiles::{
     default_autoprofiles_path, AutoProfileAction, AutoProfileEngine, AutoProfileRule,
     AutoProfilesConfig, ForegroundUpdate, HotkeyBindings, SavedAudioState,
@@ -7,12 +11,12 @@ use crate::autoprofiles::{
 use crate::g6_hid::{G6Command, G6WorkerHandle, HidConnectionState, HidError, HidSnapshot};
 use crate::hotkeys::{validate_hotkey_bindings, HotkeyAction};
 use crate::profiles::{
-    default_profiles_path, discover_sb_command_dir, scan_sb_command_dir, ProfileStore,
-    SbImportCandidate, SbImportScanResult, SoundProfile,
+    default_profiles_path, discover_sb_command_dir, scan_sb_command_dir, DspOutputSnapshot,
+    ProfileStore, SbImportCandidate, SbImportScanResult, SoundProfile,
 };
 use crate::protocol::{
-    DacFilter, DecoderMode, LightingMode, MicSwitch, OutputTarget, RgbColor, SbxEffect,
-    SmartVolumeMode, SpdifOutMode,
+    DacFilter, DecoderMode, EqState, LightingMode, MicSwitch, OutputTarget, RgbColor, SbxEffect,
+    SbxState, SmartVolumeMode, SpdifOutMode,
 };
 use crate::state::{
     default_state_path, is_optical_active, AppStateSnapshot, OutputVolumeMemory, PersistedState,
@@ -198,27 +202,45 @@ pub struct BackendState {
     pub direct_mode_in_flight: AtomicUsize,
     pub direct_audio_syncing: AtomicBool,
     pub direct_audio_sync_gen: AtomicU64,
+    pub ext_dsp_gen: AtomicU64,
     pub dsp_param_seq: Mutex<HashMap<String, u64>>,
     pub audio_write_lock: Arc<Mutex<()>>,
     pub volume_seq: AtomicU64,
 }
 
-/// Overlay a pending Direct Mode profile onto `state.hid` so HID worker refreshes while Direct Mode
-/// is active never clobber the profile saved behind the bypass.
+fn resolve_pending_dsp(store: &ProfileStore, output: OutputTarget) -> Option<DspOutputSnapshot> {
+    store
+        .active_profile_id
+        .as_deref()
+        .and_then(|id| store.find(id))
+        .map(|p| DspOutputSnapshot {
+            sbx_master: p.sbx_master,
+            scout_mode: p.scout_mode,
+            sbx: p.sbx.clone(),
+            eq: p.eq.clone(),
+        })
+        .or_else(|| store.dsp_snapshot_for(output).cloned())
+}
+
+/// Overlay a pending Direct Mode profile or remembered manual DSP snapshot onto `state.hid`
+/// so HID worker refreshes while Direct Mode is active never clobber the state saved behind the bypass.
 pub fn overlay_pending_direct_profile(state: &mut AppStateSnapshot, store: &ProfileStore) {
     if !state.hid.direct_mode || !store.pending_direct_apply {
         return;
     }
-    if let Some(prof) = store
-        .active_profile_id
-        .as_deref()
-        .and_then(|id| store.find(id))
-    {
-        state.hid.sbx_active = prof.sbx_master;
-        state.hid.scout_active = prof.scout_mode;
-        state.hid.dsp.sbx = prof.sbx.clone();
-        state.hid.dsp.eq = prof.eq.clone();
+    if let Some(dsp) = resolve_pending_dsp(store, state.hid.output) {
+        state.hid.sbx_active = dsp.sbx_master;
+        state.hid.scout_active = dsp.scout_mode;
+        state.hid.dsp.sbx = dsp.sbx;
+        state.hid.dsp.eq = dsp.eq;
     }
+}
+
+fn sync_profile_fields(guard: &mut AppStateSnapshot, store: &ProfileStore) {
+    guard.profiles = store.profiles.clone();
+    guard.active_profile_id = store.active_profile_id.clone();
+    guard.headphones_profile_id = store.headphones_profile_id.clone();
+    guard.speakers_profile_id = store.speakers_profile_id.clone();
 }
 
 /// Silently store a selected profile behind an active Direct Mode bypass without disabling Direct Mode.
@@ -231,12 +253,54 @@ pub fn apply_profile_behind_direct_mode(
         .find(profile_id)
         .cloned()
         .ok_or_else(|| "Profile not found".to_string())?;
+    let output = state.hid.output;
     store.active_profile_id = Some(profile.id.clone());
+    store.set_active_profile_for(output, Some(profile.id.clone()));
+    store.set_dsp_snapshot_for(
+        output,
+        DspOutputSnapshot {
+            sbx_master: profile.sbx_master,
+            scout_mode: profile.scout_mode,
+            sbx: profile.sbx.clone(),
+            eq: profile.eq.clone(),
+        },
+    );
     store.pending_direct_apply = true;
-    state.active_profile_id = store.active_profile_id.clone();
-    state.profiles = store.profiles.clone();
+    sync_profile_fields(state, store);
     overlay_pending_direct_profile(state, store);
     Ok(profile)
+}
+
+fn prepare_output_profile_switch(
+    store: &mut ProfileStore,
+    prev_output: OutputTarget,
+    next_output: OutputTarget,
+    outgoing_dsp: DspOutputSnapshot,
+    save_outgoing: bool,
+    direct_mode: bool,
+) -> Option<DspOutputSnapshot> {
+    if save_outgoing {
+        store.set_dsp_snapshot_for(prev_output, outgoing_dsp);
+    }
+    let next_profile_id = store.active_profile_for(next_output).map(str::to_string);
+    store.active_profile_id = next_profile_id.clone();
+    let target_dsp = next_profile_id
+        .as_deref()
+        .and_then(|id| store.find(id))
+        .map(|p| DspOutputSnapshot {
+            sbx_master: p.sbx_master,
+            scout_mode: p.scout_mode,
+            sbx: p.sbx.clone(),
+            eq: p.eq.clone(),
+        })
+        .or_else(|| store.dsp_snapshot_for(next_output).cloned());
+    if direct_mode {
+        store.pending_direct_apply = target_dsp.is_some();
+        None
+    } else {
+        store.pending_direct_apply = false;
+        target_dsp
+    }
 }
 
 /// Reconcile incompatible Windows audio layout/format while `audio_write_lock` is ALREADY held.
@@ -397,19 +461,68 @@ impl BackendState {
         is_unsolicited: bool,
         app: &AppHandle,
     ) {
-        let (action, pending_to_flush, mode_sync_needed) = {
+        let (action, pending_to_flush, ext_dsp_to_apply, mode_sync_needed) = {
             // Lock order invariant: always lock `profiles` before `snapshot`.
-            let store = self.profiles.lock().unwrap();
+            let mut store = self.profiles.lock().unwrap();
             let mut guard = self.snapshot.lock().unwrap();
             let prev_conn = guard.hid.connection;
+            let prev_output = guard.hid.output;
             let prev_direct = guard.hid.direct_mode;
             let prev_spdif = guard.hid.spdif_mode;
+            let outgoing_dsp = DspOutputSnapshot {
+                sbx_master: guard.hid.sbx_active,
+                scout_mode: guard.hid.scout_active,
+                sbx: guard.hid.dsp.sbx.clone(),
+                eq: guard.hid.dsp.eq.clone(),
+            };
             let prev_optical = is_optical_active(
                 guard.hid.output,
                 guard.output_memory.speaker_connection,
                 guard.hid.spdif_mode,
             );
             let act = reconcile_hid_update(&mut guard, hid, is_unsolicited);
+            let mut ext_dsp: Option<(u64, OutputTarget, DspOutputSnapshot)> = None;
+            if prev_conn != HidConnectionState::Connected
+                && guard.hid.connection == HidConnectionState::Connected
+            {
+                let reconciled_id = store.active_profile_for(guard.hid.output).map(str::to_string);
+                let next_active = if guard.hid.direct_mode && store.pending_direct_apply {
+                    reconciled_id
+                } else if store.active_profile_id.is_some()
+                    && store.active_profile_id != reconciled_id
+                {
+                    None
+                } else {
+                    store.active_profile_id.clone()
+                };
+                if store.active_profile_id != next_active {
+                    store.active_profile_id = next_active;
+                    let _ = store.save(&self.profiles_path);
+                }
+                sync_profile_fields(&mut guard, &store);
+            }
+            if prev_direct != guard.hid.direct_mode {
+                self.ext_dsp_gen.fetch_add(1, Ordering::SeqCst);
+            }
+            if is_unsolicited
+                && prev_conn == HidConnectionState::Connected
+                && guard.hid.connection == HidConnectionState::Connected
+                && prev_output != guard.hid.output
+            {
+                let gen = self.ext_dsp_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(dsp) = prepare_output_profile_switch(
+                    &mut store,
+                    prev_output,
+                    guard.hid.output,
+                    outgoing_dsp,
+                    !prev_direct,
+                    guard.hid.direct_mode,
+                ) {
+                    ext_dsp = Some((gen, guard.hid.output, dsp));
+                }
+                let _ = store.save(&self.profiles_path);
+                sync_profile_fields(&mut guard, &store);
+            }
             if matches!(act, ExternalOutputAction::ApplyRemembered(_))
                 || (prev_spdif != SpdifOutMode::Direct
                     && guard.hid.spdif_mode == SpdifOutMode::Direct)
@@ -427,11 +540,7 @@ impl BackendState {
                 && !guard.hid.direct_mode
                 && store.pending_direct_apply
             {
-                store
-                    .active_profile_id
-                    .as_deref()
-                    .and_then(|id| store.find(id))
-                    .cloned()
+                resolve_pending_dsp(&store, guard.hid.output).map(|dsp| (guard.hid.output, store.active_profile_id.clone(), dsp))
             } else {
                 None
             };
@@ -446,8 +555,30 @@ impl BackendState {
             } else {
                 false
             };
-            (act, pending, need_audio_sync)
+            (act, pending, ext_dsp, need_audio_sync)
         };
+        if let Some((gen, target_output, dsp)) = ext_dsp_to_apply {
+            let st = Arc::clone(self);
+            let _ = std::thread::Builder::new()
+                .name("g6-ext-dsp".into())
+                .spawn(move || {
+                    let still_valid = {
+                        let g = st.snapshot.lock().unwrap();
+                        st.ext_dsp_gen.load(Ordering::SeqCst) == gen
+                            && g.hid.connection == HidConnectionState::Connected
+                            && g.hid.output == target_output
+                            && !g.hid.direct_mode
+                    };
+                    if still_valid {
+                        let _ = st.hid.send(G6Command::ApplyDspProfile {
+                            sbx_master: dsp.sbx_master,
+                            scout_mode: dsp.scout_mode,
+                            sbx: dsp.sbx,
+                            eq: dsp.eq,
+                        });
+                    }
+                });
+        }
         if mode_sync_needed && !self.direct_audio_syncing.swap(true, Ordering::SeqCst) {
             let st = Arc::clone(self);
             let app_clone = app.clone();
@@ -487,7 +618,7 @@ impl BackendState {
                     let _ = set_volume_and_mute(Some(mem.volume), Some(mem.muted));
                 });
         }
-        if let Some(prof) = pending_to_flush {
+        if let Some((target_output, target_pid, dsp)) = pending_to_flush {
             if !self.flushing_pending_profile.swap(true, Ordering::SeqCst) {
                 let st = Arc::clone(self);
                 let app_clone = app.clone();
@@ -496,19 +627,22 @@ impl BackendState {
                     .spawn(move || {
                         let still_pending = {
                             let store = st.profiles.lock().unwrap();
+                            let guard = st.snapshot.lock().unwrap();
                             store.pending_direct_apply
-                                && store.active_profile_id.as_deref() == Some(prof.id.as_str())
+                                && guard.hid.output == target_output
+                                && !guard.hid.direct_mode
+                                && store.active_profile_id == target_pid
                         };
                         if still_pending {
                             let applied = st.hid.send(G6Command::ApplyDspProfile {
-                                sbx_master: prof.sbx_master,
-                                scout_mode: prof.scout_mode,
-                                sbx: prof.sbx,
-                                eq: prof.eq,
+                                sbx_master: dsp.sbx_master,
+                                scout_mode: dsp.scout_mode,
+                                sbx: dsp.sbx,
+                                eq: dsp.eq,
                             });
                             if applied.is_ok() {
                                 let mut store = st.profiles.lock().unwrap();
-                                if store.active_profile_id.as_deref() == Some(prof.id.as_str()) {
+                                if store.active_profile_id == target_pid {
                                     store.pending_direct_apply = false;
                                     let _ = store.save(&st.profiles_path);
                                 }
@@ -612,7 +746,7 @@ impl BackendState {
                 store.pending_direct_apply = false;
                 let _ = store.save(&self.profiles_path);
                 let mut guard = self.snapshot.lock().unwrap();
-                guard.active_profile_id = None;
+                sync_profile_fields(&mut guard, &store);
                 guard.clone()
             };
             let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -655,7 +789,7 @@ impl BackendState {
                             store.pending_direct_apply = false;
                             let _ = store.save(&self.profiles_path);
                             let mut guard = self.snapshot.lock().unwrap();
-                            guard.active_profile_id = None;
+                            sync_profile_fields(&mut guard, &store);
                             guard.clone()
                         };
                         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -705,7 +839,7 @@ impl BackendState {
                             store.pending_direct_apply = false;
                             let _ = store.save(&self.profiles_path);
                             let mut guard = self.snapshot.lock().unwrap();
-                            guard.active_profile_id = None;
+                            sync_profile_fields(&mut guard, &store);
                             guard.clone()
                         };
                         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -857,19 +991,63 @@ impl BackendState {
             );
         }
 
-        let hid_snap = match self.hid.send(G6Command::SetOutput(target)) {
-            Ok(snap) => snap,
-            Err(err) => {
-                if apply_before {
-                    let _ = set_volume_and_mute_balanced(
-                        Some(current_live.volume),
-                        Some(current_live.muted),
-                        Some(balance),
-                    );
+        let (hid_snap, dsp_to_apply) = {
+            let outgoing_snap = {
+                let g = self.snapshot.lock().unwrap();
+                (
+                    g.hid.direct_mode,
+                    DspOutputSnapshot {
+                        sbx_master: g.hid.sbx_active,
+                        scout_mode: g.hid.scout_active,
+                        sbx: g.hid.dsp.sbx.clone(),
+                        eq: g.hid.dsp.eq.clone(),
+                    },
+                )
+            };
+            let mut hid_snap = match self.hid.send(G6Command::SetOutput(target)) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    if apply_before {
+                        let _ = set_volume_and_mute_balanced(
+                            Some(current_live.volume),
+                            Some(current_live.muted),
+                            Some(balance),
+                        );
+                    }
+                    return Err(CommandError::from(err));
                 }
-                return Err(CommandError::from(err));
+            };
+            let dsp_to_apply = if prev_output != target {
+                self.ext_dsp_gen.fetch_add(1, Ordering::SeqCst);
+                let mut store = self.profiles.lock().unwrap();
+                let next_dsp = prepare_output_profile_switch(
+                    &mut store,
+                    prev_output,
+                    target,
+                    outgoing_snap.1,
+                    is_manual && !outgoing_snap.0,
+                    hid_snap.direct_mode,
+                );
+                if is_manual {
+                    let _ = store.save(&self.profiles_path);
+                }
+                next_dsp
+            } else {
+                None
+            };
+            if let Some(ref dsp) = dsp_to_apply {
+                if let Ok(updated) = self.hid.send(G6Command::ApplyDspProfile {
+                    sbx_master: dsp.sbx_master,
+                    scout_mode: dsp.scout_mode,
+                    sbx: dsp.sbx.clone(),
+                    eq: dsp.eq.clone(),
+                }) {
+                    hid_snap = updated;
+                }
             }
+            (hid_snap, dsp_to_apply)
         };
+        let _ = dsp_to_apply;
 
         if endpoint_found && (prev_output != target && !apply_before || target_optical) {
             let _ = set_volume_and_mute_balanced(
@@ -906,6 +1084,7 @@ impl BackendState {
             let store = self.profiles.lock().unwrap();
             let mut guard = self.snapshot.lock().unwrap();
             guard.hid = hid_snap;
+            sync_profile_fields(&mut guard, &store);
             overlay_pending_direct_profile(&mut guard, &store);
             guard.audio = audio;
             guard.sb_command_running = running_exe_names().contains("creative.sbcommand.exe");
@@ -972,6 +1151,7 @@ impl BackendState {
             None
         };
 
+        self.ext_dsp_gen.fetch_add(1, Ordering::SeqCst);
         let _ = self.hid.send(G6Command::SetDirectMode(enabled)).map_err(|e| {
             log_warn(&format!("set_direct_mode({enabled}) failed: {e}"));
             CommandError::from(e)
@@ -979,29 +1159,27 @@ impl BackendState {
         if !enabled {
             let pending = {
                 let store = self.profiles.lock().unwrap();
+                let output = self.snapshot.lock().unwrap().hid.output;
                 if store.pending_direct_apply {
-                    store
-                        .active_profile_id
-                        .as_deref()
-                        .and_then(|id| store.find(id))
-                        .cloned()
+                    resolve_pending_dsp(&store, output)
+                        .map(|dsp| (store.active_profile_id.clone(), dsp))
                 } else {
                     None
                 }
             };
-            if let Some(prof) = pending {
+            if let Some((target_pid, dsp)) = pending {
                 if self
                     .hid
                     .send(G6Command::ApplyDspProfile {
-                        sbx_master: prof.sbx_master,
-                        scout_mode: prof.scout_mode,
-                        sbx: prof.sbx,
-                        eq: prof.eq,
+                        sbx_master: dsp.sbx_master,
+                        scout_mode: dsp.scout_mode,
+                        sbx: dsp.sbx,
+                        eq: dsp.eq,
                     })
                     .is_ok()
                 {
                     let mut store = self.profiles.lock().unwrap();
-                    if store.active_profile_id.as_deref() == Some(prof.id.as_str()) {
+                    if store.active_profile_id == target_pid {
                         store.pending_direct_apply = false;
                         let _ = store.save(&self.profiles_path);
                     }
@@ -1054,12 +1232,23 @@ impl BackendState {
             let snap = {
                 let mut store = self.profiles.lock().unwrap();
                 let mut guard = self.snapshot.lock().unwrap();
-                let _ = apply_profile_behind_direct_mode(&mut guard, &mut store, profile_id)
-                    .map_err(|msg| CommandError {
+                if is_manual {
+                    let _ = apply_profile_behind_direct_mode(&mut guard, &mut store, profile_id)
+                        .map_err(|msg| CommandError {
+                            code: "ERR_PROFILE_NOT_FOUND".into(),
+                            message: msg,
+                        })?;
+                    let _ = store.save(&self.profiles_path);
+                } else {
+                    let profile = store.find(profile_id).cloned().ok_or_else(|| CommandError {
                         code: "ERR_PROFILE_NOT_FOUND".into(),
-                        message: msg,
+                        message: "Profile not found".into(),
                     })?;
-                let _ = store.save(&self.profiles_path);
+                    store.active_profile_id = Some(profile.id);
+                    store.pending_direct_apply = true;
+                    sync_profile_fields(&mut guard, &store);
+                    overlay_pending_direct_profile(&mut guard, &store);
+                }
                 guard.clone()
             };
             let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -1077,18 +1266,32 @@ impl BackendState {
         let _ = self.hid.send(G6Command::ApplyDspProfile {
             sbx_master: prof.sbx_master,
             scout_mode: prof.scout_mode,
-            sbx: prof.sbx,
-            eq: prof.eq,
+            sbx: prof.sbx.clone(),
+            eq: prof.eq.clone(),
         })?;
 
         let snap = {
             let mut store = self.profiles.lock().unwrap();
-            store.active_profile_id = Some(prof.id);
-            store.pending_direct_apply = false;
-            let _ = store.save(&self.profiles_path);
+            let output = self.snapshot.lock().unwrap().hid.output;
+            store.active_profile_id = Some(prof.id.clone());
+            if is_manual {
+                store.set_active_profile_for(output, Some(prof.id));
+                store.set_dsp_snapshot_for(
+                    output,
+                    DspOutputSnapshot {
+                        sbx_master: prof.sbx_master,
+                        scout_mode: prof.scout_mode,
+                        sbx: prof.sbx,
+                        eq: prof.eq,
+                    },
+                );
+                store.pending_direct_apply = false;
+                let _ = store.save(&self.profiles_path);
+            } else {
+                store.pending_direct_apply = false;
+            }
             let mut guard = self.snapshot.lock().unwrap();
-            guard.profiles = store.profiles.clone();
-            guard.active_profile_id = store.active_profile_id.clone();
+            sync_profile_fields(&mut guard, &store);
             guard.clone()
         };
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -1131,17 +1334,43 @@ impl BackendState {
     fn clear_active_profile_after_manual_dsp(&self, app: &AppHandle) -> AppStateSnapshot {
         let snap = {
             let mut store = self.profiles.lock().unwrap();
-            if store.active_profile_id.is_some() || store.pending_direct_apply {
+            let mut guard = self.snapshot.lock().unwrap();
+            let output = guard.hid.output;
+            if store.active_profile_id.is_some()
+                || store.pending_direct_apply
+                || store.active_profile_for(output).is_some()
+            {
                 store.active_profile_id = None;
+                store.set_active_profile_for(output, None);
                 store.pending_direct_apply = false;
                 let _ = store.save(&self.profiles_path);
             }
-            let mut guard = self.snapshot.lock().unwrap();
-            guard.active_profile_id = None;
+            sync_profile_fields(&mut guard, &store);
             guard.clone()
         };
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         snap
+    }
+
+    fn invalidate_all_dsp_seqs(&self) {
+        let mut map = self.dsp_param_seq.lock().unwrap();
+        for key in [
+            "eq_preamp",
+            "bass_xover",
+            "sbx_lvl_Surround",
+            "sbx_lvl_Crystalizer",
+            "sbx_lvl_Bass",
+            "sbx_lvl_SmartVolume",
+            "sbx_lvl_DialogPlus",
+        ] {
+            let next = map.get(key).copied().unwrap_or(0) + 1;
+            map.insert(key.to_string(), next);
+        }
+        for i in 0..crate::protocol::EQ_BAND_COUNT {
+            let key = format!("eq_band_{i}");
+            let next = map.get(&key).copied().unwrap_or(0) + 1;
+            map.insert(key, next);
+        }
     }
 }
 
@@ -1828,12 +2057,13 @@ pub async fn save_custom_profile(
                 code: "ERR_PROFILE_SAVE".into(),
                 message: msg,
             })?;
+        let created_id = store.active_profile_id.clone();
+        store.set_active_profile_for(hid.output, created_id);
         store.save(&state.profiles_path).map_err(|msg| CommandError {
             code: "ERR_PROFILE_IO".into(),
             message: msg,
         })?;
-        guard.profiles = store.profiles.clone();
-        guard.active_profile_id = store.active_profile_id.clone();
+        sync_profile_fields(&mut guard, &store);
         guard.clone()
     };
     let _ = app.emit(EVENT_STATE_CHANGED, &snap);
@@ -1883,8 +2113,7 @@ pub async fn delete_profile(
             let _ = auto_cfg.save(&state.autoprofiles_path);
         }
         let mut guard = state.snapshot.lock().unwrap();
-        guard.profiles = store.profiles.clone();
-        guard.active_profile_id = store.active_profile_id.clone();
+        sync_profile_fields(&mut guard, &store);
         if rules_changed {
             guard.autoprofiles = auto_cfg.clone();
         }
@@ -1931,12 +2160,181 @@ pub async fn import_sb_command_items(
             message: msg,
         })?;
         let mut guard = state.snapshot.lock().unwrap();
-        guard.profiles = store.profiles.clone();
-        guard.active_profile_id = store.active_profile_id.clone();
+        sync_profile_fields(&mut guard, &store);
         guard.clone()
     };
     let _ = app.emit(EVENT_STATE_CHANGED, &snap);
     Ok(snap)
+}
+
+#[tauri::command]
+pub async fn apply_dsp_snapshot(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    sbx_master: bool,
+    scout_mode: bool,
+    sbx: SbxState,
+    eq: EqState,
+    profile_id: Option<String>,
+) -> Result<AppStateSnapshot, CommandError> {
+    state.ensure_dsp_editable()?;
+    state.invalidate_all_dsp_seqs();
+    let norm_sbx = sbx.normalized();
+    let norm_eq = eq.normalized();
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = st.hid.send(G6Command::ApplyDspProfile {
+            sbx_master,
+            scout_mode,
+            sbx: norm_sbx.clone(),
+            eq: norm_eq.clone(),
+        })?;
+        let snap = {
+            let mut store = st.profiles.lock().unwrap();
+            let mut guard = st.snapshot.lock().unwrap();
+            let output = guard.hid.output;
+            let valid_id = profile_id.filter(|id| store.find(id).is_some());
+            store.active_profile_id = valid_id.clone();
+            store.set_active_profile_for(output, valid_id);
+            store.set_dsp_snapshot_for(
+                output,
+                DspOutputSnapshot {
+                    sbx_master,
+                    scout_mode,
+                    sbx: norm_sbx,
+                    eq: norm_eq,
+                },
+            );
+            store.pending_direct_apply = false;
+            let _ = store.save(&st.profiles_path);
+            sync_profile_fields(&mut guard, &store);
+            guard.clone()
+        };
+        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn auto_preamp(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<AppStateSnapshot, CommandError> {
+    state.ensure_dsp_editable()?;
+    let seq = state.next_dsp_seq("eq_preamp");
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        if !st.is_latest_dsp_seq("eq_preamp", seq) {
+            return Ok(st.snapshot());
+        }
+        let target_preamp = {
+            let guard = st.snapshot.lock().unwrap();
+            compute_auto_preamp_db(&guard.hid.dsp.eq.bands)
+        };
+        let _ = st.hid.send(G6Command::SetEqPreamp(target_preamp))?;
+        Ok(st.clear_active_profile_after_manual_dsp(&app))
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn get_autoeq_catalog() -> Result<Vec<AutoEqEntry>, CommandError> {
+    Ok(autoeq_catalog())
+}
+
+#[tauri::command]
+pub async fn import_autoeq_profile(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    entry_id: String,
+    apply_now: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let entry = find_autoeq_entry(&entry_id).ok_or_else(|| CommandError {
+        code: "ERR_AUTOEQ_NOT_FOUND".into(),
+        message: "AutoEQ model not found".into(),
+    })?;
+    let (created_id, saved_snap) = {
+        let mut store = state.profiles.lock().unwrap();
+        let created = store.import_autoeq_entry(&entry);
+        store.save(&state.profiles_path).map_err(|msg| CommandError {
+            code: "ERR_PROFILE_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        sync_profile_fields(&mut guard, &store);
+        (created.id, guard.clone())
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &saved_snap);
+    if apply_now {
+        let st = Arc::clone(&state);
+        return tauri::async_runtime::spawn_blocking(move || {
+            st.apply_profile_inner(&app, &created_id)
+        })
+        .await
+        .map_err(|e| CommandError {
+            code: "ERR_TASK_JOIN".into(),
+            message: e.to_string(),
+        })?;
+    }
+    Ok(saved_snap)
+}
+
+#[tauri::command]
+pub async fn preview_eq_txt(
+    name: String,
+    content: String,
+) -> Result<TxtEqImportPreview, CommandError> {
+    parse_autoeq_txt(&name, &content).map_err(|msg| CommandError {
+        code: "ERR_TXT_IMPORT".into(),
+        message: msg,
+    })
+}
+
+#[tauri::command]
+pub async fn import_eq_txt(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+    name: String,
+    content: String,
+    apply_now: bool,
+) -> Result<AppStateSnapshot, CommandError> {
+    let preview = parse_autoeq_txt(&name, &content).map_err(|msg| CommandError {
+        code: "ERR_TXT_IMPORT".into(),
+        message: msg,
+    })?;
+    let (created_id, saved_snap) = {
+        let mut store = state.profiles.lock().unwrap();
+        let created = store.import_txt_preview(&preview);
+        store.save(&state.profiles_path).map_err(|msg| CommandError {
+            code: "ERR_PROFILE_IO".into(),
+            message: msg,
+        })?;
+        let mut guard = state.snapshot.lock().unwrap();
+        sync_profile_fields(&mut guard, &store);
+        (created.id, guard.clone())
+    };
+    let _ = app.emit(EVENT_STATE_CHANGED, &saved_snap);
+    if apply_now {
+        let st = Arc::clone(&state);
+        return tauri::async_runtime::spawn_blocking(move || {
+            st.apply_profile_inner(&app, &created_id)
+        })
+        .await
+        .map_err(|e| CommandError {
+            code: "ERR_TASK_JOIN".into(),
+            message: e.to_string(),
+        })?;
+    }
+    Ok(saved_snap)
 }
 
 #[tauri::command]
@@ -2536,5 +2934,71 @@ mod tests {
         assert!(store.pending_direct_apply);
         store.delete_custom(&custom.id).unwrap();
         assert!(!store.pending_direct_apply);
+    }
+
+    #[test]
+    fn test_prepare_output_profile_switch_preserves_per_output_profiles_and_direct_overlay() {
+        let mut store = ProfileStore::default();
+        store.set_active_profile_for(OutputTarget::Headphones, Some("hd560s-harman".into()));
+        store.set_active_profile_for(OutputTarget::Speakers, Some("speakers-21-balanced".into()));
+
+        let manual_hp_dsp = DspOutputSnapshot {
+            sbx_master: false,
+            scout_mode: false,
+            sbx: SbxState::default(),
+            eq: EqState {
+                enabled: true,
+                preamp: -2.0,
+                bands: [2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0],
+            },
+        };
+
+        // Switch Headphones -> Speakers in DSP mode: returns speakers-21-balanced
+        let to_spk = prepare_output_profile_switch(
+            &mut store,
+            OutputTarget::Headphones,
+            OutputTarget::Speakers,
+            manual_hp_dsp.clone(),
+            true,
+            false,
+        )
+        .expect("must return speakers profile DSP");
+        assert_eq!(store.active_profile_id.as_deref(), Some("speakers-21-balanced"));
+        assert_eq!(to_spk.eq, store.find("speakers-21-balanced").unwrap().eq);
+        assert_eq!(store.dsp_snapshot_for(OutputTarget::Headphones), Some(&manual_hp_dsp));
+        assert!(!store.pending_direct_apply);
+
+        // Switch Speakers -> Headphones in Direct Mode: queues pending_direct_apply, sends None
+        let to_hp_direct = prepare_output_profile_switch(
+            &mut store,
+            OutputTarget::Speakers,
+            OutputTarget::Headphones,
+            to_spk.clone(),
+            false,
+            true,
+        );
+        assert!(to_hp_direct.is_none());
+        assert_eq!(store.active_profile_id.as_deref(), Some("hd560s-harman"));
+        assert!(store.pending_direct_apply);
+
+        // Manual DSP snapshot (active_profile_id = None) survives Direct Mode switch & overlay
+        store.set_active_profile_for(OutputTarget::Headphones, None);
+        store.set_dsp_snapshot_for(OutputTarget::Headphones, manual_hp_dsp.clone());
+        let to_manual_hp = prepare_output_profile_switch(
+            &mut store,
+            OutputTarget::Speakers,
+            OutputTarget::Headphones,
+            to_spk,
+            false,
+            true,
+        );
+        assert!(to_manual_hp.is_none());
+        assert!(store.active_profile_id.is_none());
+        assert!(store.pending_direct_apply, "manual DSP snapshot must stay queued behind Direct Mode");
+        let mut app = AppStateSnapshot::default();
+        app.hid.output = OutputTarget::Headphones;
+        app.hid.direct_mode = true;
+        overlay_pending_direct_profile(&mut app, &store);
+        assert_eq!(app.hid.dsp.eq, manual_hp_dsp.eq);
     }
 }

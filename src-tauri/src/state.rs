@@ -151,6 +151,10 @@ pub struct AppStateSnapshot {
     pub sb_command_running: bool,
     pub profiles: Vec<SoundProfile>,
     pub active_profile_id: Option<String>,
+    #[serde(default)]
+    pub headphones_profile_id: Option<String>,
+    #[serde(default)]
+    pub speakers_profile_id: Option<String>,
     pub autoprofiles: AutoProfilesConfig,
     pub autostart_enabled: bool,
     pub hotkey_errors: Vec<String>,

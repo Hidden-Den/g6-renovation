@@ -7,6 +7,7 @@ import type {
   SoundProfile,
 } from "../api/types";
 import type { I18nKey } from "../i18n";
+import { getProfileDisplayName } from "../lib/profileDisplay";
 
 interface AutoRuleDialogProps {
   t: (key: I18nKey) => string;
@@ -18,10 +19,7 @@ interface AutoRuleDialogProps {
 }
 
 function profileLabel(t: (k: I18nKey) => string, p: SoundProfile): string {
-  if (p.id === "music") return t("sound.profile.music");
-  if (p.id === "gaming") return t("sound.profile.gaming");
-  if (p.id === "movie") return t("sound.profile.movie");
-  return p.name;
+  return getProfileDisplayName(t, p);
 }
 
 export function AutoRuleDialog({

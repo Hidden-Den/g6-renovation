@@ -2,11 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_BUILTIN_PROFILES, g6Api, isTauriRuntime, normalizeCommandError } from "./api/g6";
 import type {
   AppStateSnapshot,
+  AutoEqEntry,
   AutoProfileRule,
   ChannelLayout,
   CommandError,
   DacFilter,
   DecoderMode,
+  DspAbSlot,
   HotkeyBindings,
   InputKind,
   MicSwitch,
@@ -23,7 +25,7 @@ import { AutoRuleDialog } from "./components/AutoRuleDialog";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { ConflictBanner } from "./components/ConflictBanner";
 import { ErrorToast } from "./components/ErrorToast";
-import { SbImportDialog } from "./components/SbImportDialog";
+import { PresetCatalogDialog, type CatalogTab } from "./components/PresetCatalogDialog";
 import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
 import { detectInitialLocale, saveLocale, translate, type I18nKey, type Locale } from "./i18n";
@@ -161,6 +163,8 @@ const INITIAL_STATE: AppStateSnapshot = {
   sbCommandRunning: false,
   profiles: DEFAULT_BUILTIN_PROFILES,
   activeProfileId: null,
+  headphonesProfileId: "hd560s-harman",
+  speakersProfileId: "speakers-21-balanced",
   autoprofiles: {
     enabled: true,
     rules: [],
@@ -174,11 +178,17 @@ const INITIAL_STATE: AppStateSnapshot = {
   hotkeyErrors: [],
 };
 
-function readInitialImportOpen(): boolean {
+function readInitialCatalogState(): { open: boolean; tab: CatalogTab } {
   if (typeof window !== "undefined") {
-    return new URLSearchParams(window.location.search).get("import") === "1";
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("import") === "1") return { open: true, tab: "sb" };
+    const cat = params.get("catalog");
+    if (cat === "curated" || cat === "autoeq" || cat === "sb" || cat === "txt") {
+      return { open: true, tab: cat };
+    }
+    if (cat === "1") return { open: true, tab: "curated" };
   }
-  return false;
+  return { open: false, tab: "curated" };
 }
 
 function readInitialRuleModalOpen(): boolean {
@@ -215,7 +225,19 @@ export function App() {
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [errorToast, setErrorToast] = useState<CommandError | null>(readInitialDemoError);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [importOpen, setImportOpen] = useState<boolean>(readInitialImportOpen);
+  const initialCatalog = useMemo(() => readInitialCatalogState(), []);
+  const [catalogOpen, setCatalogOpen] = useState<boolean>(initialCatalog.open);
+  const [catalogTab, setCatalogTab] = useState<CatalogTab>(initialCatalog.tab);
+  const [autoeqCatalog, setAutoeqCatalog] = useState<AutoEqEntry[]>([]);
+  const [abSlots, setAbSlots] = useState<
+    Record<OutputTarget, { slot: "a" | "b"; a: DspAbSlot | null; b: DspAbSlot | null }>
+  >({
+    headphones: { slot: "a", a: null, b: null },
+    speakers: { slot: "a", a: null, b: null },
+  });
+  const abSlotsRef = useRef(abSlots);
+  abSlotsRef.current = abSlots;
+  const activeAbSlot = abSlots[state.hid.output].slot;
   const [importLoading, setImportLoading] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importScan, setImportScan] = useState<SbImportScanResult | null>(null);
@@ -653,6 +675,68 @@ export function App() {
     [runDspQuiet]
   );
 
+  const handleAutoPreamp = useCallback(
+    () => runDspQuiet(() => g6Api.autoPreamp()),
+    [runDspQuiet]
+  );
+
+  const handleSwitchAbSlot = useCallback(
+    (nextSlot: "a" | "b") => {
+      const output = state.hid.output;
+      const entry = abSlotsRef.current[output];
+      if (entry.slot === nextSlot) return;
+      const currentSnap: DspAbSlot = {
+        sbxMaster: state.hid.sbxActive,
+        scoutMode: state.hid.scoutActive,
+        sbx: structuredClone(state.hid.dsp.sbx),
+        eq: structuredClone(state.hid.dsp.eq),
+        profileId: state.activeProfileId,
+      };
+      const target = entry[nextSlot];
+      if (!target) {
+        const updated = {
+          ...abSlotsRef.current,
+          [output]: {
+            ...entry,
+            slot: nextSlot,
+            [entry.slot]: currentSnap,
+            [nextSlot]: structuredClone(currentSnap),
+          },
+        };
+        abSlotsRef.current = updated;
+        setAbSlots(updated);
+        return;
+      }
+      const prevSlot = entry.slot;
+      setBusy(true);
+      void g6Api
+        .applyDspSnapshot(
+          target.sbxMaster,
+          target.scoutMode,
+          target.sbx,
+          target.eq,
+          target.profileId
+        )
+        .then((next) => {
+          setState(next);
+          setErrorToast(null);
+          const updated = {
+            ...abSlotsRef.current,
+            [output]: {
+              ...abSlotsRef.current[output],
+              slot: nextSlot,
+              [prevSlot]: currentSnap,
+            },
+          };
+          abSlotsRef.current = updated;
+          setAbSlots(updated);
+        })
+        .catch((err) => setErrorToast(normalizeCommandError(err)))
+        .finally(() => setBusy(false));
+    },
+    [state.hid.output, state.hid.sbxActive, state.hid.scoutActive, state.hid.dsp, state.activeProfileId]
+  );
+
   const handleApplyProfile = useCallback(
     (profileId: string) => void runAction(() => g6Api.applyProfile(profileId)),
     [runAction]
@@ -677,10 +761,22 @@ export function App() {
       .finally(() => setImportLoading(false));
   }, []);
 
-  const handleOpenImport = useCallback(() => {
-    setImportOpen(true);
-    handleScanImports();
-  }, [handleScanImports]);
+  const handleOpenCatalog = useCallback(
+    (tab: CatalogTab) => {
+      setCatalogTab(tab);
+      setCatalogOpen(true);
+      if (tab === "sb" || importScan === null) {
+        handleScanImports();
+      }
+      if (autoeqCatalog.length === 0) {
+        void g6Api
+          .getAutoeqCatalog()
+          .then((list) => setAutoeqCatalog(list))
+          .catch((err) => setErrorToast(normalizeCommandError(err)));
+      }
+    },
+    [handleScanImports, importScan, autoeqCatalog.length]
+  );
 
   const handleImportItems = useCallback((items: SbImportCandidate[]) => {
     if (items.length === 0) return;
@@ -689,18 +785,41 @@ export function App() {
       .importSbCommandItems(items)
       .then((next) => {
         setState(next);
-        setImportOpen(false);
+        setCatalogOpen(false);
         setErrorToast(null);
       })
       .catch((err) => setErrorToast(normalizeCommandError(err)))
       .finally(() => setImporting(false));
   }, []);
 
+  const handleImportAutoeq = useCallback(
+    (entryId: string, applyNow: boolean) =>
+      void runAction(() => g6Api.importAutoeqProfile(entryId, applyNow)),
+    [runAction]
+  );
+
+  const handlePreviewTxt = useCallback(
+    (name: string, content: string) => g6Api.previewEqTxt(name, content),
+    []
+  );
+
+  const handleImportTxt = useCallback(
+    (name: string, content: string, applyNow: boolean) =>
+      void runAction(() => g6Api.importEqTxt(name, content, applyNow)),
+    [runAction]
+  );
+
   useEffect(() => {
-    if (importOpen && importScan === null && !importLoading) {
+    if (catalogOpen && importScan === null && !importLoading) {
       handleScanImports();
     }
-  }, [importOpen, importScan, importLoading, handleScanImports]);
+    if (catalogOpen && autoeqCatalog.length === 0) {
+      void g6Api
+        .getAutoeqCatalog()
+        .then((list) => setAutoeqCatalog(list))
+        .catch(() => {});
+    }
+  }, [catalogOpen, importScan, importLoading, handleScanImports, autoeqCatalog.length]);
 
   // Split resizer handlers
   const setGlowY = (clientY: number) => {
@@ -787,13 +906,30 @@ export function App() {
           ]
         : []),
       {
+        id: "act-catalog",
+        label: t("palette.openCatalog"),
+        run: () => {
+          setActiveTab("sound");
+          handleOpenCatalog("curated");
+        },
+      },
+      {
         id: "act-import",
         label: t("palette.openImport"),
         run: () => {
           setActiveTab("sound");
-          handleOpenImport();
+          handleOpenCatalog("sb");
         },
       },
+      ...(state.hid.connection === "connected" && !state.hid.directMode
+        ? [
+            {
+              id: "act-auto-preamp",
+              label: t("palette.autoPreamp"),
+              run: () => handleAutoPreamp(),
+            },
+          ]
+        : []),
       ...(state.audio.endpointFound && !opticalActive
         ? [
             {
@@ -829,7 +965,8 @@ export function App() {
       handleSetOutput,
       handleSetDirectMode,
       handleSetScoutMode,
-      handleOpenImport,
+      handleOpenCatalog,
+      handleAutoPreamp,
       handleSetMute,
       setTheme,
       setLocale,
@@ -897,6 +1034,8 @@ export function App() {
                   t={t}
                   state={state}
                   busy={busy}
+                  abSlot={activeAbSlot}
+                  onSwitchAbSlot={handleSwitchAbSlot}
                   onSetSbxMaster={handleSetSbxMaster}
                   onSetScoutMode={handleSetScoutMode}
                   onSetSbxEffect={handleSetSbxEffect}
@@ -905,11 +1044,12 @@ export function App() {
                   onSetEqEnabled={handleSetEqEnabled}
                   onSetEqPreamp={handleSetEqPreamp}
                   onSetEqBand={handleSetEqBand}
+                  onAutoPreamp={handleAutoPreamp}
                   onResetEqFlat={handleResetEqFlat}
                   onApplyProfile={handleApplyProfile}
                   onSaveCustomProfile={handleSaveCustomProfile}
                   onDeleteProfile={handleDeleteProfile}
-                  onOpenImport={handleOpenImport}
+                  onOpenCatalog={handleOpenCatalog}
                 />
               )}
 
@@ -1042,15 +1182,24 @@ export function App() {
         actions={paletteActions}
       />
 
-      <SbImportDialog
+      <PresetCatalogDialog
         t={t}
-        open={importOpen}
-        loading={importLoading}
-        importing={importing}
-        scanResult={importScan}
-        onScan={handleScanImports}
-        onImport={handleImportItems}
-        onClose={() => setImportOpen(false)}
+        open={catalogOpen}
+        initialTab={catalogTab}
+        profiles={state.profiles}
+        activeProfileId={state.activeProfileId}
+        autoeqCatalog={autoeqCatalog}
+        sbLoading={importLoading}
+        sbImporting={importing}
+        sbScanResult={importScan}
+        onScanSb={handleScanImports}
+        onImportSb={handleImportItems}
+        onApplyProfile={handleApplyProfile}
+        onDeleteProfile={handleDeleteProfile}
+        onImportAutoeq={handleImportAutoeq}
+        onPreviewTxt={handlePreviewTxt}
+        onImportTxt={handleImportTxt}
+        onClose={() => setCatalogOpen(false)}
       />
 
       <AutoRuleDialog

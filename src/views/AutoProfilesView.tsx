@@ -7,6 +7,7 @@ import type {
   SoundProfile,
 } from "../api/types";
 import type { I18nKey } from "../i18n";
+import { getProfileDisplayName } from "../lib/profileDisplay";
 
 interface AutoProfilesViewProps {
   t: (key: I18nKey) => string;
@@ -24,10 +25,8 @@ type HotkeyField = keyof HotkeyBindings;
 
 function profileName(t: (k: I18nKey) => string, profiles: SoundProfile[], id: string | null): string | null {
   if (!id) return null;
-  if (id === "music") return t("sound.profile.music");
-  if (id === "gaming") return t("sound.profile.gaming");
-  if (id === "movie") return t("sound.profile.movie");
-  return profiles.find((p) => p.id === id)?.name ?? id;
+  const found = profiles.find((p) => p.id === id);
+  return found ? getProfileDisplayName(t, found) : id;
 }
 
 function summarizeRule(t: (k: I18nKey) => string, profiles: SoundProfile[], rule: AutoProfileRule): string {
