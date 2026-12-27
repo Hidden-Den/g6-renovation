@@ -3,6 +3,7 @@ import type {
   AudioFormatOption,
   ChannelLayout,
   DacFilter,
+  SpeakerConnection,
   SpdifOutMode,
 } from "../api/types";
 import type { I18nKey } from "../i18n";
@@ -17,6 +18,7 @@ interface OutputViewProps {
   onSetAudioFormat: (sampleRate: number, bitsPerSample: number) => void;
   onSetChannelLayout: (layout: ChannelLayout) => void;
   onPlayChannelTest: () => void;
+  onSetSpeakerConnection: (connection: SpeakerConnection) => void;
   onSetSpdifMode: (mode: SpdifOutMode) => void;
 }
 
@@ -59,11 +61,16 @@ export function OutputView({
   onSetAudioFormat,
   onSetChannelLayout,
   onPlayChannelTest,
+  onSetSpeakerConnection,
   onSetSpdifMode,
 }: OutputViewProps) {
   const { hid, audio } = state;
   const hidUnavailable = hid.connection !== "connected" || busy;
   const audioUnavailable = !audio.endpointFound || busy;
+  const speakerConnection = state.outputMemory.speakerConnection;
+  const opticalConfigured = speakerConnection === "optical" || hid.spdifMode === "direct";
+  const opticalActive = hid.output === "speakers" && opticalConfigured;
+  const dacFilterDisabled = hidUnavailable || !hid.directMode || opticalActive;
   const spdifDirectDisabled = hidUnavailable || hid.output !== "speakers";
   const spdifDirectActive = hid.output === "speakers" && hid.spdifMode === "direct";
   const spdifPendingForSpeakers = hid.output !== "speakers" && hid.spdifMode === "direct";
@@ -73,14 +80,28 @@ export function OutputView({
     bitsPerSample: audio.bitsPerSample,
   };
   const currentKey = formatKey(currentFormat);
-  const formatOptions = audio.supportedFormats.some((f) => formatKey(f) === currentKey)
-    ? audio.supportedFormats
-    : [currentFormat, ...audio.supportedFormats];
-  const allowedLayouts = hid.directMode
-    ? (["stereo"] as ChannelLayout[])
-    : audio.supportedChannelLayouts.length > 0
-      ? audio.supportedChannelLayouts
-      : (["stereo", "surround51", "surround71"] as ChannelLayout[]);
+  const filteredSupportedFormats = opticalActive
+    ? audio.supportedFormats.filter((f) => f.bitsPerSample <= 24 && f.sampleRate <= 96000)
+    : audio.supportedFormats;
+  const formatOptions = filteredSupportedFormats.some((f) => formatKey(f) === currentKey)
+    ? filteredSupportedFormats
+    : [currentFormat, ...filteredSupportedFormats];
+  const allowedLayouts =
+    hid.directMode || opticalActive
+      ? (["stereo"] as ChannelLayout[])
+      : audio.supportedChannelLayouts.length > 0
+        ? audio.supportedChannelLayouts
+        : (["stereo", "surround51", "surround71"] as ChannelLayout[]);
+  const dacFilterHint = opticalActive
+    ? t("output.dacFilterOpticalUnavailable")
+    : hid.directMode
+      ? t("output.dacFilterDesc")
+      : t("output.dacFilterDirectOnly");
+  const channelsHint = opticalActive
+    ? t("output.channelsOpticalOnly")
+    : hid.directMode
+      ? t("output.channelsDirectOnly")
+      : t("output.channelsDesc");
   const testButtonLabel =
     testingChannels && testingChannel && VALID_TEST_CHANNELS.has(testingChannel)
       ? `${t("output.testing")} · ${t(`output.ch.${testingChannel}` as I18nKey)}`
@@ -104,13 +125,11 @@ export function OutputView({
       )}
 
       <div className="bg-paper border border-hairline rounded-[10px] px-4 py-1 flex flex-col">
-        {/* 1. DAC Filter — all 5 verified Cirrus Logic CS43131 filters */}
+        {/* 1. DAC Filter — all 5 verified Cirrus Logic CS43131 filters (Direct Mode only) */}
         <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
           <div className="min-w-0">
             <div className="text-[0.8125rem] font-medium text-ink">{t("output.dacFilter")}</div>
-            <div className="text-[0.6875rem] text-ink-muted mt-0.5">
-              {t("output.dacFilterDesc")}
-            </div>
+            <div className="text-[0.6875rem] text-ink-muted mt-0.5">{dacFilterHint}</div>
           </div>
           <div role="group" aria-label={t("output.dacFilter")} className="flex flex-wrap gap-1.5">
             {DAC_FILTERS.map((f) => {
@@ -119,10 +138,12 @@ export function OutputView({
                 <button
                   key={f.id}
                   type="button"
-                  disabled={hidUnavailable}
+                  disabled={dacFilterDisabled}
+                  aria-disabled={!hid.directMode || opticalActive ? "true" : undefined}
+                  title={!hid.directMode || opticalActive ? dacFilterHint : undefined}
                   aria-pressed={active}
                   onClick={() => onSetDacFilter(f.id)}
-                  className={`min-h-7 px-2.5 py-1 rounded-md border text-[0.6875rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
+                  className={`min-h-7 px-2.5 py-1 rounded-md border text-[0.6875rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed pressable ${
                     active
                       ? "bg-ink text-panel border-ink"
                       : "bg-panel text-ink-muted border-hairline hover:text-ink hover:bg-selection"
@@ -140,7 +161,11 @@ export function OutputView({
           <div className="min-w-0">
             <div className="text-[0.8125rem] font-medium text-ink">{t("output.audioFormat")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
-              {hid.directMode ? t("output.audioFormatDescDirect") : t("output.audioFormatDescDsp")}
+              {opticalActive
+                ? t("output.audioFormatDescOptical")
+                : hid.directMode
+                  ? t("output.audioFormatDescDirect")
+                  : t("output.audioFormatDescDsp")}
             </div>
           </div>
           <select
@@ -172,9 +197,7 @@ export function OutputView({
         <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
           <div className="min-w-0">
             <div className="text-[0.8125rem] font-medium text-ink">{t("output.channels")}</div>
-            <div className="text-[0.6875rem] text-ink-muted mt-0.5">
-              {hid.directMode ? t("output.channelsDirectOnly") : t("output.channelsDesc")}
-            </div>
+            <div className="text-[0.6875rem] text-ink-muted mt-0.5">{channelsHint}</div>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <div
@@ -191,7 +214,9 @@ export function OutputView({
                     type="button"
                     disabled={audioUnavailable || !supported}
                     aria-disabled={!supported ? "true" : undefined}
-                    title={!supported && hid.directMode ? t("output.channelsDirectOnly") : undefined}
+                    title={
+                      !supported && (hid.directMode || opticalActive) ? channelsHint : undefined
+                    }
                     aria-pressed={active}
                     onClick={() => onSetChannelLayout(layout.id)}
                     className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium tabular-nums whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed pressable ${
@@ -217,60 +242,109 @@ export function OutputView({
           </div>
         </div>
 
-        {/* 4. Optical S/PDIF Out (Off / Direct verified; Stereo Mix honestly unsupported over MI_04) */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3">
+        {/* 4. Speaker Connection (Line-Out vs Optical S/PDIF) */}
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 py-3 ${
+            opticalConfigured ? "border-b border-subtle" : ""
+          }`}
+        >
           <div className="min-w-0 flex-1">
-            <div className="text-[0.8125rem] font-medium text-ink">{t("output.spdif")}</div>
+            <div className="text-[0.8125rem] font-medium text-ink">{t("output.speakerConn")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
-              {spdifPendingForSpeakers ? t("output.spdifSavedForSpeakers") : t("output.spdifDesc")}
+              {opticalConfigured
+                ? t("output.speakerConnDescOptical")
+                : t("output.speakerConnDescLineOut")}
             </div>
           </div>
           <div
             role="group"
-            aria-label={t("output.spdif")}
+            aria-label={t("output.speakerConn")}
             className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
           >
             <button
               type="button"
-              disabled={hidUnavailable}
-              aria-pressed={hid.spdifMode === "off"}
+              disabled={busy || (hid.spdifMode === "direct" && hid.connection !== "connected")}
+              aria-pressed={!opticalConfigured}
               onClick={() => {
-                if (hid.spdifMode !== "off") onSetSpdifMode("off");
+                if (opticalConfigured) onSetSpeakerConnection("line_out");
               }}
               className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
-                hid.spdifMode === "off"
+                !opticalConfigured
                   ? "bg-ink text-panel"
                   : "bg-transparent text-ink-muted hover:text-ink"
               }`}
             >
-              {t("output.spdif.off")}
+              {t("output.speakerConn.line_out")}
             </button>
             <button
               type="button"
-              disabled={spdifDirectDisabled}
-              aria-pressed={spdifDirectActive}
+              disabled={busy}
+              aria-pressed={opticalConfigured}
               onClick={() => {
-                if (hid.spdifMode !== "direct") onSetSpdifMode("direct");
+                if (!opticalConfigured) onSetSpeakerConnection("optical");
               }}
               className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
-                spdifDirectActive
+                opticalConfigured
                   ? "bg-ink text-panel"
                   : "bg-transparent text-ink-muted hover:text-ink"
               }`}
             >
-              {t("output.spdif.direct")}
-            </button>
-            <button
-              type="button"
-              disabled
-              title={t("output.spdifStereoUnsupported")}
-              aria-disabled="true"
-              className="min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap bg-transparent text-ink-faint cursor-not-allowed"
-            >
-              {t("output.spdif.stereo_mix")}
+              {t("output.speakerConn.optical")}
             </button>
           </div>
         </div>
+
+        {/* 5. Optical S/PDIF Out (DSP vs Direct bypass) — shown when Optical is selected */}
+        {opticalConfigured && (
+          <div className="flex flex-wrap items-center justify-between gap-3 py-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-[0.8125rem] font-medium text-ink">{t("output.spdif")}</div>
+              <div className="text-[0.6875rem] text-ink-muted mt-0.5">
+                {spdifPendingForSpeakers
+                  ? t("output.spdifSavedForSpeakers")
+                  : spdifDirectActive
+                    ? t("output.spdifDirectActiveDesc")
+                    : t("output.spdifDesc")}
+              </div>
+            </div>
+            <div
+              role="group"
+              aria-label={t("output.spdif")}
+              className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+            >
+              <button
+                type="button"
+                disabled={hidUnavailable}
+                aria-pressed={hid.spdifMode === "off"}
+                onClick={() => {
+                  if (hid.spdifMode !== "off") onSetSpdifMode("off");
+                }}
+                className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
+                  hid.spdifMode === "off"
+                    ? "bg-ink text-panel"
+                    : "bg-transparent text-ink-muted hover:text-ink"
+                }`}
+              >
+                {t("output.spdif.off")}
+              </button>
+              <button
+                type="button"
+                disabled={spdifDirectDisabled}
+                aria-pressed={spdifDirectActive}
+                onClick={() => {
+                  if (hid.spdifMode !== "direct") onSetSpdifMode("direct");
+                }}
+                className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
+                  spdifDirectActive
+                    ? "bg-ink text-panel"
+                    : "bg-transparent text-ink-muted hover:text-ink"
+                }`}
+              >
+                {t("output.spdif.direct")}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </section>
   );

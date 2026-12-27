@@ -3,7 +3,7 @@
 use crate::autoprofiles::AutoProfilesConfig;
 use crate::g6_hid::HidSnapshot;
 use crate::profiles::SoundProfile;
-use crate::protocol::OutputTarget;
+use crate::protocol::{OutputTarget, SpdifOutMode};
 use crate::win_audio::AudioSnapshot;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -29,6 +29,23 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakerConnection {
+    #[default]
+    LineOut,
+    Optical,
+}
+
+pub fn is_optical_active(
+    output: OutputTarget,
+    speaker_connection: SpeakerConnection,
+    spdif_mode: SpdifOutMode,
+) -> bool {
+    output == OutputTarget::Speakers
+        && (speaker_connection == SpeakerConnection::Optical || spdif_mode == SpdifOutMode::Direct)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
@@ -39,6 +56,8 @@ pub struct PersistedState {
     pub balance: i8,
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    #[serde(default)]
+    pub speaker_connection: SpeakerConnection,
 }
 
 impl Default for PersistedState {
@@ -56,6 +75,7 @@ impl Default for PersistedState {
             destroy_on_close: true,
             balance: 0,
             notifications_enabled: true,
+            speaker_connection: SpeakerConnection::LineOut,
         }
     }
 }
@@ -197,6 +217,59 @@ mod tests {
         assert!(loaded.headphones.muted);
         assert!(!loaded.destroy_on_close);
 
+        // Legacy state.json without speakerConnection defaults to LineOut
+        let legacy_json = r#"{"headphones":{"volume":22,"muted":false},"speakers":{"volume":41,"muted":false},"destroyOnClose":true,"balance":0,"notificationsEnabled":true}"#;
+        fs::write(&path, legacy_json).unwrap();
+        let legacy_loaded = PersistedState::load_or_default(&path);
+        assert_eq!(legacy_loaded.speaker_connection, SpeakerConnection::LineOut);
+        assert_eq!(legacy_loaded.speakers.volume, 41);
+
+        // Round-trip save/load of Optical
+        let mut opt_prefs = legacy_loaded;
+        opt_prefs.speaker_connection = SpeakerConnection::Optical;
+        opt_prefs.save(&path).unwrap();
+        let opt_loaded = PersistedState::load_or_default(&path);
+        assert_eq!(opt_loaded.speaker_connection, SpeakerConnection::Optical);
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_optical_active_truth_table() {
+        assert!(!is_optical_active(
+            OutputTarget::Headphones,
+            SpeakerConnection::LineOut,
+            SpdifOutMode::Off
+        ));
+        assert!(!is_optical_active(
+            OutputTarget::Headphones,
+            SpeakerConnection::Optical,
+            SpdifOutMode::Off
+        ));
+        assert!(!is_optical_active(
+            OutputTarget::Headphones,
+            SpeakerConnection::Optical,
+            SpdifOutMode::Direct
+        ));
+        assert!(!is_optical_active(
+            OutputTarget::Speakers,
+            SpeakerConnection::LineOut,
+            SpdifOutMode::Off
+        ));
+        assert!(is_optical_active(
+            OutputTarget::Speakers,
+            SpeakerConnection::LineOut,
+            SpdifOutMode::Direct
+        ));
+        assert!(is_optical_active(
+            OutputTarget::Speakers,
+            SpeakerConnection::Optical,
+            SpdifOutMode::Off
+        ));
+        assert!(is_optical_active(
+            OutputTarget::Speakers,
+            SpeakerConnection::Optical,
+            SpdifOutMode::Direct
+        ));
     }
 }

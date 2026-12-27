@@ -66,6 +66,22 @@ export function MixerView({
   const { hid, audio } = state;
   const { voice } = hid;
   const hidUnavailable = hid.connection !== "connected" || busy;
+  const opticalActive =
+    hid.output === "speakers" &&
+    (state.outputMemory.speakerConnection === "optical" || hid.spdifMode === "direct");
+  const balanceUnavailable = !audio.endpointFound || opticalActive;
+
+  useEffect(() => {
+    if (balanceUnavailable) {
+      draggingRef.current.delete("balance");
+      const existing = timersRef.current.get("balance");
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+        timersRef.current.delete("balance");
+      }
+      setBalanceDraft(audio.balance);
+    }
+  }, [balanceUnavailable, audio.balance]);
 
   const [balanceDraft, setBalanceDraft] = useState(audio.balance);
   const [nrDraft, setNrDraft] = useState(voice.noiseReductionLevel);
@@ -173,7 +189,9 @@ export function MixerView({
               max={100}
               step={1}
               value={balanceDraft}
-              disabled={!audio.endpointFound}
+              disabled={balanceUnavailable}
+              aria-disabled={opticalActive ? "true" : undefined}
+              title={opticalActive ? t("dock.opticalVolumeHint") : undefined}
               aria-valuetext={formatBalance(balanceDraft)}
               onPointerDown={() => draggingRef.current.add("balance")}
               onChange={(e) => {
@@ -210,13 +228,15 @@ export function MixerView({
             {balanceDraft !== 0 && (
               <button
                 type="button"
-                disabled={!audio.endpointFound}
+                disabled={balanceUnavailable}
+                aria-disabled={opticalActive ? "true" : undefined}
+                title={opticalActive ? t("dock.opticalVolumeHint") : undefined}
                 onClick={() => {
                   cancelTimer("balance");
                   setBalanceDraft(0);
                   onSetBalance(0);
                 }}
-                className="min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer pressable"
+                className="min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed pressable"
               >
                 {t("mixer.balanceCenter")}
               </button>

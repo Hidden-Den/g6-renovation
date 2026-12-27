@@ -19,6 +19,7 @@ import type {
   SbxEffect,
   SmartVolumeMode,
   SoundProfile,
+  SpeakerConnection,
   SpdifOutMode,
 } from "./types";
 
@@ -26,6 +27,8 @@ export const EVENT_STATE_CHANGED = "g6-state-changed";
 export const EVENT_CHANNEL_TEST_STEP = "g6-channel-test-step";
 
 const DSP_MAX_SAMPLE_RATE = 96000;
+const OPTICAL_MAX_SAMPLE_RATE = 96000;
+const OPTICAL_MAX_BITS = 24;
 const MOCK_STEREO_RATES = [384000, 192000, 96000, 88200, 48000, 44100];
 const MOCK_SURROUND_RATES = [96000, 88200, 48000, 44100];
 const MOCK_BITS = [32, 24, 16];
@@ -43,8 +46,17 @@ function buildFormatOptions(rates: number[]): AudioFormatOption[] {
 
 function mockCapabilitiesForMode(
   layout: ChannelLayout,
-  directMode: boolean
+  directMode: boolean,
+  opticalActive = false
 ): { layouts: ChannelLayout[]; formats: AudioFormatOption[] } {
+  if (opticalActive) {
+    return {
+      layouts: ["stereo"],
+      formats: buildFormatOptions(MOCK_STEREO_RATES).filter(
+        (f) => f.bitsPerSample <= OPTICAL_MAX_BITS && f.sampleRate <= OPTICAL_MAX_SAMPLE_RATE
+      ),
+    };
+  }
   if (directMode) {
     return {
       layouts: ["stereo"],
@@ -410,6 +422,7 @@ export class MockG6Backend {
         destroyOnClose: true,
         balance: 0,
         notificationsEnabled: true,
+        speakerConnection: "line_out",
       },
       sbCommandRunning: sbConflict,
       profiles: structuredClone(DEFAULT_BUILTIN_PROFILES),
@@ -494,6 +507,41 @@ export class MockG6Backend {
     return this.emit();
   }
 
+  private isOpticalActive(): boolean {
+    return (
+      this.state.hid.output === "speakers" &&
+      (this.state.outputMemory.speakerConnection === "optical" ||
+        this.state.hid.spdifMode === "direct")
+    );
+  }
+
+  private reconcileAudio(): void {
+    const directMode = this.state.hid.directMode;
+    const opticalActive = this.isOpticalActive();
+    const nextLayout: ChannelLayout =
+      directMode || opticalActive ? "stereo" : this.state.audio.channelLayout;
+    const caps = mockCapabilitiesForMode(nextLayout, directMode, opticalActive);
+    this.state.audio.channelLayout = nextLayout;
+    this.state.audio.channels =
+      nextLayout === "surround71" ? 8 : nextLayout === "surround51" ? 6 : 2;
+    this.state.audio.supportedChannelLayouts = caps.layouts;
+    this.state.audio.supportedFormats = caps.formats;
+    const maxPrefBits = opticalActive
+      ? Math.min(this.state.audio.bitsPerSample, OPTICAL_MAX_BITS)
+      : this.state.audio.bitsPerSample;
+    const maxPrefRate = opticalActive
+      ? Math.min(this.state.audio.sampleRate, OPTICAL_MAX_SAMPLE_RATE)
+      : !directMode && this.state.audio.sampleRate > DSP_MAX_SAMPLE_RATE
+        ? DSP_MAX_SAMPLE_RATE
+        : this.state.audio.sampleRate;
+    const chosen = mockPickCompatible(caps.formats, maxPrefBits, maxPrefRate);
+    if (chosen) {
+      this.state.audio.sampleRate = chosen.sampleRate;
+      this.state.audio.bitsPerSample = chosen.bitsPerSample;
+      this.state.audio.format = formatPresetFromRaw(chosen.sampleRate, chosen.bitsPerSample);
+    }
+  }
+
   async setOutput(target: OutputTarget): Promise<AppStateSnapshot> {
     const prev = this.state.hid.output;
     if (prev !== target) {
@@ -505,6 +553,7 @@ export class MockG6Backend {
       this.state.hid.output = target;
       this.state.audio.volume = restored.volume;
       this.state.audio.muted = restored.muted;
+      this.reconcileAudio();
     }
     return this.emit();
   }
@@ -514,21 +563,7 @@ export class MockG6Backend {
     this.emit();
     await new Promise((r) => setTimeout(r, 120));
     this.state.hid.directMode = enabled;
-    const nextLayout: ChannelLayout = enabled ? "stereo" : this.state.audio.channelLayout;
-    const caps = mockCapabilitiesForMode(nextLayout, enabled);
-    this.state.audio.channelLayout = nextLayout;
-    this.state.audio.channels = nextLayout === "surround71" ? 8 : nextLayout === "surround51" ? 6 : 2;
-    this.state.audio.supportedChannelLayouts = caps.layouts;
-    this.state.audio.supportedFormats = caps.formats;
-    const maxPref = !enabled && this.state.audio.sampleRate > DSP_MAX_SAMPLE_RATE
-      ? DSP_MAX_SAMPLE_RATE
-      : this.state.audio.sampleRate;
-    const chosen = mockPickCompatible(caps.formats, this.state.audio.bitsPerSample, maxPref);
-    if (chosen) {
-      this.state.audio.sampleRate = chosen.sampleRate;
-      this.state.audio.bitsPerSample = chosen.bitsPerSample;
-      this.state.audio.format = formatPresetFromRaw(chosen.sampleRate, chosen.bitsPerSample);
-    }
+    this.reconcileAudio();
     this.state.hid.connection = "connected";
     return this.emit();
   }
@@ -562,7 +597,20 @@ export class MockG6Backend {
     this.emit();
     await new Promise((r) => setTimeout(r, 120));
     this.state.hid.spdifMode = mode;
+    if (mode === "direct") {
+      this.state.outputMemory.speakerConnection = "optical";
+    }
+    this.reconcileAudio();
     this.state.hid.connection = "connected";
+    return this.emit();
+  }
+
+  async setSpeakerConnection(connection: SpeakerConnection): Promise<AppStateSnapshot> {
+    this.state.outputMemory.speakerConnection = connection;
+    if (connection === "line_out" && this.state.hid.spdifMode === "direct") {
+      this.state.hid.spdifMode = "off";
+    }
+    this.reconcileAudio();
     return this.emit();
   }
 
@@ -583,13 +631,14 @@ export class MockG6Backend {
   }
 
   async setChannelLayout(layout: ChannelLayout): Promise<AppStateSnapshot> {
-    if (this.state.hid.directMode && layout !== "stereo") {
+    const opticalActive = this.isOpticalActive();
+    if ((this.state.hid.directMode || opticalActive) && layout !== "stereo") {
       throw {
         code: "ERR_AUDIO_FORMAT",
         message: "Selected audio format is not supported by the device",
       } satisfies CommandError;
     }
-    const caps = mockCapabilitiesForMode(layout, this.state.hid.directMode);
+    const caps = mockCapabilitiesForMode(layout, this.state.hid.directMode, opticalActive);
     const chosen = mockPickCompatible(
       caps.formats,
       this.state.audio.bitsPerSample,
@@ -986,6 +1035,11 @@ export const g6Api = {
   },
   async setSpdifMode(mode: SpdifOutMode): Promise<AppStateSnapshot> {
     return isTauriRuntime() ? invoke("set_spdif_mode", { mode }) : mockBackend.setSpdifMode(mode);
+  },
+  async setSpeakerConnection(connection: SpeakerConnection): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_speaker_connection", { connection })
+      : mockBackend.setSpeakerConnection(connection);
   },
   async setAudioFormat(sampleRate: number, bitsPerSample: number): Promise<AppStateSnapshot> {
     return isTauriRuntime()

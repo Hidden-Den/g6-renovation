@@ -16,6 +16,7 @@ import type {
   SbImportScanResult,
   SbxEffect,
   SmartVolumeMode,
+  SpeakerConnection,
   SpdifOutMode,
 } from "./api/types";
 import { AutoRuleDialog } from "./components/AutoRuleDialog";
@@ -155,6 +156,7 @@ const INITIAL_STATE: AppStateSnapshot = {
     destroyOnClose: true,
     balance: 0,
     notificationsEnabled: true,
+    speakerConnection: "line_out",
   },
   sbCommandRunning: false,
   profiles: DEFAULT_BUILTIN_PROFILES,
@@ -411,6 +413,12 @@ export function App() {
 
   const handleSetSpdifMode = useCallback(
     (mode: SpdifOutMode) => void runAction(() => g6Api.setSpdifMode(mode)),
+    [runAction]
+  );
+
+  const handleSetSpeakerConnection = useCallback(
+    (connection: SpeakerConnection) =>
+      void runAction(() => g6Api.setSpeakerConnection(connection)),
     [runAction]
   );
 
@@ -747,8 +755,11 @@ export function App() {
     }
   };
 
-  const paletteActions: PaletteAction[] = useMemo(
-    () => [
+  const paletteActions: PaletteAction[] = useMemo(() => {
+    const opticalActive =
+      state.hid.output === "speakers" &&
+      (state.outputMemory.speakerConnection === "optical" || state.hid.spdifMode === "direct");
+    return [
       { id: "tab-output", label: t("nav.output"), run: () => setActiveTab("output") },
       { id: "tab-sound", label: t("nav.sound"), run: () => setActiveTab("sound") },
       { id: "tab-mixer", label: t("nav.mixer"), run: () => setActiveTab("mixer") },
@@ -783,11 +794,15 @@ export function App() {
           handleOpenImport();
         },
       },
-      {
-        id: "act-mute",
-        label: t("palette.toggleMute"),
-        run: () => handleSetMute(!state.audio.muted),
-      },
+      ...(state.audio.endpointFound && !opticalActive
+        ? [
+            {
+              id: "act-mute",
+              label: t("palette.toggleMute"),
+              run: () => handleSetMute(!state.audio.muted),
+            },
+          ]
+        : []),
       {
         id: "act-theme",
         label: t("palette.toggleTheme"),
@@ -798,13 +813,16 @@ export function App() {
         label: t("palette.toggleLanguage"),
         run: () => setLocale(locale === "ru" ? "en" : "ru"),
       },
-    ],
-    [
+    ];
+  }, [
       t,
       state.hid.connection,
       state.hid.output,
       state.hid.directMode,
+      state.hid.spdifMode,
       state.hid.scoutActive,
+      state.outputMemory.speakerConnection,
+      state.audio.endpointFound,
       state.audio.muted,
       theme,
       locale,
@@ -815,8 +833,7 @@ export function App() {
       handleSetMute,
       setTheme,
       setLocale,
-    ]
-  );
+    ]);
 
   const zoomPct = Math.round(zoom * 100);
 
@@ -870,6 +887,7 @@ export function App() {
                   onSetAudioFormat={handleSetAudioFormat}
                   onSetChannelLayout={handleSetChannelLayout}
                   onPlayChannelTest={handlePlayChannelTest}
+                  onSetSpeakerConnection={handleSetSpeakerConnection}
                   onSetSpdifMode={handleSetSpdifMode}
                 />
               )}
