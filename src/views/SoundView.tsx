@@ -766,14 +766,41 @@ export function SoundView({
             eqMode === "hardware" && directBypass ? "opacity-45" : ""
           }`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-subtle">
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <label
-                htmlFor="eq-master-switch"
-                className="text-[0.8125rem] font-semibold text-ink cursor-pointer truncate"
-              >
-                {t("sound.eqTitle")}
-              </label>
+          <div className="flex flex-col gap-2 pb-1.5 border-b border-subtle">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <label
+                  htmlFor="eq-master-switch"
+                  className="text-[0.8125rem] font-semibold text-ink cursor-pointer truncate"
+                >
+                  {t("sound.eqTitle")}
+                </label>
+                {eqMode === "hardware" && scoutConflict ? (
+                  <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
+                    {t("sound.scoutPaused")}
+                  </span>
+                ) : (
+                  eqMode === "hardware" &&
+                  focusedEqLabel && (
+                    <span className="text-[0.6875rem] text-ink-muted tabular-nums truncate">
+                      {focusedEqLabel}
+                    </span>
+                  )
+                )}
+              </div>
+              <MonoSwitch
+                id="eq-master-switch"
+                checked={eqMode === "peq" ? softwareDsp.peqEnabled : eq.enabled}
+                disabled={
+                  eqMode === "hardware"
+                    ? hidUnavailable || directBypass || scoutConflict
+                    : busy
+                }
+                onChange={eqMode === "peq" ? onSetSoftwarePeqEnabled : onSetEqEnabled}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
               <div
                 role="group"
                 aria-label={t("sound.eqModeLabel")}
@@ -798,64 +825,43 @@ export function SoundView({
                   );
                 })}
               </div>
-              {eqMode === "hardware" && scoutConflict ? (
-                <span className="px-1.5 py-0.25 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
-                  {t("sound.scoutPaused")}
-                </span>
-              ) : (
-                eqMode === "hardware" &&
-                focusedEqLabel && (
-                  <span className="text-[0.6875rem] text-ink-muted tabular-nums truncate">
-                    {focusedEqLabel}
-                  </span>
-                )
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                disabled={
-                  eqMode === "hardware"
-                    ? hidUnavailable || directBypass || scoutConflict
-                    : busy
-                }
-                onClick={() => {
-                  clearAllDrafts();
-                  if (eqMode === "peq") onAutoSoftwarePeqPreamp();
-                  else onAutoPreamp();
-                }}
-                className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
-              >
-                <Sparkles className="w-3 h-3 shrink-0" />
-                <span>{t("sound.eqAutoPreamp")}</span>
-              </button>
-              <button
-                type="button"
-                disabled={
-                  eqMode === "hardware"
-                    ? hidUnavailable || directBypass || scoutConflict
-                    : busy
-                }
-                onClick={() => {
-                  clearAllDrafts();
-                  if (eqMode === "peq") onResetSoftwarePeqFlat();
-                  else onResetEqFlat();
-                }}
-                className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
-              >
-                <RotateCcw className="w-3 h-3 shrink-0" />
-                <span>{t("sound.eqReset")}</span>
-              </button>
-              <MonoSwitch
-                id="eq-master-switch"
-                checked={eqMode === "peq" ? softwareDsp.peqEnabled : eq.enabled}
-                disabled={
-                  eqMode === "hardware"
-                    ? hidUnavailable || directBypass || scoutConflict
-                    : busy
-                }
-                onChange={eqMode === "peq" ? onSetSoftwarePeqEnabled : onSetEqEnabled}
-              />
+
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={
+                    eqMode === "hardware"
+                      ? hidUnavailable || directBypass || scoutConflict
+                      : busy
+                  }
+                  onClick={() => {
+                    clearAllDrafts();
+                    if (eqMode === "peq") onAutoSoftwarePeqPreamp();
+                    else onAutoPreamp();
+                  }}
+                  className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
+                >
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span>{t("sound.eqAutoPreamp")}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    eqMode === "hardware"
+                      ? hidUnavailable || directBypass || scoutConflict
+                      : busy
+                  }
+                  onClick={() => {
+                    clearAllDrafts();
+                    if (eqMode === "peq") onResetSoftwarePeqFlat();
+                    else onResetEqFlat();
+                  }}
+                  className="inline-flex items-center gap-1 min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-ink hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
+                >
+                  <RotateCcw className="w-3 h-3 shrink-0" />
+                  <span>{t("sound.eqReset")}</span>
+                </button>
+              </div>
             </div>
           </div>
 
