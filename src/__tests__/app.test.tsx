@@ -411,6 +411,9 @@ describe("QA UI/UX polish regressions", () => {
     expect(await screen.findByRole("heading", { level: 1, name: /Настройки|Settings/ })).toBeInTheDocument();
     // Only the Settings reset button is rendered (Titlebar zoom pill hidden on Settings)
     expect(screen.getAllByRole("button", { name: /Сбросить|Reset/ })).toHaveLength(1);
+    expect(
+      within(screen.getByRole("banner")).queryByRole("button", { name: "150%" })
+    ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Уменьшить масштаб|Zoom out/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Увеличить масштаб|Zoom in/ })).toBeInTheDocument();
     expect(screen.getByRole("navigation", { name: /Основная навигация|Main navigation/ })).toBeInTheDocument();

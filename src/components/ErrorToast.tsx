@@ -24,7 +24,7 @@ export function ErrorToast({ t, error, onDismiss }: ErrorToastProps) {
         <span className="text-[0.75rem] font-medium text-ink min-w-[min(100%,8rem)] flex-1 break-words">
           {error.message}
         </span>
-        <span className="px-1.5 py-0.5 text-[0.625rem] font-mono rounded bg-paper border border-hairline text-ink-muted shrink-0">
+        <span className="px-1.5 py-0.5 text-[0.625rem] font-mono rounded bg-paper border border-hairline text-ink-muted shrink-0 max-w-full break-all">
           {error.code}
         </span>
       </div>
