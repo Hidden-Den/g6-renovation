@@ -42,9 +42,20 @@ fn read_audio_after_reenum(direct_mode: bool) -> Result<AudioSnapshot, AudioErro
     let mut last_err = AudioError::EndpointNotFound;
     for attempt in 0..10 {
         match read_audio_snapshot_for_mode(direct_mode) {
-            Ok(snap) => return Ok(snap),
+            Ok(snap) if !snap.supported_formats.is_empty() || attempt == 9 => return Ok(snap),
+            Ok(_) => {
+                // Transient Activate::<IAudioClient> failure can return empty capabilities during re-enum.
+                last_err = AudioError::Com("Audio capability probe returned empty matrix".into());
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
             Err(AudioError::EndpointNotFound) => {
                 last_err = AudioError::EndpointNotFound;
+                if attempt < 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+            Err(AudioError::Com(msg)) => {
+                last_err = AudioError::Com(msg);
                 if attempt < 9 {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
@@ -164,6 +175,8 @@ pub struct BackendState {
     pub auto_eval_lock: Mutex<()>,
     pub system_pump: Mutex<Option<Arc<SystemEventPump>>>,
     pub flushing_pending_profile: AtomicBool,
+    pub direct_mode_in_flight: AtomicBool,
+    pub direct_audio_syncing: AtomicBool,
     pub dsp_param_seq: Mutex<HashMap<String, u64>>,
     pub audio_write_lock: Arc<Mutex<()>>,
     pub volume_seq: AtomicU64,
@@ -215,16 +228,100 @@ impl BackendState {
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
     }
 
+    /// Re-read Windows audio for `direct_mode` under `audio_write_lock`, auto-reconcile
+    /// incompatible layouts/sample rates (Direct Mode -> Stereo; DSP Mode -> <= 96 kHz),
+    /// and commit `guard.audio` without releasing `audio_write_lock`.
+    pub fn reconcile_audio_for_mode(&self, direct_mode: bool) -> (bool, AppStateSnapshot) {
+        let _audio_guard = self.audio_write_lock.lock().unwrap();
+        let mut audio = match read_audio_after_reenum(direct_mode) {
+            Ok(a) => a,
+            Err(e) => {
+                log_warn(&format!(
+                    "read_audio_after_reenum(direct={direct_mode}) failed: {e}"
+                ));
+                let mut cur = self.snapshot.lock().unwrap().audio.clone();
+                // Do not carry stale pre-toggle capability lists into the new mode.
+                cur.supported_formats.clear();
+                cur.supported_channel_layouts = if direct_mode {
+                    vec![ChannelLayout::Stereo]
+                } else {
+                    Vec::new()
+                };
+                cur
+            }
+        };
+        if audio.endpoint_found {
+            if direct_mode && audio.channel_layout != ChannelLayout::Stereo {
+                if let Some(chosen) = pick_compatible_format(
+                    &audio.supported_formats,
+                    audio.bits_per_sample,
+                    audio.sample_rate,
+                ) {
+                    match set_format_and_channels_raw(
+                        chosen.sample_rate,
+                        chosen.bits_per_sample,
+                        ChannelLayout::Stereo,
+                    ) {
+                        Ok(()) => {
+                            if let Ok(updated) = read_audio_after_reenum(direct_mode) {
+                                audio = updated;
+                            }
+                        }
+                        Err(e) => {
+                            log_warn(&format!(
+                                "auto-switch to Stereo on Direct Mode ON failed: {e}"
+                            ));
+                        }
+                    }
+                }
+            } else if !direct_mode && audio.sample_rate > DSP_MODE_MAX_SAMPLE_RATE {
+                if let Some(chosen) = pick_compatible_format(
+                    &audio.supported_formats,
+                    audio.bits_per_sample,
+                    DSP_MODE_MAX_SAMPLE_RATE,
+                ) {
+                    match set_format_and_channels_raw(
+                        chosen.sample_rate,
+                        chosen.bits_per_sample,
+                        audio.channel_layout,
+                    ) {
+                        Ok(()) => {
+                            if let Ok(updated) = read_audio_after_reenum(direct_mode) {
+                                audio = updated;
+                            }
+                        }
+                        Err(e) => {
+                            log_warn(&format!(
+                                "auto step-down to <=96 kHz on Direct Mode OFF failed: {e}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let store = self.profiles.lock().unwrap();
+        let mut guard = self.snapshot.lock().unwrap();
+        let mode_matches = guard.hid.direct_mode == direct_mode;
+        if mode_matches {
+            overlay_pending_direct_profile(&mut guard, &store);
+            guard.audio = audio;
+            guard.sb_command_running = running_exe_names().contains("creative.sbcommand.exe");
+        }
+        (mode_matches, guard.clone())
+    }
+
     pub fn update_hid_snapshot(
         self: &Arc<Self>,
         hid: HidSnapshot,
         is_unsolicited: bool,
         app: &AppHandle,
     ) {
-        let (action, pending_to_flush) = {
+        let (action, pending_to_flush, mode_sync_needed) = {
             // Lock order invariant: always lock `profiles` before `snapshot`.
             let store = self.profiles.lock().unwrap();
             let mut guard = self.snapshot.lock().unwrap();
+            let prev_conn = guard.hid.connection;
+            let prev_direct = guard.hid.direct_mode;
             let act = reconcile_hid_update(&mut guard, hid, is_unsolicited);
             if matches!(act, ExternalOutputAction::ApplyRemembered(_)) {
                 let _ = guard.output_memory.save(&self.state_path);
@@ -243,8 +340,38 @@ impl BackendState {
             } else {
                 None
             };
-            (act, pending)
+            let need_audio_sync = if guard.hid.connection == HidConnectionState::Connected
+                && !self.direct_mode_in_flight.load(Ordering::SeqCst)
+                && (prev_conn != HidConnectionState::Connected
+                    || prev_direct != guard.hid.direct_mode)
+            {
+                Some(guard.hid.direct_mode)
+            } else {
+                None
+            };
+            (act, pending, need_audio_sync)
         };
+        if let Some(target_direct) = mode_sync_needed {
+            if !self.direct_audio_syncing.swap(true, Ordering::SeqCst) {
+                let st = Arc::clone(self);
+                let app_clone = app.clone();
+                let _ = std::thread::Builder::new()
+                    .name("g6-direct-audio-sync".into())
+                    .spawn(move || {
+                        let mut desired = target_direct;
+                        loop {
+                            let (mode_matches, snap) = st.reconcile_audio_for_mode(desired);
+                            if !mode_matches {
+                                desired = snap.hid.direct_mode;
+                                continue;
+                            }
+                            break;
+                        }
+                        st.direct_audio_syncing.store(false, Ordering::SeqCst);
+                        st.emit_state(&app_clone);
+                    });
+            }
+        }
         if let ExternalOutputAction::ApplyRemembered(mem) = action {
             let lock = Arc::clone(&self.audio_write_lock);
             let _ = std::thread::Builder::new()
@@ -682,8 +809,10 @@ impl BackendState {
             }
         }
 
-        // Prevent `update_hid_snapshot` from spawning a concurrent `g6-flush-profile` thread
-        // while `set_direct_mode_inner(false)` itself handles flushing any pending profile.
+        // Prevent `update_hid_snapshot` from spawning concurrent profile flush or audio sync
+        // threads while `set_direct_mode_inner_with_source` handles both itself.
+        self.direct_mode_in_flight.store(true, Ordering::SeqCst);
+        let _direct_guard = FlushFlagGuard(&self.direct_mode_in_flight);
         let _flush_guard = if !enabled {
             self.flushing_pending_profile.store(true, Ordering::SeqCst);
             Some(FlushFlagGuard(&self.flushing_pending_profile))
@@ -727,65 +856,7 @@ impl BackendState {
                 }
             }
         }
-        let mut audio = read_audio_after_reenum(enabled)
-            .unwrap_or_else(|_| self.snapshot.lock().unwrap().audio.clone());
-        if audio.endpoint_found {
-            if enabled && audio.channel_layout != ChannelLayout::Stereo {
-                if let Some(chosen) = pick_compatible_format(
-                    &audio.supported_formats,
-                    audio.bits_per_sample,
-                    audio.sample_rate,
-                ) {
-                    match set_format_and_channels_raw(
-                        chosen.sample_rate,
-                        chosen.bits_per_sample,
-                        ChannelLayout::Stereo,
-                    ) {
-                        Ok(()) => {
-                            if let Ok(updated) = read_audio_after_reenum(enabled) {
-                                audio = updated;
-                            }
-                        }
-                        Err(e) => {
-                            log_warn(&format!(
-                                "auto-switch to Stereo on Direct Mode ON failed: {e}"
-                            ));
-                        }
-                    }
-                }
-            } else if !enabled && audio.sample_rate > DSP_MODE_MAX_SAMPLE_RATE {
-                if let Some(chosen) = pick_compatible_format(
-                    &audio.supported_formats,
-                    audio.bits_per_sample,
-                    DSP_MODE_MAX_SAMPLE_RATE,
-                ) {
-                    match set_format_and_channels_raw(
-                        chosen.sample_rate,
-                        chosen.bits_per_sample,
-                        audio.channel_layout,
-                    ) {
-                        Ok(()) => {
-                            if let Ok(updated) = read_audio_after_reenum(enabled) {
-                                audio = updated;
-                            }
-                        }
-                        Err(e) => {
-                            log_warn(&format!(
-                                "auto step-down to <=96 kHz on Direct Mode OFF failed: {e}"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        let snap = {
-            let store = self.profiles.lock().unwrap();
-            let mut guard = self.snapshot.lock().unwrap();
-            overlay_pending_direct_profile(&mut guard, &store);
-            guard.audio = audio;
-            guard.sb_command_running = running_exe_names().contains("creative.sbcommand.exe");
-            guard.clone()
-        };
+        let (_matched, snap) = self.reconcile_audio_for_mode(enabled);
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)
     }
@@ -1144,7 +1215,21 @@ pub async fn set_audio_format(
         let direct_mode = st.snapshot.lock().unwrap().hid.direct_mode;
         let current = read_audio_snapshot_for_mode(direct_mode)
             .unwrap_or_else(|_| st.snapshot.lock().unwrap().audio.clone());
-        let layout = current.channel_layout;
+        let matrix = probe_supported_audio_matrix().ok();
+        let layout = if direct_mode {
+            ChannelLayout::Stereo
+        } else if let Some(ref m) = matrix {
+            if m.for_layout(current.channel_layout)
+                .iter()
+                .any(|f| f.sample_rate <= DSP_MODE_MAX_SAMPLE_RATE)
+            {
+                current.channel_layout
+            } else {
+                ChannelLayout::Stereo
+            }
+        } else {
+            current.channel_layout
+        };
         let allowed = current
             .supported_formats
             .iter()

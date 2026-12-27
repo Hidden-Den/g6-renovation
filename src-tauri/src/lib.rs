@@ -80,6 +80,8 @@ pub fn run() {
                     auto_eval_lock: Mutex::new(()),
                     system_pump: Mutex::new(None),
                     flushing_pending_profile: AtomicBool::new(false),
+                    direct_mode_in_flight: AtomicBool::new(false),
+                    direct_audio_syncing: AtomicBool::new(false),
                     dsp_param_seq: Mutex::new(HashMap::new()),
                     audio_write_lock: Arc::new(Mutex::new(())),
                     volume_seq: AtomicU64::new(0),

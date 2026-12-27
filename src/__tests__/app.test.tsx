@@ -600,11 +600,13 @@ describe("QA UI/UX polish regressions", () => {
     await expect(mock.playChannelTest()).rejects.toMatchObject({ code: "ERR_AUDIO_MUTED" });
   });
 
-  it("disables 5.1/7.1 in Direct Mode and disables Test button when muted in OutputView", async () => {
+  it("disables 5.1/7.1 in Direct Mode even with stale supportedChannelLayouts and disables Test button when muted", async () => {
     const { OutputView } = await import("../views/OutputView");
     const mock = new MockG6Backend();
     const snap = await mock.setDirectMode(true);
     snap.audio.muted = true;
+    // Simulate stale pre-toggle capability snapshot
+    snap.audio.supportedChannelLayouts = ["stereo", "surround51", "surround71"];
     render(
       <OutputView
         t={(k) => en[k]}

@@ -76,12 +76,11 @@ export function OutputView({
   const formatOptions = audio.supportedFormats.some((f) => formatKey(f) === currentKey)
     ? audio.supportedFormats
     : [currentFormat, ...audio.supportedFormats];
-  const allowedLayouts =
-    audio.supportedChannelLayouts.length > 0
+  const allowedLayouts = hid.directMode
+    ? (["stereo"] as ChannelLayout[])
+    : audio.supportedChannelLayouts.length > 0
       ? audio.supportedChannelLayouts
-      : hid.directMode
-        ? (["stereo"] as ChannelLayout[])
-        : (["stereo", "surround51", "surround71"] as ChannelLayout[]);
+      : (["stereo", "surround51", "surround71"] as ChannelLayout[]);
   const testButtonLabel =
     testingChannels && testingChannel && VALID_TEST_CHANNELS.has(testingChannel)
       ? `${t("output.testing")} · ${t(`output.ch.${testingChannel}` as I18nKey)}`

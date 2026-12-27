@@ -799,12 +799,10 @@ mod platform {
     ) -> bool {
         let ext = build_pcm_extensible(channels, sample_rate, container_bits, valid_bits, mask);
         let fmt_ptr = &ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
-        let mut closest: *mut WAVEFORMATEX = ptr::null_mut();
-        let hr = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, fmt_ptr, Some(&mut closest));
-        if !closest.is_null() {
-            CoTaskMemFree(Some(closest as *const c_void));
-        }
-        hr.is_ok()
+        // Exclusive-mode IsFormatSupported requires ppClosestMatch == NULL and strictly S_OK (0);
+        // S_FALSE (1) satisfies HRESULT::is_ok() but means unsupported.
+        let hr = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, fmt_ptr, None);
+        hr.0 == 0
     }
 
     unsafe fn probe_layout_formats(
@@ -1137,7 +1135,8 @@ mod platform {
         let _guard = TestToneGuard::acquire()?;
         let _com = ComGuard::init()?;
 
-        let result = unsafe {
+        let result = (|| -> Result<(), AudioError> {
+            unsafe {
             let (_cand, dev) = find_g6_render_device()?;
             if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
                 if vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
@@ -1312,7 +1311,8 @@ mod platform {
             let _ = client.Stop();
             let _ = client.Reset();
             Ok(())
-        };
+            }
+        })();
 
         on_channel(None);
         result
