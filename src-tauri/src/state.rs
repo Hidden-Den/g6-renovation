@@ -47,12 +47,37 @@ pub fn is_optical_active(
         && (speaker_connection == SpeakerConnection::Optical || spdif_mode == SpdifOutMode::Direct)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseBehavior {
+    #[default]
+    HideToTray,
+    UnloadUi,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
     pub headphones: OutputVolumeMemory,
     pub speakers: OutputVolumeMemory,
+    #[serde(default)]
+    pub close_behavior: CloseBehavior,
+    #[serde(default)]
     pub destroy_on_close: bool,
+    #[serde(default)]
+    pub window_bounds: Option<WindowBounds>,
     #[serde(default)]
     pub balance: i8,
     #[serde(default = "default_true")]
@@ -77,7 +102,9 @@ impl Default for PersistedState {
                 volume: 40,
                 muted: false,
             },
-            destroy_on_close: true,
+            close_behavior: CloseBehavior::HideToTray,
+            destroy_on_close: false,
+            window_bounds: None,
             balance: 0,
             notifications_enabled: true,
             speaker_connection: SpeakerConnection::LineOut,
@@ -120,7 +147,25 @@ impl PersistedState {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Self::default();
+        };
+        let has_close_behavior = raw_value
+            .as_object()
+            .map(|obj| obj.contains_key("closeBehavior"))
+            .unwrap_or(false);
+        let mut parsed: Self = match serde_json::from_value(raw_value) {
+            Ok(p) => p,
+            Err(_) => return Self::default(),
+        };
+        if !has_close_behavior {
+            parsed.close_behavior = if parsed.destroy_on_close {
+                CloseBehavior::HideToTray
+            } else {
+                CloseBehavior::Quit
+            };
+        }
+        parsed.destroy_on_close = parsed.close_behavior == CloseBehavior::UnloadUi;
         parsed.headphones.volume = parsed.headphones.volume.min(100);
         parsed.speakers.volume = parsed.speakers.volume.min(100);
         parsed.balance = parsed.balance.clamp(-100, 100);
@@ -229,30 +274,60 @@ mod tests {
                 muted: true,
             },
         );
+        prefs.close_behavior = CloseBehavior::Quit;
         prefs.destroy_on_close = false;
         prefs.save(&path).unwrap();
 
         let loaded = PersistedState::load_or_default(&path);
         assert_eq!(loaded.headphones.volume, 100);
         assert!(loaded.headphones.muted);
+        assert_eq!(loaded.close_behavior, CloseBehavior::Quit);
         assert!(!loaded.destroy_on_close);
 
-        // Legacy state.json without speakerConnection defaults to LineOut
+        // Legacy state.json without closeBehavior: destroyOnClose=true -> HideToTray (new default)
         let legacy_json = r#"{"headphones":{"volume":22,"muted":false},"speakers":{"volume":41,"muted":false},"destroyOnClose":true,"balance":0,"notificationsEnabled":true}"#;
         fs::write(&path, legacy_json).unwrap();
         let legacy_loaded = PersistedState::load_or_default(&path);
+        assert_eq!(legacy_loaded.close_behavior, CloseBehavior::HideToTray);
+        assert!(!legacy_loaded.destroy_on_close);
+        assert_eq!(legacy_loaded.window_bounds, None);
         assert_eq!(legacy_loaded.speaker_connection, SpeakerConnection::LineOut);
         assert_eq!(legacy_loaded.speakers.volume, 41);
         assert!(!legacy_loaded.software_dsp.enabled);
         assert_eq!(legacy_loaded.software_dsp.peq.bands.len(), 10);
         assert_eq!(legacy_loaded.software_dsp.peq.preamp, -5.4);
 
-        // Round-trip save/load of Optical
+        // Legacy state.json without closeBehavior: destroyOnClose=false -> Quit
+        let legacy_quit_json = r#"{"headphones":{"volume":22,"muted":false},"speakers":{"volume":41,"muted":false},"destroyOnClose":false,"balance":0,"notificationsEnabled":true}"#;
+        fs::write(&path, legacy_quit_json).unwrap();
+        let legacy_quit = PersistedState::load_or_default(&path);
+        assert_eq!(legacy_quit.close_behavior, CloseBehavior::Quit);
+        assert!(!legacy_quit.destroy_on_close);
+
+        // Round-trip save/load of Optical, all CloseBehavior variants, and WindowBounds
         let mut opt_prefs = legacy_loaded;
         opt_prefs.speaker_connection = SpeakerConnection::Optical;
-        opt_prefs.save(&path).unwrap();
-        let opt_loaded = PersistedState::load_or_default(&path);
-        assert_eq!(opt_loaded.speaker_connection, SpeakerConnection::Optical);
+        opt_prefs.window_bounds = Some(WindowBounds {
+            x: 160,
+            y: 120,
+            width: 1180,
+            height: 760,
+            maximized: true,
+        });
+        for behavior in [
+            CloseBehavior::HideToTray,
+            CloseBehavior::UnloadUi,
+            CloseBehavior::Quit,
+        ] {
+            opt_prefs.close_behavior = behavior;
+            opt_prefs.destroy_on_close = behavior == CloseBehavior::UnloadUi;
+            opt_prefs.save(&path).unwrap();
+            let round = PersistedState::load_or_default(&path);
+            assert_eq!(round.close_behavior, behavior);
+            assert_eq!(round.destroy_on_close, behavior == CloseBehavior::UnloadUi);
+            assert_eq!(round.window_bounds, opt_prefs.window_bounds);
+            assert_eq!(round.speaker_connection, SpeakerConnection::Optical);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, FolderOpen, RotateCcw } from "lucide-react";
+import type { CloseBehavior } from "../api/types";
 import type { I18nKey, Locale } from "../i18n";
 import type { ThemeMode } from "../lib/theme";
 import { ZOOM_MAX, ZOOM_MIN } from "../lib/zoom";
@@ -14,8 +15,8 @@ interface SettingsViewProps {
   onZoomIn: () => void;
   onZoomOut: () => void;
   onZoomReset: () => void;
-  destroyOnClose: boolean;
-  onSetDestroyOnClose: (enabled: boolean) => void;
+  closeBehavior: CloseBehavior;
+  onSetCloseBehavior: (behavior: CloseBehavior) => void;
   autostartEnabled: boolean;
   onSetAutostart: (enabled: boolean) => void;
   notificationsEnabled: boolean;
@@ -33,6 +34,24 @@ const THEMES: { id: ThemeMode; labelKey: I18nKey }[] = [
   { id: "system", labelKey: "settings.theme.system" },
 ];
 
+const CLOSE_BEHAVIORS: { id: CloseBehavior; labelKey: I18nKey; descKey: I18nKey }[] = [
+  {
+    id: "hide_to_tray",
+    labelKey: "settings.closeBehavior.hide_to_tray",
+    descKey: "settings.closeBehaviorDesc.hide_to_tray",
+  },
+  {
+    id: "unload_ui",
+    labelKey: "settings.closeBehavior.unload_ui",
+    descKey: "settings.closeBehaviorDesc.unload_ui",
+  },
+  {
+    id: "quit",
+    labelKey: "settings.closeBehavior.quit",
+    descKey: "settings.closeBehaviorDesc.quit",
+  },
+];
+
 export function SettingsView({
   t,
   theme,
@@ -43,8 +62,8 @@ export function SettingsView({
   onZoomIn,
   onZoomOut,
   onZoomReset,
-  destroyOnClose,
-  onSetDestroyOnClose,
+  closeBehavior,
+  onSetCloseBehavior,
   autostartEnabled,
   onSetAutostart,
   notificationsEnabled,
@@ -225,38 +244,41 @@ export function SettingsView({
           </div>
         </div>
 
-        {/* Destroy-on-close tray toggle */}
+        {/* Window close behavior */}
         <div className="flex items-center justify-between gap-4 py-3 border-b border-subtle">
           <div className="min-w-0 flex-1">
-            <label
-              htmlFor="settings-destroy-on-close"
-              className="text-[0.8125rem] font-medium text-ink cursor-pointer"
-            >
-              {t("settings.destroyOnClose")}
-            </label>
+            <div className="text-[0.8125rem] font-medium text-ink">
+              {t("settings.closeBehavior")}
+            </div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
-              {t("settings.destroyOnCloseDesc")}
+              {t(
+                (CLOSE_BEHAVIORS.find((item) => item.id === closeBehavior) ?? CLOSE_BEHAVIORS[0])
+                  .descKey
+              )}
             </div>
           </div>
-          <button
-            id="settings-destroy-on-close"
-            type="button"
-            role="switch"
-            aria-checked={destroyOnClose}
-            onClick={() => onSetDestroyOnClose(!destroyOnClose)}
-            className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer transition-colors duration-150 ${
-              destroyOnClose ? "bg-ink border-ink" : "bg-transparent border-control"
-            }`}
+          <div
+            role="group"
+            aria-label={t("settings.closeBehavior")}
+            className="inline-flex p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5 shrink-0"
           >
-            <span
-              aria-hidden="true"
-              className={`block w-3.5 h-3.5 rounded-full transition-transform duration-150 ${
-                destroyOnClose
-                  ? "translate-x-[1rem] bg-panel"
-                  : "translate-x-[0.125rem] bg-ink-muted"
-              }`}
-            />
-          </button>
+            {CLOSE_BEHAVIORS.map((item) => {
+              const active = closeBehavior === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onSetCloseBehavior(item.id)}
+                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer pressable ${
+                    active ? "bg-ink text-panel" : "bg-transparent text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  {t(item.labelKey)}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* Autostart with Windows (HKCU\...\Run) */}

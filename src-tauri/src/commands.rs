@@ -26,8 +26,8 @@ use crate::software_dsp::{
     OPTICAL_VOL_MAX_DB, OPTICAL_VOL_MIN_DB, PEQ_BAND_COUNT,
 };
 use crate::state::{
-    default_state_path, is_optical_active, AppStateSnapshot, OutputVolumeMemory, PersistedState,
-    SpeakerConnection,
+    default_state_path, is_optical_active, AppStateSnapshot, CloseBehavior, OutputVolumeMemory,
+    PersistedState, SpeakerConnection, WindowBounds,
 };
 use crate::system::{
     export_logs_bundle as write_logs_bundle, format_diagnostic_report, get_autostart_enabled,
@@ -233,6 +233,9 @@ pub struct BackendState {
     pub apo_active_path: PathBuf,
     /// Outermost leaf I/O lock for Equalizer APO files; never hold while acquiring other locks.
     pub apo_io_lock: Mutex<()>,
+    pub window_bounds: Mutex<Option<WindowBounds>>,
+    pub bounds_dirty: AtomicBool,
+    pub app_exiting: AtomicBool,
 }
 
 fn resolve_pending_dsp(store: &ProfileStore, output: OutputTarget) -> Option<DspOutputSnapshot> {
@@ -1351,8 +1354,78 @@ impl BackendState {
         Ok(snap)
     }
 
-    pub fn destroy_on_close_enabled(&self) -> bool {
-        self.snapshot.lock().unwrap().output_memory.destroy_on_close
+    pub fn close_behavior(&self) -> CloseBehavior {
+        self.snapshot.lock().unwrap().output_memory.close_behavior
+    }
+
+    pub fn saved_window_bounds(&self) -> Option<WindowBounds> {
+        *self.window_bounds.lock().unwrap()
+    }
+
+    pub fn mark_exiting(&self) {
+        self.app_exiting.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.app_exiting.load(Ordering::SeqCst)
+    }
+
+    pub fn capture_window_bounds(&self, window: &tauri::WebviewWindow) {
+        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+            return;
+        }
+        let is_max = window.is_maximized().unwrap_or(false);
+        let mut guard = self.window_bounds.lock().unwrap();
+        let next = if is_max {
+            if let Some(prev) = *guard {
+                WindowBounds {
+                    maximized: true,
+                    ..prev
+                }
+            } else {
+                let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+                    return;
+                };
+                if size.width < 600 || size.height < 400 || pos.x <= -10000 || pos.y <= -10000 {
+                    return;
+                }
+                WindowBounds {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                    maximized: true,
+                }
+            }
+        } else {
+            let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+                return;
+            };
+            if size.width < 600 || size.height < 400 || pos.x <= -10000 || pos.y <= -10000 {
+                return;
+            }
+            WindowBounds {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized: false,
+            }
+        };
+        if *guard != Some(next) {
+            *guard = Some(next);
+            self.bounds_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn flush_window_bounds(&self) {
+        if !self.bounds_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let bounds = *self.window_bounds.lock().unwrap();
+        let mut guard = self.snapshot.lock().unwrap();
+        guard.output_memory.window_bounds = bounds;
+        let _ = guard.output_memory.save(&self.state_path);
     }
 
     pub fn set_direct_mode_inner(
@@ -2117,14 +2190,15 @@ pub async fn play_channel_test(app: AppHandle) -> Result<(), CommandError> {
 }
 
 #[tauri::command]
-pub async fn set_destroy_on_close(
+pub async fn set_close_behavior(
     app: AppHandle,
     state: State<'_, Arc<BackendState>>,
-    enabled: bool,
+    behavior: CloseBehavior,
 ) -> Result<AppStateSnapshot, CommandError> {
     let snap = {
         let mut guard = state.snapshot.lock().unwrap();
-        guard.output_memory.destroy_on_close = enabled;
+        guard.output_memory.close_behavior = behavior;
+        guard.output_memory.destroy_on_close = behavior == CloseBehavior::UnloadUi;
         let _ = guard.output_memory.save(&state.state_path);
         guard.clone()
     };
@@ -3630,6 +3704,8 @@ pub async fn reset_all_to_defaults(
                 guard.hid.spdif_mode == SpdifOutMode::Direct,
             )
         };
+        *st.window_bounds.lock().unwrap() = None;
+        st.bounds_dirty.store(false, Ordering::Release);
 
         if let Some(pump) = st.system_pump.lock().unwrap().clone() {
             let errors = pump.rebind_hotkeys(default_auto.hotkeys);

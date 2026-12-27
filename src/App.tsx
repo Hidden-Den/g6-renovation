@@ -13,6 +13,7 @@ import type {
   AutoEqEntry,
   AutoProfileRule,
   ChannelLayout,
+  CloseBehavior,
   CommandError,
   CrossfeedMode,
   DacFilter,
@@ -168,7 +169,8 @@ const INITIAL_STATE: AppStateSnapshot = {
   outputMemory: {
     headphones: { volume: 30, muted: false },
     speakers: { volume: 40, muted: false },
-    destroyOnClose: true,
+    closeBehavior: "hide_to_tray",
+    destroyOnClose: false,
     balance: 0,
     notificationsEnabled: true,
     speakerConnection: "line_out",
@@ -539,8 +541,8 @@ export function App() {
       });
   }, []);
 
-  const handleSetDestroyOnClose = useCallback(
-    (enabled: boolean) => void runAction(() => g6Api.setDestroyOnClose(enabled)),
+  const handleSetCloseBehavior = useCallback(
+    (behavior: CloseBehavior) => void runAction(() => g6Api.setCloseBehavior(behavior)),
     [runAction]
   );
 
@@ -1367,8 +1369,8 @@ export function App() {
                   onZoomIn={() => updateZoom(zoom + ZOOM_STEP_BUTTON)}
                   onZoomOut={() => updateZoom(zoom - ZOOM_STEP_BUTTON)}
                   onZoomReset={() => updateZoom(1.0)}
-                  destroyOnClose={state.outputMemory.destroyOnClose}
-                  onSetDestroyOnClose={handleSetDestroyOnClose}
+                  closeBehavior={state.outputMemory.closeBehavior}
+                  onSetCloseBehavior={handleSetCloseBehavior}
                   autostartEnabled={state.autostartEnabled}
                   onSetAutostart={handleSetAutostart}
                   notificationsEnabled={state.outputMemory.notificationsEnabled}

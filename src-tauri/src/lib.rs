@@ -25,7 +25,7 @@ use crate::commands::{
     refresh_state, rename_profile, reorder_quick_profiles, reset_all_to_defaults, reset_eq_flat, reset_software_peq_flat,
     restore_builtin_profiles, save_custom_profile, scan_sb_command_imports, set_audio_format,
     set_autoprofiles_enabled, set_autostart, set_balance, set_bass_xover, set_channel_layout,
-    set_crossfeed_mode, set_dac_filter, set_decoder_mode, set_destroy_on_close, set_direct_mode,
+    set_crossfeed_mode, set_dac_filter, set_decoder_mode, set_close_behavior, set_direct_mode,
     set_eq_band, set_eq_enabled, set_eq_preamp, set_hotkeys, set_input_level, set_lighting_color,
     set_lighting_enabled, set_lighting_mode, set_mic_boost, set_mute, set_noise_reduction_level,
     set_notifications_enabled, set_optical_volume_enabled, set_optical_volume_level, set_output,
@@ -36,15 +36,15 @@ use crate::commands::{
 };
 use crate::g6_hid::G6WorkerHandle;
 use crate::software_dsp::{default_active_dsp_path, default_apo_config_path};
-use crate::state::AppStateSnapshot;
+use crate::state::{AppStateSnapshot, CloseBehavior};
 use crate::system::{get_autostart_enabled, is_system_taskbar_light, log_info, SystemEvent, SystemEventPump};
-use crate::tray::{setup_tray, update_tray_icon_for_theme};
+use crate::tray::{apply_saved_window_bounds, setup_tray, update_tray_icon_for_theme};
 use crate::win_audio::{read_audio_snapshot_for_mode, running_exe_names};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{Manager, RunEvent};
+use tauri::{Manager, RunEvent, WindowEvent};
 
 pub fn run() {
     let app = tauri::Builder::default()
@@ -53,6 +53,7 @@ pub fn run() {
             let (profiles_path, profile_store) = initial_profile_store();
             let (autoprofiles_path, autoprofiles_cfg) = initial_autoprofiles_config();
             let running_init = running_exe_names();
+            let initial_window_bounds = persisted.window_bounds;
             let snapshot = Arc::new(Mutex::new(AppStateSnapshot {
                 audio: read_audio_snapshot_for_mode(false, false).unwrap_or_default(),
                 output_memory: persisted,
@@ -105,6 +106,9 @@ pub fn run() {
                     apo_config_path: default_apo_config_path(),
                     apo_active_path: default_active_dsp_path(),
                     apo_io_lock: Mutex::new(()),
+                    window_bounds: Mutex::new(initial_window_bounds),
+                    bounds_dirty: AtomicBool::new(false),
+                    app_exiting: AtomicBool::new(false),
                 });
                 *slot_guard = Some(Arc::clone(&backend));
                 backend
@@ -163,6 +167,12 @@ pub fn run() {
 
             let applied_taskbar_light = setup_tray(app)?;
 
+            if let Some(window) = app.get_webview_window("main") {
+                apply_saved_window_bounds(&window, backend.saved_window_bounds());
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+
             // Lightweight background monitor (every 3s) for Windows volume wheel,
             // Creative.SBCommand.exe conflict detection, and RunningProcess auto-profile rules.
             let poll_app = app.handle().clone();
@@ -179,6 +189,7 @@ pub fn run() {
                         {
                             last_taskbar_light = Some(current_light);
                         }
+                        poll_backend.flush_window_bounds();
                         let prev = poll_backend.snapshot();
                         let need_proc_eval = poll_backend
                             .autoprofiles
@@ -211,6 +222,45 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    if let (Some(backend), Some(wv)) = (
+                        window.try_state::<Arc<BackendState>>(),
+                        window.app_handle().get_webview_window("main"),
+                    ) {
+                        backend.capture_window_bounds(&wv);
+                    }
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    if let Some(backend) = window.try_state::<Arc<BackendState>>() {
+                        if backend.is_exiting() {
+                            return;
+                        }
+                        if let Some(wv) = window.app_handle().get_webview_window("main") {
+                            backend.capture_window_bounds(&wv);
+                            backend.flush_window_bounds();
+                        }
+                        match backend.close_behavior() {
+                            CloseBehavior::HideToTray => {
+                                api.prevent_close();
+                                let _ = window.hide();
+                            }
+                            CloseBehavior::UnloadUi => {
+                                // Allow the window to destroy; ExitRequested keeps tray alive.
+                            }
+                            CloseBehavior::Quit => {
+                                // Allow both window close and process exit.
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_app_state,
             refresh_state,
@@ -224,7 +274,7 @@ pub fn run() {
             set_audio_format,
             set_channel_layout,
             play_channel_test,
-            set_destroy_on_close,
+            set_close_behavior,
             set_sbx_master,
             set_scout_mode,
             set_sbx_effect,
@@ -291,11 +341,15 @@ pub fn run() {
     app.run(|app_handle, event| {
         match event {
             RunEvent::ExitRequested { api, code, .. } => {
-                // Destroy-on-close: when the last window closes (code is None), keep the Rust
-                // process + tray + HID worker running (~20-30 MB RAM) without WebView2.
+                // Keep Rust process + tray + HID worker running unless user chose Quit.
                 if code.is_none() {
                     if let Some(backend) = app_handle.try_state::<Arc<BackendState>>() {
-                        if backend.destroy_on_close_enabled() {
+                        if !backend.is_exiting()
+                            && matches!(
+                                backend.close_behavior(),
+                                CloseBehavior::HideToTray | CloseBehavior::UnloadUi
+                            )
+                        {
                             api.prevent_exit();
                         }
                     }
@@ -303,6 +357,7 @@ pub fn run() {
             }
             RunEvent::Exit => {
                 if let Some(backend) = app_handle.try_state::<Arc<BackendState>>() {
+                    backend.flush_window_bounds();
                     // Drop the Win32 event pump cleanly to unhook SetWinEventHook & unregister hotkeys.
                     let _ = backend.system_pump.lock().unwrap().take();
                 }
