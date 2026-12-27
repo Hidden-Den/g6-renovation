@@ -13,6 +13,7 @@ interface SidebarProps {
   onSetDirectMode: (enabled: boolean) => void;
   onSetVolume: (volume: number) => void;
   onSetMute: (muted: boolean) => void;
+  onSetOpticalVolume: (db: number, muted?: boolean) => void;
 }
 
 const NAV_ITEMS: { id: NavTab; labelKey: I18nKey }[] = [
@@ -35,6 +36,7 @@ export function Sidebar({
   onSetDirectMode,
   onSetVolume,
   onSetMute,
+  onSetOpticalVolume,
 }: SidebarProps) {
   return (
     <aside
@@ -70,6 +72,7 @@ export function Sidebar({
         onSetDirectMode={onSetDirectMode}
         onSetVolume={onSetVolume}
         onSetMute={onSetMute}
+        onSetOpticalVolume={onSetOpticalVolume}
       />
     </aside>
   );

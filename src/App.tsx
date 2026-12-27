@@ -6,6 +6,7 @@ import type {
   AutoProfileRule,
   ChannelLayout,
   CommandError,
+  CrossfeedMode,
   DacFilter,
   DecoderMode,
   DspAbSlot,
@@ -14,6 +15,7 @@ import type {
   MicSwitch,
   NavTab,
   OutputTarget,
+  PeqBand,
   SbImportCandidate,
   SbImportScanResult,
   SbxEffect,
@@ -41,7 +43,7 @@ import { DeviceView } from "./views/DeviceView";
 import { MixerView } from "./views/MixerView";
 import { OutputView } from "./views/OutputView";
 import { SettingsView } from "./views/SettingsView";
-import { SoundView } from "./views/SoundView";
+import { SoundView, type EqViewMode } from "./views/SoundView";
 
 const SIDEBAR_STORAGE_KEY = "app_sidebar_width";
 const SIDEBAR_DEFAULT = 260;
@@ -159,6 +161,15 @@ const INITIAL_STATE: AppStateSnapshot = {
     balance: 0,
     notificationsEnabled: true,
     speakerConnection: "line_out",
+    softwareDsp: {
+      enabled: false,
+      peqEnabled: true,
+      peq: { preamp: 0, bands: [] },
+      crossfeed: "off",
+      opticalVolumeEnabled: false,
+      opticalVolumeDb: 0,
+      opticalVolumeMuted: false,
+    },
   },
   sbCommandRunning: false,
   profiles: DEFAULT_BUILTIN_PROFILES,
@@ -176,7 +187,22 @@ const INITIAL_STATE: AppStateSnapshot = {
   },
   autostartEnabled: false,
   hotkeyErrors: [],
+  softwareDspStatus: {
+    apoInstalled: false,
+    apoConnected: false,
+    configPath: "C:\\Program Files\\EqualizerAPO\\config\\config.txt",
+    activeDspPath: "",
+    backupExists: false,
+    opticalVolumeActive: false,
+  },
 };
+
+function readInitialEqMode(): EqViewMode {
+  if (typeof window !== "undefined") {
+    return new URLSearchParams(window.location.search).get("peq") === "1" ? "peq" : "hardware";
+  }
+  return "hardware";
+}
 
 function readInitialCatalogState(): { open: boolean; tab: CatalogTab } {
   if (typeof window !== "undefined") {
@@ -228,6 +254,7 @@ export function App() {
   const initialCatalog = useMemo(() => readInitialCatalogState(), []);
   const [catalogOpen, setCatalogOpen] = useState<boolean>(initialCatalog.open);
   const [catalogTab, setCatalogTab] = useState<CatalogTab>(initialCatalog.tab);
+  const [eqMode, setEqMode] = useState<EqViewMode>(readInitialEqMode);
   const [autoeqCatalog, setAutoeqCatalog] = useState<AutoEqEntry[]>([]);
   const [abSlots, setAbSlots] = useState<
     Record<OutputTarget, { slot: "a" | "b"; a: DspAbSlot | null; b: DspAbSlot | null }>
@@ -809,6 +836,69 @@ export function App() {
     [runAction]
   );
 
+  const handleRefreshApo = useCallback(
+    () => void runAction(() => g6Api.refreshSoftwareDspStatus()),
+    [runAction]
+  );
+  const handleConnectApo = useCallback(
+    () => void runAction(() => g6Api.connectEqualizerApo()),
+    [runAction]
+  );
+  const handleDisconnectApo = useCallback(
+    () => void runAction(() => g6Api.disconnectEqualizerApo()),
+    [runAction]
+  );
+  const handleOpenApoSite = useCallback(() => {
+    void g6Api.openEqualizerApoSite().catch((err) => setErrorToast(normalizeCommandError(err)));
+  }, []);
+  const handleSetSoftwareDspEnabled = useCallback(
+    (enabled: boolean) => void runDspQuiet(() => g6Api.setSoftwareDspEnabled(enabled)),
+    [runDspQuiet]
+  );
+  const handleSetSoftwarePeqEnabled = useCallback(
+    (enabled: boolean) => void runDspQuiet(() => g6Api.setSoftwarePeqEnabled(enabled)),
+    [runDspQuiet]
+  );
+  const handleSetSoftwarePeqPreamp = useCallback(
+    (db: number) => void runDspQuiet(() => g6Api.setSoftwarePeqPreamp(db)),
+    [runDspQuiet]
+  );
+  const handleSetSoftwarePeqBand = useCallback(
+    (bandIndex: number, band: PeqBand) =>
+      void runDspQuiet(() => g6Api.setSoftwarePeqBand(bandIndex, band)),
+    [runDspQuiet]
+  );
+  const handleAutoSoftwarePeqPreamp = useCallback(
+    () => void runDspQuiet(() => g6Api.autoSoftwarePeqPreamp()),
+    [runDspQuiet]
+  );
+  const handleResetSoftwarePeqFlat = useCallback(
+    () => void runDspQuiet(() => g6Api.resetSoftwarePeqFlat()),
+    [runDspQuiet]
+  );
+  const handleLoadSoftwarePeqFromProfile = useCallback(
+    (profileId: string) =>
+      void runDspQuiet(() => g6Api.loadSoftwarePeqFromProfile(profileId)),
+    [runDspQuiet]
+  );
+  const handleSetCrossfeed = useCallback(
+    (mode: CrossfeedMode) => void runDspQuiet(() => g6Api.setCrossfeedMode(mode)),
+    [runDspQuiet]
+  );
+  const handleSetOpticalVolumeEnabled = useCallback(
+    (enabled: boolean) => void runDspQuiet(() => g6Api.setOpticalVolumeEnabled(enabled)),
+    [runDspQuiet]
+  );
+  const handleSetOpticalVolume = useCallback((db: number, muted?: boolean) => {
+    const seq = ++volumeSeqRef.current;
+    void g6Api
+      .setOpticalVolumeLevel(db, muted)
+      .then((next) => {
+        if (seq === volumeSeqRef.current) setState(next);
+      })
+      .catch((err) => setErrorToast(normalizeCommandError(err)));
+  }, []);
+
   useEffect(() => {
     if (catalogOpen && importScan === null && !importLoading) {
       handleScanImports();
@@ -930,15 +1020,35 @@ export function App() {
             },
           ]
         : []),
-      ...(state.audio.endpointFound && !opticalActive
+      {
+        id: "act-eq-mode",
+        label: t("palette.toggleEqMode"),
+        run: () => {
+          setActiveTab("sound");
+          setEqMode((prev) => (prev === "hardware" ? "peq" : "hardware"));
+        },
+      },
+      ...(state.softwareDspStatus.opticalVolumeActive
         ? [
             {
               id: "act-mute",
               label: t("palette.toggleMute"),
-              run: () => handleSetMute(!state.audio.muted),
+              run: () =>
+                handleSetOpticalVolume(
+                  state.outputMemory.softwareDsp.opticalVolumeDb,
+                  !state.outputMemory.softwareDsp.opticalVolumeMuted
+                ),
             },
           ]
-        : []),
+        : state.audio.endpointFound && !opticalActive
+          ? [
+              {
+                id: "act-mute",
+                label: t("palette.toggleMute"),
+                run: () => handleSetMute(!state.audio.muted),
+              },
+            ]
+          : []),
       {
         id: "act-theme",
         label: t("palette.toggleTheme"),
@@ -960,6 +1070,9 @@ export function App() {
       state.outputMemory.speakerConnection,
       state.audio.endpointFound,
       state.audio.muted,
+      state.softwareDspStatus.opticalVolumeActive,
+      state.outputMemory.softwareDsp.opticalVolumeDb,
+      state.outputMemory.softwareDsp.opticalVolumeMuted,
       theme,
       locale,
       handleSetOutput,
@@ -968,6 +1081,7 @@ export function App() {
       handleOpenCatalog,
       handleAutoPreamp,
       handleSetMute,
+      handleSetOpticalVolume,
       setTheme,
       setLocale,
     ]);
@@ -996,6 +1110,7 @@ export function App() {
           onSetDirectMode={handleSetDirectMode}
           onSetVolume={handleSetVolume}
           onSetMute={handleSetMute}
+          onSetOpticalVolume={handleSetOpticalVolume}
         />
 
         <div
@@ -1034,6 +1149,8 @@ export function App() {
                   t={t}
                   state={state}
                   busy={busy}
+                  eqMode={eqMode}
+                  onSetEqMode={setEqMode}
                   abSlot={activeAbSlot}
                   onSwitchAbSlot={handleSwitchAbSlot}
                   onSetSbxMaster={handleSetSbxMaster}
@@ -1050,6 +1167,19 @@ export function App() {
                   onSaveCustomProfile={handleSaveCustomProfile}
                   onDeleteProfile={handleDeleteProfile}
                   onOpenCatalog={handleOpenCatalog}
+                  onRefreshApo={handleRefreshApo}
+                  onConnectApo={handleConnectApo}
+                  onDisconnectApo={handleDisconnectApo}
+                  onOpenApoSite={handleOpenApoSite}
+                  onSetSoftwareDspEnabled={handleSetSoftwareDspEnabled}
+                  onSetSoftwarePeqEnabled={handleSetSoftwarePeqEnabled}
+                  onSetSoftwarePeqPreamp={handleSetSoftwarePeqPreamp}
+                  onSetSoftwarePeqBand={handleSetSoftwarePeqBand}
+                  onAutoSoftwarePeqPreamp={handleAutoSoftwarePeqPreamp}
+                  onResetSoftwarePeqFlat={handleResetSoftwarePeqFlat}
+                  onLoadSoftwarePeqFromProfile={handleLoadSoftwarePeqFromProfile}
+                  onSetCrossfeed={handleSetCrossfeed}
+                  onSetOpticalVolumeEnabled={handleSetOpticalVolumeEnabled}
                 />
               )}
 

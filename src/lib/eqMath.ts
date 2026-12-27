@@ -1,4 +1,11 @@
-import type { EqState, ParametricEqPreset, PeqBand, PeqFilterType, TxtEqImportPreview } from "../api/types";
+import type {
+  AppStateSnapshot,
+  EqState,
+  ParametricEqPreset,
+  PeqBand,
+  PeqFilterType,
+  TxtEqImportPreview,
+} from "../api/types";
 
 export const EQ_BAND_FREQUENCIES = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
 export const MAX_TXT_IMPORT_BYTES = 256 * 1024;
@@ -73,6 +80,78 @@ export function biquadMagnitudeDb(band: PeqBand, freqHz: number): number {
 
 export function evaluatePeqCurve(peq: ParametricEqPreset, freqs: readonly number[]): number[] {
   return freqs.map((f) => peq.bands.reduce((sum, b) => sum + biquadMagnitudeDb(b, f), 0));
+}
+
+export const PEQ_BAND_COUNT = 10;
+
+export function clampPeqBand(band: PeqBand): PeqBand {
+  const freqHz = Number.isFinite(band.freqHz)
+    ? Math.round(Math.max(20, Math.min(20000, band.freqHz)) * 10) / 10
+    : 1000;
+  const gainDb = Number.isFinite(band.gainDb)
+    ? Math.round(Math.max(-12, Math.min(12, band.gainDb)) * 10) / 10
+    : 0;
+  const q = Number.isFinite(band.q)
+    ? Math.round(Math.max(0.1, Math.min(10, band.q)) * 100) / 100
+    : 1.0;
+  return {
+    filterType: band.filterType,
+    freqHz,
+    gainDb: gainDb === 0 ? 0 : gainDb,
+    q,
+  };
+}
+
+export function padPeqBands(peq: ParametricEqPreset): ParametricEqPreset {
+  const preamp = Number.isFinite(peq.preamp)
+    ? Math.round(Math.max(-12, Math.min(12, peq.preamp)) * 10) / 10
+    : 0;
+  const bands = peq.bands.slice(0, PEQ_BAND_COUNT).map(clampPeqBand);
+  while (bands.length < PEQ_BAND_COUNT) {
+    const idx = bands.length;
+    bands.push({
+      filterType: "PK",
+      freqHz: EQ_BAND_FREQUENCIES[idx] ?? 1000,
+      gainDb: 0,
+      q: 1.0,
+    });
+  }
+  return { preamp: preamp === 0 ? 0 : preamp, bands };
+}
+
+export function computePeqAutoPreampDb(peq: ParametricEqPreset): number {
+  const norm = padPeqBands(peq);
+  const freqs: number[] = [];
+  const logMin = Math.log(20);
+  const logMax = Math.log(20000);
+  for (let i = 0; i < 160; i++) {
+    freqs.push(Math.exp(logMin + (i / 159) * (logMax - logMin)));
+  }
+  for (const band of norm.bands) {
+    if (Math.abs(band.gainDb) >= 1e-4) freqs.push(band.freqHz);
+  }
+  const curve = evaluatePeqCurve(norm, freqs);
+  let maxPeak = 0;
+  for (const val of curve) {
+    if (Number.isFinite(val) && val > maxPeak) maxPeak = val;
+  }
+  if (maxPeak <= 0) return 0;
+  const stepped = -(Math.ceil(maxPeak * 10) / 10);
+  const clamped = Math.max(-12, Math.min(0, stepped));
+  return clamped === 0 ? 0 : clamped;
+}
+
+export function isDoubleEqRisk(state: AppStateSnapshot): boolean {
+  const opticalDirect =
+    state.hid.output === "speakers" && state.hid.spdifMode === "direct";
+  return (
+    state.softwareDspStatus.apoConnected &&
+    state.outputMemory.softwareDsp.enabled &&
+    state.outputMemory.softwareDsp.peqEnabled &&
+    !state.hid.directMode &&
+    !opticalDirect &&
+    state.hid.dsp.eq.enabled
+  );
 }
 
 export function peqToGeq10(peq: ParametricEqPreset): EqState {

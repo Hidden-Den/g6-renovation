@@ -241,6 +241,27 @@ export interface OutputVolumeMemory {
   muted: boolean;
 }
 
+export type CrossfeedMode = "off" | "light" | "studio" | "warm";
+
+export interface SoftwareDspSettings {
+  enabled: boolean;
+  peqEnabled: boolean;
+  peq: ParametricEqPreset;
+  crossfeed: CrossfeedMode;
+  opticalVolumeEnabled: boolean;
+  opticalVolumeDb: number;
+  opticalVolumeMuted: boolean;
+}
+
+export interface SoftwareDspStatus {
+  apoInstalled: boolean;
+  apoConnected: boolean;
+  configPath: string;
+  activeDspPath: string;
+  backupExists: boolean;
+  opticalVolumeActive: boolean;
+}
+
 export interface PersistedState {
   headphones: OutputVolumeMemory;
   speakers: OutputVolumeMemory;
@@ -248,6 +269,7 @@ export interface PersistedState {
   balance: number;
   notificationsEnabled: boolean;
   speakerConnection: SpeakerConnection;
+  softwareDsp: SoftwareDspSettings;
 }
 
 export interface AppStateSnapshot {
@@ -262,6 +284,7 @@ export interface AppStateSnapshot {
   autoprofiles: AutoProfilesConfig;
   autostartEnabled: boolean;
   hotkeyErrors: string[];
+  softwareDspStatus: SoftwareDspStatus;
 }
 
 export interface CommandError {

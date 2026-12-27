@@ -415,6 +415,7 @@ describe("QA UI/UX polish regressions", () => {
         onSetDirectMode={() => {}}
         onSetVolume={() => {}}
         onSetMute={() => {}}
+        onSetOpticalVolume={() => {}}
       />
     );
     expect(screen.getByRole("region", { name: en["dock.disconnected"] })).toBeInTheDocument();
@@ -662,6 +663,7 @@ describe("QA UI/UX polish regressions", () => {
         onSetDirectMode={() => {}}
         onSetVolume={() => {}}
         onSetMute={() => {}}
+        onSetOpticalVolume={() => {}}
       />
     );
     expect(screen.getByRole("slider", { name: en["dock.volume"] })).toBeDisabled();
@@ -681,6 +683,7 @@ describe("QA UI/UX polish regressions", () => {
         onSetDirectMode={() => {}}
         onSetVolume={() => {}}
         onSetMute={() => {}}
+        onSetOpticalVolume={() => {}}
       />
     );
     expect(screen.getByRole("slider", { name: en["dock.volume"] })).toBeEnabled();
@@ -712,6 +715,21 @@ describe("QA UI/UX polish regressions", () => {
       onSaveCustomProfile: noop,
       onDeleteProfile: noop,
       onOpenCatalog: noop,
+      eqMode: "hardware" as const,
+      onSetEqMode: noop,
+      onRefreshApo: noop,
+      onConnectApo: noop,
+      onDisconnectApo: noop,
+      onOpenApoSite: noop,
+      onSetSoftwareDspEnabled: noop,
+      onSetSoftwarePeqEnabled: noop,
+      onSetSoftwarePeqPreamp: noop,
+      onSetSoftwarePeqBand: noop,
+      onAutoSoftwarePeqPreamp: noop,
+      onResetSoftwarePeqFlat: noop,
+      onLoadSoftwarePeqFromProfile: noop,
+      onSetCrossfeed: noop,
+      onSetOpticalVolumeEnabled: noop,
     };
 
     const speakersDirect = structuredClone(base);
@@ -1013,5 +1031,155 @@ describe("M5 Sound & EQ Studio", () => {
     // Clicking Auto-Preamp drops peak and removes clipping hint
     fireEvent.click(screen.getByRole("button", { name: /Авто-Preamp|Auto-Preamp/ }));
     expect(screen.queryByText(/Пик выше 0 dB|Peak above 0 dB/)).not.toBeInTheDocument();
+  });
+});
+
+describe("M6 Advanced Software DSP", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.history.replaceState({}, "", "/?tab=sound&apo=connected&peq=1");
+  });
+
+  it("supports APO connect/disconnect, PEQ editing, crossfeed bypass, and optical volume in MockG6Backend", async () => {
+    const mock = new MockG6Backend();
+    const init = await mock.getState();
+    expect(init.softwareDspStatus.apoConnected).toBe(true);
+    expect(init.outputMemory.softwareDsp.peq.bands).toHaveLength(10);
+    expect(init.outputMemory.softwareDsp.peq.preamp).toBe(-5.4);
+
+    // Edit band + auto-preamp
+    const edited = await mock.setSoftwarePeqBand(0, {
+      filterType: "PK",
+      freqHz: 53,
+      gainDb: 6,
+      q: 1.0,
+    });
+    expect(edited.outputMemory.softwareDsp.peq.bands[0].gainDb).toBe(6);
+    const autoPre = await mock.autoSoftwarePeqPreamp();
+    expect(autoPre.outputMemory.softwareDsp.peq.preamp).toBeLessThanOrEqual(-5.4);
+
+    // Optical software volume truth table
+    await mock.setOpticalVolumeEnabled(true);
+    await mock.setOpticalVolumeLevel(-18, false);
+    const hpState = await mock.setOutput("headphones");
+    expect(hpState.softwareDspStatus.opticalVolumeActive).toBe(false);
+    await mock.setSpeakerConnection("optical");
+    const spkOpt = await mock.setOutput("speakers");
+    expect(spkOpt.softwareDspStatus.opticalVolumeActive).toBe(true);
+    expect(spkOpt.outputMemory.softwareDsp.opticalVolumeDb).toBe(-18);
+
+    // Disconnect disables APO & optical software volume
+    const disc = await mock.disconnectEqualizerApo();
+    expect(disc.softwareDspStatus.apoConnected).toBe(false);
+    expect(disc.softwareDspStatus.opticalVolumeActive).toBe(false);
+    const recon = await mock.connectEqualizerApo();
+    expect(recon.softwareDspStatus.apoConnected).toBe(true);
+  });
+
+  it("renders PEQ mode over Direct Mode, double-EQ guard with 1-click disable, and APO states", async () => {
+    const { SoundView } = await import("../views/SoundView");
+    const { isDoubleEqRisk } = await import("../lib/eqMath");
+    const noop = () => {};
+    const makeProps = (state: Awaited<ReturnType<MockG6Backend["getState"]>>, eqMode: "hardware" | "peq", overrides?: Partial<React.ComponentProps<typeof SoundView>>) => ({
+      t: (k: keyof typeof en) => en[k],
+      state,
+      busy: false,
+      eqMode,
+      onSetEqMode: noop,
+      abSlot: "a" as const,
+      onSwitchAbSlot: noop,
+      onSetSbxMaster: noop,
+      onSetScoutMode: noop,
+      onSetSbxEffect: noop,
+      onSetSmartVolumeMode: noop,
+      onSetBassXover: noop,
+      onSetEqEnabled: noop,
+      onSetEqPreamp: noop,
+      onSetEqBand: noop,
+      onAutoPreamp: noop,
+      onResetEqFlat: noop,
+      onApplyProfile: noop,
+      onSaveCustomProfile: noop,
+      onDeleteProfile: noop,
+      onOpenCatalog: noop,
+      onRefreshApo: noop,
+      onConnectApo: noop,
+      onDisconnectApo: noop,
+      onOpenApoSite: noop,
+      onSetSoftwareDspEnabled: noop,
+      onSetSoftwarePeqEnabled: noop,
+      onSetSoftwarePeqPreamp: noop,
+      onSetSoftwarePeqBand: noop,
+      onAutoSoftwarePeqPreamp: noop,
+      onResetSoftwarePeqFlat: noop,
+      onLoadSoftwarePeqFromProfile: noop,
+      onSetCrossfeed: noop,
+      onSetOpticalVolumeEnabled: noop,
+      ...overrides,
+    });
+
+    // Missing state shows official download link & Recheck
+    window.history.replaceState({}, "", "/?tab=sound&apo=missing");
+    const missingState = await new MockG6Backend().getState();
+    const { rerender } = render(<SoundView {...makeProps(missingState, "hardware")} />);
+    expect(screen.getByRole("button", { name: en["sound.apoDownload"] })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: en["sound.apoRecheck"] })).toBeInTheDocument();
+    expect(isDoubleEqRisk(missingState)).toBe(false);
+
+    // Connected + double EQ warning + 1-click hardware EQ disable
+    window.history.replaceState({}, "", "/?tab=sound&apo=connected&peq=1&double_eq=1");
+    const doubleEqState = await new MockG6Backend().getState();
+    expect(isDoubleEqRisk(doubleEqState)).toBe(true);
+    const onDisableHw = vi.fn();
+    const onSetCrossfeed = vi.fn();
+    rerender(
+      <SoundView
+        {...makeProps(doubleEqState, "peq", {
+          onSetEqEnabled: onDisableHw,
+          onSetCrossfeed,
+        })}
+      />
+    );
+    expect(screen.getByText(en["sound.doubleEqTitle"])).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: en["sound.doubleEqDisableHw"] }));
+    expect(onDisableHw).toHaveBeenCalledWith(false);
+    expect(screen.getByRole("img", { name: en["sound.peqCurveLabel"] })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: en["sound.crossfeed.studio"] }));
+    expect(onSetCrossfeed).toHaveBeenCalledWith("studio");
+
+    // Direct Mode suppresses double-EQ warning and keeps PEQ interactive
+    const directState = structuredClone(doubleEqState);
+    directState.hid.directMode = true;
+    expect(isDoubleEqRisk(directState)).toBe(false);
+    rerender(<SoundView {...makeProps(directState, "peq")} />);
+    expect(screen.queryByText(en["sound.doubleEqTitle"])).not.toBeInTheDocument();
+    expect(screen.getByText(en["sound.apoDirectReady"])).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: en["sound.eqTitle"] })).toBeEnabled();
+  });
+
+  it("unlocks HardwareDock slider for optical software volume when APO + toggle are active", async () => {
+    const { HardwareDock } = await import("../components/HardwareDock");
+    window.history.replaceState({}, "", "/?tab=sound&apo=connected&optical=1&opt_vol=1");
+    const snap = await new MockG6Backend().getState();
+    const onSetOpticalVolume = vi.fn();
+    render(
+      <HardwareDock
+        t={(k) => en[k]}
+        state={snap}
+        busy={false}
+        onSetOutput={() => {}}
+        onSetDirectMode={() => {}}
+        onSetVolume={() => {}}
+        onSetMute={() => {}}
+        onSetOpticalVolume={onSetOpticalVolume}
+      />
+    );
+    const volSlider = screen.getByRole("slider", { name: en["dock.volume"] });
+    expect(volSlider).toBeEnabled();
+    expect(screen.getByText("-14 dB")).toBeInTheDocument();
+    expect(screen.getByText(en["dock.opticalApoHint"])).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: en["dock.mute"] }));
+    expect(onSetOpticalVolume).toHaveBeenCalledWith(-14, true);
   });
 });
