@@ -71,6 +71,18 @@ export function MixerView({
     (state.outputMemory.speakerConnection === "optical" || hid.spdifMode === "direct");
   const balanceUnavailable = !audio.endpointFound || opticalActive;
 
+  useEffect(() => {
+    if (balanceUnavailable) {
+      draggingRef.current.delete("balance");
+      const existing = timersRef.current.get("balance");
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+        timersRef.current.delete("balance");
+      }
+      setBalanceDraft(audio.balance);
+    }
+  }, [balanceUnavailable, audio.balance]);
+
   const [balanceDraft, setBalanceDraft] = useState(audio.balance);
   const [nrDraft, setNrDraft] = useState(voice.noiseReductionLevel);
   const [inputDrafts, setInputDrafts] = useState<Partial<Record<InputKind, number>>>({});

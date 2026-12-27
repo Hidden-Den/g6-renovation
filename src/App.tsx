@@ -755,8 +755,11 @@ export function App() {
     }
   };
 
-  const paletteActions: PaletteAction[] = useMemo(
-    () => [
+  const paletteActions: PaletteAction[] = useMemo(() => {
+    const opticalActive =
+      state.hid.output === "speakers" &&
+      (state.outputMemory.speakerConnection === "optical" || state.hid.spdifMode === "direct");
+    return [
       { id: "tab-output", label: t("nav.output"), run: () => setActiveTab("output") },
       { id: "tab-sound", label: t("nav.sound"), run: () => setActiveTab("sound") },
       { id: "tab-mixer", label: t("nav.mixer"), run: () => setActiveTab("mixer") },
@@ -791,11 +794,15 @@ export function App() {
           handleOpenImport();
         },
       },
-      {
-        id: "act-mute",
-        label: t("palette.toggleMute"),
-        run: () => handleSetMute(!state.audio.muted),
-      },
+      ...(state.audio.endpointFound && !opticalActive
+        ? [
+            {
+              id: "act-mute",
+              label: t("palette.toggleMute"),
+              run: () => handleSetMute(!state.audio.muted),
+            },
+          ]
+        : []),
       {
         id: "act-theme",
         label: t("palette.toggleTheme"),
@@ -806,13 +813,16 @@ export function App() {
         label: t("palette.toggleLanguage"),
         run: () => setLocale(locale === "ru" ? "en" : "ru"),
       },
-    ],
-    [
+    ];
+  }, [
       t,
       state.hid.connection,
       state.hid.output,
       state.hid.directMode,
+      state.hid.spdifMode,
       state.hid.scoutActive,
+      state.outputMemory.speakerConnection,
+      state.audio.endpointFound,
       state.audio.muted,
       theme,
       locale,
@@ -823,8 +833,7 @@ export function App() {
       handleSetMute,
       setTheme,
       setLocale,
-    ]
-  );
+    ]);
 
   const zoomPct = Math.round(zoom * 100);
 

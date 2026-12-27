@@ -251,7 +251,7 @@ export function OutputView({
           <div className="min-w-0 flex-1">
             <div className="text-[0.8125rem] font-medium text-ink">{t("output.speakerConn")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
-              {speakerConnection === "optical"
+              {opticalConfigured
                 ? t("output.speakerConnDescOptical")
                 : t("output.speakerConnDescLineOut")}
             </div>
@@ -263,13 +263,13 @@ export function OutputView({
           >
             <button
               type="button"
-              disabled={busy}
-              aria-pressed={speakerConnection === "line_out"}
+              disabled={busy || (hid.spdifMode === "direct" && hid.connection !== "connected")}
+              aria-pressed={!opticalConfigured}
               onClick={() => {
-                if (speakerConnection !== "line_out") onSetSpeakerConnection("line_out");
+                if (opticalConfigured) onSetSpeakerConnection("line_out");
               }}
               className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
-                speakerConnection === "line_out"
+                !opticalConfigured
                   ? "bg-ink text-panel"
                   : "bg-transparent text-ink-muted hover:text-ink"
               }`}
@@ -279,12 +279,12 @@ export function OutputView({
             <button
               type="button"
               disabled={busy}
-              aria-pressed={speakerConnection === "optical"}
+              aria-pressed={opticalConfigured}
               onClick={() => {
-                if (speakerConnection !== "optical") onSetSpeakerConnection("optical");
+                if (!opticalConfigured) onSetSpeakerConnection("optical");
               }}
               className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
-                speakerConnection === "optical"
+                opticalConfigured
                   ? "bg-ink text-panel"
                   : "bg-transparent text-ink-muted hover:text-ink"
               }`}

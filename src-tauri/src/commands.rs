@@ -146,6 +146,10 @@ pub fn reconcile_hid_update(
     let prev_output = state.hid.output;
     state.hid = next_hid;
 
+    if state.hid.spdif_mode == SpdifOutMode::Direct {
+        state.output_memory.speaker_connection = SpeakerConnection::Optical;
+    }
+
     if state.hid.connection != HidConnectionState::Connected || !state.audio.endpoint_found {
         return ExternalOutputAction::None;
     }
@@ -157,10 +161,19 @@ pub fn reconcile_hid_update(
     }
 
     if is_unsolicited && prev_output != state.hid.output {
-        let target_mem =
+        let mut target_mem =
             state
                 .output_memory
                 .switch_output_memory(prev_output, state.hid.output, live.volume, live.muted);
+        let next_optical = is_optical_active(
+            state.hid.output,
+            state.output_memory.speaker_connection,
+            state.hid.spdif_mode,
+        );
+        if next_optical {
+            // Optical speakers have no UI mute toggle; never enter optical mode stuck muted.
+            target_mem.muted = false;
+        }
         state.audio.volume = target_mem.volume;
         state.audio.muted = target_mem.muted;
         return ExternalOutputAction::ApplyRemembered(target_mem);
@@ -333,7 +346,8 @@ impl BackendState {
     }
 
     /// Re-read Windows audio for `(direct_mode, optical_active)` under `audio_write_lock`,
-    /// auto-reconcile incompatible layouts/sample rates/bit depths, and commit `guard.audio`.
+    /// auto-reconcile incompatible layouts/sample rates/bit depths only if the mode is still current,
+    /// and commit `guard.audio`.
     pub fn reconcile_audio_for_mode(
         &self,
         direct_mode: bool,
@@ -357,6 +371,9 @@ impl BackendState {
                 cur
             }
         };
+        if self.current_audio_mode() != (direct_mode, optical_active) {
+            return (false, self.snapshot.lock().unwrap().clone());
+        }
         reconcile_audio_snapshot_locked(&mut audio, direct_mode, optical_active);
         let store = self.profiles.lock().unwrap();
         let mut guard = self.snapshot.lock().unwrap();
@@ -386,20 +403,24 @@ impl BackendState {
             let mut guard = self.snapshot.lock().unwrap();
             let prev_conn = guard.hid.connection;
             let prev_direct = guard.hid.direct_mode;
+            let prev_spdif = guard.hid.spdif_mode;
             let prev_optical = is_optical_active(
                 guard.hid.output,
                 guard.output_memory.speaker_connection,
                 guard.hid.spdif_mode,
             );
             let act = reconcile_hid_update(&mut guard, hid, is_unsolicited);
+            if matches!(act, ExternalOutputAction::ApplyRemembered(_))
+                || (prev_spdif != SpdifOutMode::Direct
+                    && guard.hid.spdif_mode == SpdifOutMode::Direct)
+            {
+                let _ = guard.output_memory.save(&self.state_path);
+            }
             let next_optical = is_optical_active(
                 guard.hid.output,
                 guard.output_memory.speaker_connection,
                 guard.hid.spdif_mode,
             );
-            if matches!(act, ExternalOutputAction::ApplyRemembered(_)) {
-                let _ = guard.output_memory.save(&self.state_path);
-            }
             overlay_pending_direct_profile(&mut guard, &store);
 
             let pending = if guard.hid.connection == HidConnectionState::Connected
@@ -784,8 +805,16 @@ impl BackendState {
         if is_manual {
             self.mark_manual_override();
         }
+        struct InFlightGuard<'a>(&'a AtomicUsize);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
+        let _in_flight_guard = InFlightGuard(&self.direct_mode_in_flight);
         let _audio_guard = self.audio_write_lock.lock().unwrap();
-        let (prev_output, current_live, next_mem, endpoint_found, balance) = {
+        let (prev_output, current_live, next_mem, endpoint_found, balance, target_optical) = {
             let guard = self.snapshot.lock().unwrap();
             if guard.hid.connection != HidConnectionState::Connected {
                 return Err(CommandError::from(HidError::ControlInterfaceNotFound));
@@ -796,15 +825,24 @@ impl BackendState {
                 guard.output_memory.speaker_connection,
                 guard.hid.spdif_mode,
             );
+            let target_opt = is_optical_active(
+                target,
+                guard.output_memory.speaker_connection,
+                guard.hid.spdif_mode,
+            );
             let live_audio = read_audio_snapshot_for_mode(guard.hid.direct_mode, optical)
                 .unwrap_or_else(|_| guard.audio.clone());
             let live = OutputVolumeMemory::clamped(live_audio.volume, live_audio.muted);
-            let next = if prev == target {
+            let mut next = if prev == target {
                 live
             } else {
                 guard.output_memory.get_output_memory(target)
             };
-            (prev, live, next, live_audio.endpoint_found, guard.output_memory.balance)
+            if target_opt {
+                // Optical speakers cannot be unmuted from the UI; clear remembered mute on entry.
+                next.muted = false;
+            }
+            (prev, live, next, live_audio.endpoint_found, guard.output_memory.balance, target_opt)
         };
 
         let apply_before = endpoint_found
@@ -833,7 +871,7 @@ impl BackendState {
             }
         };
 
-        if endpoint_found && prev_output != target && !apply_before {
+        if endpoint_found && (prev_output != target && !apply_before || target_optical) {
             let _ = set_volume_and_mute_balanced(
                 Some(next_mem.volume),
                 Some(next_mem.muted),
@@ -843,12 +881,25 @@ impl BackendState {
 
         let speaker_conn = self.snapshot.lock().unwrap().output_memory.speaker_connection;
         let optical_active = is_optical_active(hid_snap.output, speaker_conn, hid_snap.spdif_mode);
-        let mut audio = read_audio_snapshot_for_mode(hid_snap.direct_mode, optical_active)
-            .unwrap_or_else(|_| AudioSnapshot {
-                volume: next_mem.volume,
-                muted: next_mem.muted,
-                ..self.snapshot.lock().unwrap().audio.clone()
-            });
+        let mut audio = match read_audio_after_reenum(hid_snap.direct_mode, optical_active) {
+            Ok(a) => a,
+            Err(e) => {
+                log_warn(&format!(
+                    "read_audio_after_reenum(direct={}, optical={optical_active}) on switch_output failed: {e}",
+                    hid_snap.direct_mode
+                ));
+                let mut cur = self.snapshot.lock().unwrap().audio.clone();
+                cur.volume = next_mem.volume;
+                cur.muted = next_mem.muted;
+                cur.supported_formats.clear();
+                cur.supported_channel_layouts = if hid_snap.direct_mode || optical_active {
+                    vec![ChannelLayout::Stereo]
+                } else {
+                    Vec::new()
+                };
+                cur
+            }
+        };
         reconcile_audio_snapshot_locked(&mut audio, hid_snap.direct_mode, optical_active);
 
         let snap = {
@@ -1288,6 +1339,15 @@ pub async fn set_spdif_mode(
 ) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        struct InFlightGuard<'a>(&'a AtomicUsize);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        st.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
+        let _in_flight_guard = InFlightGuard(&st.direct_mode_in_flight);
+
         let _ = st.hid.send(G6Command::SetSpdifMode(mode)).map_err(|e| {
             log_warn(&format!("set_spdif_mode({mode:?}) failed: {e}"));
             CommandError::from(e)
@@ -1317,6 +1377,15 @@ pub async fn set_speaker_connection(
 ) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        struct InFlightGuard<'a>(&'a AtomicUsize);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        st.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
+        let _in_flight_guard = InFlightGuard(&st.direct_mode_in_flight);
+
         let turn_off_spdif_direct = {
             let guard = st.snapshot.lock().unwrap();
             connection == SpeakerConnection::LineOut
@@ -1340,6 +1409,10 @@ pub async fn set_speaker_connection(
             let _ = guard.output_memory.save(&st.state_path);
         }
         let (direct_mode, optical_active) = st.current_audio_mode();
+        if optical_active {
+            let _audio_guard = st.audio_write_lock.lock().unwrap();
+            let _ = set_volume_and_mute(None, Some(false));
+        }
         let (_, snap) = st.reconcile_audio_for_mode(direct_mode, optical_active);
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)

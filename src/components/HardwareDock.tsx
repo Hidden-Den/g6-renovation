@@ -85,6 +85,18 @@ export function HardwareDock({
     (state.outputMemory.speakerConnection === "optical" || hid.spdifMode === "direct");
   const volumeUnavailable = audioUnavailable || opticalActive;
 
+  useEffect(() => {
+    if (volumeUnavailable) {
+      draggingRef.current = false;
+      pendingVolRef.current = null;
+      if (throttleRef.current !== null) {
+        window.clearTimeout(throttleRef.current);
+        throttleRef.current = null;
+      }
+      setLocalVol(audio.volume);
+    }
+  }, [volumeUnavailable, audio.volume]);
+
   const statusDotClass =
     hid.connection === "connected"
       ? "bg-[var(--status-success)]"
