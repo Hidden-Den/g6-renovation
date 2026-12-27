@@ -383,7 +383,18 @@ export function SoundView({
           )}
 
           {savingProfile ? (
-            <form onSubmit={submitSaveProfile} className="inline-flex items-center gap-1.5">
+            <form
+              onSubmit={submitSaveProfile}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSavingProfile(false);
+                  setProfileName("");
+                }
+              }}
+              className="inline-flex items-center gap-1.5"
+            >
               <input
                 type="text"
                 value={profileName}
@@ -579,7 +590,7 @@ export function SoundView({
                     <div className="flex items-center justify-end pl-9 pt-0.5">
                       <div
                         role="group"
-                        aria-label={t("sound.sbx.smartVolume")}
+                        aria-label={t("sound.sbx.smartMode")}
                         className="inline-flex p-0.5 rounded-[7px] bg-window border border-hairline gap-0.5"
                       >
                         {SMART_VOL_MODES.map((m) => {

@@ -13,19 +13,21 @@ export function ErrorToast({ t, error, onDismiss }: ErrorToastProps) {
     <div
       role="status"
       aria-live="polite"
-      className="fixed bottom-4 right-4 z-50 max-w-md flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-lg border border-hairline bg-panel shadow-sm animate-surface-enter"
+      className="absolute bottom-4 right-4 z-50 max-w-[min(28rem,calc(100%-2rem))] flex items-start gap-2.5 px-3 py-2 rounded-lg border border-hairline bg-panel shadow-sm animate-surface-enter"
     >
       <span
         aria-hidden="true"
-        className="w-2 h-2 rounded-full shrink-0"
+        className="w-2 h-2 mt-[0.3125rem] rounded-full shrink-0"
         style={{ backgroundColor: "var(--status-error)" }}
       />
-      <span className="text-[0.75rem] font-medium text-ink min-w-0 flex-1 break-words">
-        {error.message}
-      </span>
-      <span className="px-1.5 py-0.5 text-[0.625rem] font-mono rounded bg-paper border border-hairline text-ink-muted shrink-0">
-        {error.code}
-      </span>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 flex-1">
+        <span className="text-[0.75rem] font-medium text-ink min-w-[min(100%,8rem)] flex-1 break-words">
+          {error.message}
+        </span>
+        <span className="px-1.5 py-0.5 text-[0.625rem] font-mono rounded bg-paper border border-hairline text-ink-muted shrink-0 max-w-full break-all">
+          {error.code}
+        </span>
+      </div>
       <button
         type="button"
         onClick={onDismiss}

@@ -178,7 +178,7 @@ export function SbImportDialog({
 
               <div
                 role="group"
-                aria-label={t("import.filterAll")}
+                aria-label={t("import.filterGroup")}
                 className="inline-flex p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5 shrink-0"
               >
                 {(

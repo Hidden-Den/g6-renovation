@@ -784,6 +784,7 @@ export function App() {
     ],
     [
       t,
+      state.hid.connection,
       state.hid.output,
       state.hid.directMode,
       state.hid.scoutActive,
@@ -807,6 +808,7 @@ export function App() {
       <Titlebar
         t={t}
         zoomPct={zoomPct}
+        showZoomControl={activeTab !== "settings"}
         onResetZoom={() => updateZoom(1.0)}
         onOpenPalette={() => setPaletteOpen(true)}
       />
@@ -980,6 +982,10 @@ export function App() {
             onKeyDown={handleResizeKeyDown}
             className="split-resize-handle"
           />
+
+          {errorToast && (
+            <ErrorToast t={t} error={errorToast} onDismiss={() => setErrorToast(null)} />
+          )}
         </div>
       </div>
 
@@ -991,10 +997,6 @@ export function App() {
         >
           {zoomPct}%
         </div>
-      )}
-
-      {errorToast && (
-        <ErrorToast t={t} error={errorToast} onDismiss={() => setErrorToast(null)} />
       )}
 
       <CommandPalette

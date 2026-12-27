@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import { render, screen, fireEvent, within } from "@testing-library/react";
 import { ru, en } from "../i18n";
 import { clampZoom, applyZoomValue, ZOOM_MIN, ZOOM_MAX } from "../lib/zoom";
@@ -280,7 +280,7 @@ describe("M3 Mixer/Voice, Device, Auto-Profiles, and Settings", () => {
     expect(screen.getByRole("button", { name: /Статика|Static/ })).toBeEnabled();
     expect(screen.getByRole("button", { name: /Пульсация|Pulsate/ })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Цикл|Cycle/ })).toBeDisabled();
-    expect(screen.getByLabelText("RGB Hex")).toHaveValue("#00FF88");
+    expect(screen.getByLabelText(/RGB Hex|HEX-код цвета/)).toHaveValue("#00FF88");
   });
 
   it("renders Auto-Profiles rules, opens rule modal, adds rule, and displays hotkeys", async () => {
@@ -320,5 +320,237 @@ describe("M3 Mixer/Voice, Device, Auto-Profiles, and Settings", () => {
     expect(screen.getByRole("button", { name: /Открыть логи|Open logs/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Копировать отчёт|Copy report/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Экспорт логов|Export logs/ })).toBeInTheDocument();
+  });
+});
+
+describe("QA UI/UX polish regressions", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.history.replaceState({}, "", "/");
+  });
+
+  it("syncs external_mic.muted in MockG6Backend.toggleMicMute and omits parentheses in mock input names", async () => {
+    const mock = new MockG6Backend();
+    const initial = await mock.getState();
+    for (const inp of initial.audio.inputs) {
+      if (inp.endpointName) {
+        expect(inp.endpointName).not.toMatch(/[()[\]{}]/);
+      }
+    }
+    const muted = await mock.toggleMicMute();
+    expect(muted.audio.micMuted).toBe(true);
+    expect(muted.audio.inputs.find((i) => i.kind === "external_mic")?.muted).toBe(true);
+
+    const unmuted = await mock.toggleMicMute();
+    expect(unmuted.audio.micMuted).toBe(false);
+    expect(unmuted.audio.inputs.find((i) => i.kind === "external_mic")?.muted).toBe(false);
+  });
+
+  it("hides hotkey mic control when ?inactive_inputs=1", async () => {
+    window.history.replaceState({}, "", "/?tab=mixer&inactive_inputs=1");
+    const mock = new MockG6Backend();
+    const snap = await mock.getState();
+    expect(snap.audio.micControlAvailable).toBe(false);
+    for (const inp of snap.audio.inputs) {
+      if (inp.endpointName) {
+        expect(inp.endpointName).not.toMatch(/[()[\]{}]/);
+      }
+    }
+    const { MixerView } = await import("../views/MixerView");
+    render(
+      <MixerView
+        t={(k) => en[k]}
+        state={snap}
+        busy={false}
+        onSetBalance={() => {}}
+        onSetInputLevel={() => {}}
+        onToggleMicMute={() => {}}
+        onSetVoiceSwitch={() => {}}
+        onSetNoiseReductionLevel={() => {}}
+        onSetMicBoost={() => {}}
+      />
+    );
+    expect(screen.queryByText(en["mixer.micMuteLabel"])).not.toBeInTheDocument();
+  });
+
+  it("contains ErrorToast inside split-panel-shell and adds g6-scroll to CommandPalette", async () => {
+    window.history.replaceState({}, "", "/?tab=output&demo_error=1");
+    const { container } = render(<App />);
+    const toast = await screen.findByRole("status");
+    expect(toast.closest(".split-panel-shell")).not.toBeNull();
+    expect(toast.className).toContain("absolute");
+    expect(toast.className).not.toContain("fixed");
+
+    fireEvent.click(screen.getByRole("button", { name: /Команды|Commands/ }));
+    const dialog = container.querySelector("dialog");
+    expect(dialog?.querySelector(".max-h-72.overflow-y-auto")).toHaveClass("g6-scroll");
+  });
+
+  it("uses dynamic status and neutral output aria-labels in HardwareDock and hides Titlebar zoom pill on Settings", async () => {
+    const { HardwareDock } = await import("../components/HardwareDock");
+    const mock = new MockG6Backend();
+    const snap = await mock.getState();
+    snap.hid.connection = "disconnected";
+    render(
+      <HardwareDock
+        t={(k) => en[k]}
+        state={snap}
+        busy={false}
+        onSetOutput={() => {}}
+        onSetDirectMode={() => {}}
+        onSetVolume={() => {}}
+        onSetMute={() => {}}
+      />
+    );
+    expect(screen.getByRole("region", { name: en["dock.disconnected"] })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: en["dock.output"] })).toBeInTheDocument();
+
+    applyZoomValue(1.5, true);
+    window.history.replaceState({}, "", "/?tab=settings");
+    render(<App />);
+    expect(await screen.findByRole("heading", { level: 1, name: /Настройки|Settings/ })).toBeInTheDocument();
+    // Only the Settings reset button is rendered (Titlebar zoom pill hidden on Settings)
+    expect(screen.getAllByRole("button", { name: /Сбросить|Reset/ })).toHaveLength(1);
+    expect(
+      within(screen.getByRole("banner")).queryByRole("button", { name: "150%" })
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Уменьшить масштаб|Zoom out/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Увеличить масштаб|Zoom in/ })).toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: /Основная навигация|Main navigation/ })).toBeInTheDocument();
+  });
+
+  it("resets invalid hexDraft and avoids duplicate Static enable button in DeviceView", async () => {
+    const { DeviceView } = await import("../views/DeviceView");
+    const mock = new MockG6Backend();
+    const snap = await mock.getState();
+    snap.hid.lighting.enabled = false;
+    snap.hid.lighting.mode = "off";
+    const onSetLightingEnabled = vi.fn();
+    render(
+      <DeviceView
+        t={(k) => en[k]}
+        state={snap}
+        busy={false}
+        onRefresh={() => {}}
+        onSetDecoderMode={() => {}}
+        onSetLightingEnabled={onSetLightingEnabled}
+        onSetLightingColor={() => {}}
+      />
+    );
+    expect(screen.getByRole("button", { name: en["device.lighting.static"] })).toBeDisabled();
+    const hexInput = screen.getByLabelText(en["device.lightingHex"]);
+    fireEvent.change(hexInput, { target: { value: "#ZZZ" } });
+    fireEvent.keyDown(hexInput, { key: "Enter" });
+    expect(hexInput).toHaveValue("#00FF88");
+    fireEvent.change(hexInput, { target: { value: "BAD" } });
+    fireEvent.blur(hexInput);
+    expect(hexInput).toHaveValue("#00FF88");
+  });
+
+  it("does not mark disabled S/PDIF Direct as aria-pressed when Headphones are active", async () => {
+    const { OutputView } = await import("../views/OutputView");
+    const mock = new MockG6Backend();
+    const snap = await mock.getState();
+    snap.hid.output = "headphones";
+    snap.hid.spdifMode = "direct";
+    render(
+      <OutputView
+        t={(k) => en[k]}
+        state={snap}
+        busy={false}
+        testingChannels={false}
+        onSetDacFilter={() => {}}
+        onSetAudioFormat={() => {}}
+        onSetChannelLayout={() => {}}
+        onPlayChannelTest={() => {}}
+        onSetSpdifMode={() => {}}
+      />
+    );
+    const directBtn = screen.getByRole("button", { name: en["output.spdif.direct"] });
+    expect(directBtn).toBeDisabled();
+    expect(directBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText(en["output.spdifSavedForSpeakers"])).toBeInTheDocument();
+  });
+
+  it("closes SoundView inline save profile form on Escape and uses distinct Smart Volume mode group label", async () => {
+    window.history.replaceState({}, "", "/?tab=sound");
+    render(<App />);
+    const saveBtn = await screen.findByRole("button", { name: /Сохранить|Save/ });
+    fireEvent.click(saveBtn);
+    const input = screen.getByPlaceholderText(/Название профиля|Profile name/);
+    fireEvent.change(input, { target: { value: "Draft" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByPlaceholderText(/Название профиля|Profile name/)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("group", { name: /Режим Smart Volume|Smart Volume mode/ })
+    ).toBeInTheDocument();
+  });
+
+  it("preserves AutoRuleDialog draft fields when profiles prop updates", async () => {
+    const { AutoRuleDialog } = await import("../components/AutoRuleDialog");
+    const mock = new MockG6Backend();
+    const snap = await mock.getState();
+    const { rerender } = render(
+      <AutoRuleDialog
+        t={(k) => en[k]}
+        open={true}
+        initialRule={null}
+        profiles={snap.profiles}
+        onSave={() => {}}
+        onClose={() => {}}
+      />
+    );
+    const exeInput = screen.getByPlaceholderText("cs2.exe");
+    fireEvent.change(exeInput, { target: { value: "obs64.exe" } });
+    rerender(
+      <AutoRuleDialog
+        t={(k) => en[k]}
+        open={true}
+        initialRule={null}
+        profiles={[...snap.profiles]}
+        onSave={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(exeInput).toHaveValue("obs64.exe");
+  });
+
+  it("deduplicates AutoProfiles rule name case-insensitively and blocks Ctrl+K hotkey recording", async () => {
+    const { AutoProfilesView } = await import("../views/AutoProfilesView");
+    const mock = new MockG6Backend();
+    const snap = await mock.getState();
+    snap.autoprofiles.rules = [
+      {
+        id: "r1",
+        name: "CS2",
+        exeName: "CS2.exe",
+        enabled: true,
+        matchMode: "foreground_window",
+        profileId: "gaming",
+        output: "headphones",
+        directMode: false,
+      },
+    ];
+    const onSetHotkeys = vi.fn();
+    render(
+      <AutoProfilesView
+        t={(k) => en[k]}
+        state={snap}
+        onSetEnabled={() => {}}
+        onAddRule={() => {}}
+        onEditRule={() => {}}
+        onToggleRule={() => {}}
+        onDeleteRule={() => {}}
+        onMoveRule={() => {}}
+        onSetHotkeys={onSetHotkeys}
+      />
+    );
+    expect(screen.getByText("CS2.exe")).toBeInTheDocument();
+    expect(screen.queryByText("CS2")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole("button", { name: en["auto.hotkeyEdit"] })[0]);
+    fireEvent.keyDown(window, { code: "KeyK", key: "k", ctrlKey: true });
+    expect(onSetHotkeys).not.toHaveBeenCalled();
+    expect(screen.getByText(en["auto.hotkeyErrorReserved"])).toBeInTheDocument();
   });
 });

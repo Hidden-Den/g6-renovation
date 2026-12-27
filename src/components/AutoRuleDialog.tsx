@@ -41,6 +41,9 @@ export function AutoRuleDialog({
   const [directMode, setDirectMode] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
 
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
+
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -49,7 +52,7 @@ export function AutoRuleDialog({
       setName(initialRule?.name ?? "");
       setMatchMode(initialRule?.matchMode ?? "foreground_window");
       const rawPid = initialRule?.profileId ?? "";
-      setProfileId(rawPid && profiles.some((p) => p.id === rawPid) ? rawPid : "");
+      setProfileId(rawPid && profilesRef.current.some((p) => p.id === rawPid) ? rawPid : "");
       setOutput(initialRule?.output ?? "");
       setDirectMode(
         initialRule?.directMode === true
@@ -64,6 +67,11 @@ export function AutoRuleDialog({
       dialog.close();
     }
   }, [open, initialRule]);
+
+  useEffect(() => {
+    if (!open) return;
+    setProfileId((curr) => (curr && !profiles.some((p) => p.id === curr) ? "" : curr));
+  }, [open, profiles]);
 
   useEffect(() => {
     const dialog = dialogRef.current;

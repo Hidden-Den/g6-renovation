@@ -54,6 +54,8 @@ export function OutputView({
   const hidUnavailable = hid.connection !== "connected" || busy;
   const audioUnavailable = !audio.endpointFound || busy;
   const spdifDirectDisabled = hidUnavailable || hid.output !== "speakers";
+  const spdifDirectActive = hid.output === "speakers" && hid.spdifMode === "direct";
+  const spdifPendingForSpeakers = hid.output !== "speakers" && hid.spdifMode === "direct";
 
   return (
     <section aria-labelledby="output-heading" className="flex flex-col gap-4">
@@ -188,7 +190,7 @@ export function OutputView({
           <div className="min-w-0 flex-1">
             <div className="text-[0.8125rem] font-medium text-ink">{t("output.spdif")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
-              {t("output.spdifDesc")}
+              {spdifPendingForSpeakers ? t("output.spdifSavedForSpeakers") : t("output.spdifDesc")}
             </div>
           </div>
           <div
@@ -214,12 +216,12 @@ export function OutputView({
             <button
               type="button"
               disabled={spdifDirectDisabled}
-              aria-pressed={hid.spdifMode === "direct"}
+              aria-pressed={spdifDirectActive}
               onClick={() => {
                 if (hid.spdifMode !== "direct") onSetSpdifMode("direct");
               }}
               className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
-                hid.spdifMode === "direct"
+                spdifDirectActive
                   ? "bg-ink text-panel"
                   : "bg-transparent text-ink-muted hover:text-ink"
               }`}
