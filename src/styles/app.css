@@ -408,13 +408,6 @@ input[type="range"].g6-eq-slider:focus-visible {
   z-index: 60;
 }
 
-.g6-drag-handle {
-  cursor: grab;
-  touch-action: none;
-  -webkit-user-select: none;
-  user-select: none;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .pressable,
   .animate-surface-enter,

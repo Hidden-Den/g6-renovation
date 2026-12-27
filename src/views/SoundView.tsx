@@ -223,6 +223,7 @@ export function SoundView({
     startX: number;
     dragging: boolean;
     dropIndex: number | null;
+    target: HTMLButtonElement;
   } | null>(null);
   const suppressClickIdRef = useRef<string | null>(null);
 
@@ -313,11 +314,25 @@ export function SoundView({
   const getVal = (key: string, fallback: number) => (key in drafts ? drafts[key] : fallback);
 
   const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? null;
+  const renamingProfile = renamingProfileId
+    ? profiles.find((p) => p.id === renamingProfileId) ?? null
+    : null;
 
   useEffect(() => {
     setConfirmDeleteActive(false);
-    setRenamingProfileId(null);
   }, [activeProfileId, hid.output]);
+
+  useEffect(() => {
+    setRenamingProfileId(null);
+    setRenameDraft("");
+  }, [hid.output]);
+
+  useEffect(() => {
+    if (renamingProfileId && !profiles.some((p) => p.id === renamingProfileId)) {
+      setRenamingProfileId(null);
+      setRenameDraft("");
+    }
+  }, [profiles, renamingProfileId]);
 
   const pinnedIds = useMemo(
     () => (hid.output === "speakers" ? state.speakersQuickIds : state.headphonesQuickIds),
@@ -336,7 +351,18 @@ export function SoundView({
     return picked;
   }, [pinnedIds, profiles, activeProfile]);
 
-  const endChipDrag = useCallback(() => {
+  const endChipDrag = useCallback((wasCancelledByEscape = false) => {
+    const active = dragChipRef.current;
+    if (wasCancelledByEscape && active?.dragging) {
+      suppressClickIdRef.current = active.id;
+      try {
+        if (active.target.hasPointerCapture(active.pointerId)) {
+          active.target.releasePointerCapture(active.pointerId);
+        }
+      } catch {
+        // ignore release errors in synthetic environments
+      }
+    }
     document.documentElement.classList.remove("g6-dragging-cursor");
     dragChipRef.current = null;
     setDraggingChipId(null);
@@ -346,7 +372,7 @@ export function SoundView({
   useEffect(() => {
     const onEscape = (e: KeyboardEvent) => {
       if (e.key === "Escape" && dragChipRef.current) {
-        endChipDrag();
+        endChipDrag(true);
       }
     };
     window.addEventListener("keydown", onEscape);
@@ -365,13 +391,12 @@ export function SoundView({
     if (buttons.length < 2) return null;
     const stripRect = strip.getBoundingClientRect();
     const clampedX = Math.max(stripRect.left, Math.min(stripRect.right, clientX));
-    const pointerInContent = clampedX - stripRect.left + strip.scrollLeft;
 
     let insertIdx = buttons.length;
     for (let i = 0; i < buttons.length; i++) {
-      const btn = buttons[i];
-      const mid = btn.offsetLeft + btn.offsetWidth / 2;
-      if (pointerInContent < mid) {
+      const r = buttons[i].getBoundingClientRect();
+      const mid = (r.left + r.right) / 2;
+      if (clampedX < mid) {
         insertIdx = i;
         break;
       }
@@ -599,7 +624,7 @@ export function SoundView({
             role="group"
             aria-label={t("sound.profiles")}
             title={t("sound.profileDragHint")}
-            className="g6-scroll inline-flex items-center p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5 min-w-0 max-w-full overflow-x-auto"
+            className="relative g6-scroll inline-flex items-center p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5 min-w-0 max-w-full overflow-x-auto"
           >
             {quickProfiles.map((prof) => {
               const active = activeProfileId === prof.id;
@@ -613,12 +638,14 @@ export function SoundView({
                   aria-pressed={active}
                   onPointerDown={(e) => {
                     if (e.button !== 0 || hidUnavailable) return;
+                    suppressClickIdRef.current = null;
                     dragChipRef.current = {
                       id: prof.id,
                       pointerId: e.pointerId,
                       startX: e.clientX,
                       dragging: false,
                       dropIndex: null,
+                      target: e.currentTarget,
                     };
                     e.currentTarget.setPointerCapture(e.pointerId);
                   }}
@@ -664,7 +691,7 @@ export function SoundView({
                     clearAllDrafts();
                     onApplyProfile(prof.id);
                   }}
-                  className={`min-h-7 px-2 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
+                  className={`min-h-7 px-2 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap shrink-0 select-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
                     active
                       ? "bg-ink text-panel"
                       : "bg-transparent text-ink-muted hover:text-ink"
@@ -676,7 +703,7 @@ export function SoundView({
             })}
           </div>
 
-          {activeProfile && renamingProfileId === activeProfile.id ? (
+          {renamingProfile ? (
             <form
               onSubmit={submitRename}
               onKeyDown={(e) => {

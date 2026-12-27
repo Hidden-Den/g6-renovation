@@ -184,7 +184,7 @@ const INITIAL_STATE: AppStateSnapshot = {
   },
   sbCommandRunning: false,
   profiles: DEFAULT_BUILTIN_PROFILES,
-  activeProfileId: "music",
+  activeProfileId: null,
   headphonesProfileId: "music",
   speakersProfileId: "music",
   headphonesQuickIds: DEFAULT_HEADPHONES_QUICK_IDS,
@@ -815,6 +815,19 @@ export function App() {
     [runAction]
   );
 
+  const handleApplyAndPinProfile = useCallback(
+    (output: OutputTarget, profileId: string) =>
+      void runAction(async () => {
+        const list =
+          output === "speakers" ? state.speakersQuickIds : state.headphonesQuickIds;
+        if (!list.includes(profileId)) {
+          await g6Api.setProfilePinned(output, profileId, true);
+        }
+        return g6Api.applyProfile(profileId);
+      }),
+    [runAction, state.speakersQuickIds, state.headphonesQuickIds]
+  );
+
   const handleReorderQuickProfiles = useCallback(
     (output: OutputTarget, profileIds: string[]) =>
       void runAction(() => g6Api.reorderQuickProfiles(output, profileIds)),
@@ -1381,6 +1394,7 @@ export function App() {
         onScanSb={handleScanImports}
         onImportSb={handleImportItems}
         onApplyProfile={handleApplyProfile}
+        onApplyAndPinProfile={handleApplyAndPinProfile}
         onDeleteProfile={handleDeleteProfile}
         onRenameProfile={handleRenameProfile}
         onTogglePinProfile={handleTogglePinProfile}

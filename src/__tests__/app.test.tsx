@@ -1320,6 +1320,18 @@ describe("M7 Fixed Layout Stability & Full Preset Management", () => {
       await screen.findByRole("button", { name: /Удалить профиль|Delete profile/ })
     );
     fireEvent.click(screen.getByRole("button", { name: /^(Удалить|Delete)$/ }));
+    await screen.findByRole("button", { name: /Сохранить|Save/ });
     expect(screen.queryByRole("button", { name: "My Daily" })).not.toBeInTheDocument();
+
+    // Double-clicking an inactive preset chip opens inline rename and persists cleanly
+    const inactiveChip = within(group).getByRole("button", { name: /Кино|Cinema/ });
+    await vi.waitFor(() => expect(inactiveChip).toBeEnabled());
+    fireEvent.doubleClick(inactiveChip);
+    const inactiveRenameInput = await screen.findByRole("textbox", {
+      name: /Переименовать профиль|Rename profile/,
+    });
+    fireEvent.change(inactiveRenameInput, { target: { value: "Late Night Movie" } });
+    fireEvent.click(screen.getByRole("button", { name: /Готово|Done/ }));
+    expect(await screen.findByRole("button", { name: "Late Night Movie" })).toBeInTheDocument();
   });
 });

@@ -396,7 +396,7 @@ impl Default for ProfileStore {
     fn default() -> Self {
         Self {
             profiles: default_builtin_profiles(),
-            active_profile_id: Some("music".to_string()),
+            active_profile_id: None,
             pending_direct_apply: false,
             headphones_profile_id: Some("music".to_string()),
             speakers_profile_id: Some("music".to_string()),
@@ -1444,6 +1444,7 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
 
         let mut store = ProfileStore::default();
+        assert!(store.active_profile_id.is_none());
         store.delete_custom("music").unwrap();
         assert!(store.find("music").is_none());
         assert!(!store.quick_ids_for(OutputTarget::Headphones).contains(&"music".to_string()));

@@ -34,6 +34,7 @@ interface PresetCatalogDialogProps {
   onScanSb: (customDir?: string) => void;
   onImportSb: (items: SbImportCandidate[]) => void;
   onApplyProfile: (profileId: string) => void;
+  onApplyAndPinProfile: (output: OutputTarget, profileId: string) => void;
   onDeleteProfile: (profileId: string) => void;
   onRenameProfile: (profileId: string, name: string) => void;
   onTogglePinProfile: (output: OutputTarget, profileId: string, pinned: boolean) => void;
@@ -84,6 +85,7 @@ export function PresetCatalogDialog({
   onScanSb,
   onImportSb,
   onApplyProfile,
+  onApplyAndPinProfile,
   onDeleteProfile,
   onRenameProfile,
   onTogglePinProfile,
@@ -574,10 +576,7 @@ export function PresetCatalogDialog({
                             type="button"
                             onClick={() => {
                               if (existing) {
-                                if (!quickProfileIds.includes(existing.id)) {
-                                  onTogglePinProfile(currentOutput, existing.id, true);
-                                }
-                                onApplyProfile(existing.id);
+                                onApplyAndPinProfile(currentOutput, existing.id);
                               } else {
                                 onImportAutoeq(entry.id, true);
                               }
