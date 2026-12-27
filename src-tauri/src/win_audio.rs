@@ -102,6 +102,9 @@ impl SupportedAudioMatrix {
 
 /// SB-Axx1 DSP hardware path on G6 is capped at 96 kHz (higher rates require Direct Mode).
 pub const DSP_MODE_MAX_SAMPLE_RATE: u32 = 96_000;
+/// S/PDIF (TOSLINK) optical output on G6 supports Stereo PCM up to 24-bit / 96 kHz.
+pub const OPTICAL_MAX_SAMPLE_RATE: u32 = 96_000;
+pub const OPTICAL_MAX_BITS: u16 = 24;
 
 pub const CANDIDATE_SAMPLE_RATES: [u32; 6] = [384_000, 192_000, 96_000, 88_200, 48_000, 44_100];
 pub const CANDIDATE_BIT_DEPTHS: [u16; 3] = [32, 24, 16];
@@ -119,13 +122,34 @@ fn sort_formats_desc(mut list: Vec<AudioFormatOption>) -> Vec<AudioFormatOption>
 }
 
 /// Filter hardware-supported formats & channel layouts for the active G6 operating mode.
+/// - Optical S/PDIF active (takes priority): Stereo only, capped at 24-bit / 96 kHz.
 /// - Direct Mode: Stereo only, full driver sample-rate range (up to 384 kHz).
 /// - DSP Mode (SB-Axx1 active): Stereo / 5.1 / 7.1 capped at `DSP_MODE_MAX_SAMPLE_RATE` (96 kHz).
 pub fn filter_capabilities_for_mode(
     matrix: &SupportedAudioMatrix,
     current_layout: ChannelLayout,
     direct_mode: bool,
+    optical_active: bool,
 ) -> (Vec<ChannelLayout>, Vec<AudioFormatOption>) {
+    if optical_active {
+        let formats = sort_formats_desc(
+            matrix
+                .stereo
+                .iter()
+                .copied()
+                .filter(|f| {
+                    f.bits_per_sample <= OPTICAL_MAX_BITS && f.sample_rate <= OPTICAL_MAX_SAMPLE_RATE
+                })
+                .collect(),
+        );
+        let layouts = if formats.is_empty() {
+            Vec::new()
+        } else {
+            vec![ChannelLayout::Stereo]
+        };
+        return (layouts, formats);
+    }
+
     if direct_mode {
         let layouts = if matrix.stereo.is_empty() {
             Vec::new()
@@ -849,7 +873,10 @@ mod platform {
         }
     }
 
-    pub fn read_audio_snapshot_for_mode(direct_mode: bool) -> Result<AudioSnapshot, AudioError> {
+    pub fn read_audio_snapshot_for_mode(
+        direct_mode: bool,
+        optical_active: bool,
+    ) -> Result<AudioSnapshot, AudioError> {
         let _com = ComGuard::init()?;
         unsafe {
             let (inputs, mic_muted, mic_control_available) = read_g6_capture_inputs();
@@ -898,7 +925,7 @@ mod platform {
             let channel_layout = ChannelLayout::from_channels(channels);
             let matrix = probe_supported_audio_matrix_on_dev(&dev);
             let (supported_channel_layouts, supported_formats) =
-                filter_capabilities_for_mode(&matrix, channel_layout, direct_mode);
+                filter_capabilities_for_mode(&matrix, channel_layout, direct_mode, optical_active);
 
             Ok(AudioSnapshot {
                 endpoint_found: true,
@@ -921,7 +948,7 @@ mod platform {
     }
 
     pub fn read_audio_snapshot() -> Result<AudioSnapshot, AudioError> {
-        read_audio_snapshot_for_mode(false)
+        read_audio_snapshot_for_mode(false, false)
     }
 
     pub fn set_volume_and_mute_balanced(
@@ -1364,7 +1391,10 @@ mod platform {
     pub fn probe_supported_audio_matrix() -> Result<SupportedAudioMatrix, AudioError> {
         Err(AudioError::EndpointNotFound)
     }
-    pub fn read_audio_snapshot_for_mode(_direct_mode: bool) -> Result<AudioSnapshot, AudioError> {
+    pub fn read_audio_snapshot_for_mode(
+        _direct_mode: bool,
+        _optical_active: bool,
+    ) -> Result<AudioSnapshot, AudioError> {
         Err(AudioError::EndpointNotFound)
     }
     pub fn read_audio_snapshot() -> Result<AudioSnapshot, AudioError> {
@@ -1578,7 +1608,7 @@ mod tests {
 
         // Direct Mode: Stereo only, full rate range up to 384 kHz
         let (direct_layouts, direct_formats) =
-            filter_capabilities_for_mode(&matrix, ChannelLayout::Surround51, true);
+            filter_capabilities_for_mode(&matrix, ChannelLayout::Surround51, true, false);
         assert_eq!(direct_layouts, vec![ChannelLayout::Stereo]);
         assert!(direct_formats.iter().any(|f| f.sample_rate == 384_000));
         assert_eq!(
@@ -1591,7 +1621,7 @@ mod tests {
 
         // DSP Mode: Stereo / 5.1 / 7.1, capped at 96 kHz
         let (dsp_layouts, dsp_formats) =
-            filter_capabilities_for_mode(&matrix, ChannelLayout::Stereo, false);
+            filter_capabilities_for_mode(&matrix, ChannelLayout::Stereo, false, false);
         assert_eq!(
             dsp_layouts,
             vec![
@@ -1607,9 +1637,34 @@ mod tests {
     }
 
     #[test]
+    fn test_filter_capabilities_for_optical_mode_caps_bits_and_rate() {
+        let matrix = sample_g6_matrix();
+        for direct_mode in [false, true] {
+            let (layouts, formats) =
+                filter_capabilities_for_mode(&matrix, ChannelLayout::Surround71, direct_mode, true);
+            assert_eq!(layouts, vec![ChannelLayout::Stereo]);
+            assert!(!formats.is_empty());
+            assert!(formats
+                .iter()
+                .all(|f| f.bits_per_sample <= OPTICAL_MAX_BITS && f.sample_rate <= OPTICAL_MAX_SAMPLE_RATE));
+            assert!(!formats.iter().any(|f| f.bits_per_sample == 32));
+            assert!(!formats.iter().any(|f| f.sample_rate == 192_000));
+            assert!(!formats.iter().any(|f| f.sample_rate == 384_000));
+            assert_eq!(
+                formats[0],
+                AudioFormatOption {
+                    sample_rate: 96_000,
+                    bits_per_sample: 24,
+                }
+            );
+        }
+    }
+
+    #[test]
     fn test_pick_compatible_format_preserves_preference_and_steps_down_rate() {
         let matrix = sample_g6_matrix();
-        let (_, dsp_51) = filter_capabilities_for_mode(&matrix, ChannelLayout::Surround51, false);
+        let (_, dsp_51) =
+            filter_capabilities_for_mode(&matrix, ChannelLayout::Surround51, false, false);
 
         // Exact match preserved
         assert_eq!(

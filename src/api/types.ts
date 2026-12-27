@@ -9,6 +9,8 @@ export type DacFilter =
 
 export type SpdifOutMode = "off" | "direct" | "stereo_mix";
 
+export type SpeakerConnection = "line_out" | "optical";
+
 export type DecoderMode = "full" | "normal" | "night";
 
 export type LightingMode = "off" | "static" | "pulsate" | "cycle";
@@ -194,6 +196,7 @@ export interface PersistedState {
   destroyOnClose: boolean;
   balance: number;
   notificationsEnabled: boolean;
+  speakerConnection: SpeakerConnection;
 }
 
 export interface AppStateSnapshot {

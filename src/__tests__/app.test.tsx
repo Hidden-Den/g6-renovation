@@ -78,12 +78,16 @@ describe("zoom & theme & i18n foundations", () => {
     // Only ONE volume range slider (in the pinned sidebar dock)
     expect(screen.getAllByRole("slider")).toHaveLength(1);
 
-    // All 5 DAC filters present including NOS
-    expect(screen.getByRole("button", { name: "NOS" })).toBeInTheDocument();
+    // All 5 DAC filters present including NOS (disabled outside Direct Mode)
+    expect(screen.getByRole("button", { name: "NOS" })).toBeDisabled();
 
-    // S/PDIF Stereo Mix is honestly disabled
-    const stereoMixBtn = screen.getByRole("button", { name: "Stereo Mix" });
-    expect(stereoMixBtn).toBeDisabled();
+    // Speaker connection defaults to Line-Out and hides S/PDIF row until Optical is selected
+    expect(screen.getByRole("button", { name: "Line-Out" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: "Stereo Mix" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(С DSP|DSP)$/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^(Оптика|Optical)$/ }));
+    const dspBtn = screen.getByRole("button", { name: /^(С DSP|DSP)$/ });
+    expect(dspBtn).toHaveAttribute("aria-pressed", "true");
 
     // Dynamic Audio Format select shows DSP-compatible rates (<= 96 kHz)
     const fmtSelect = screen.getByRole("combobox", { name: /Формат звука|Audio Format/ });
@@ -469,6 +473,7 @@ describe("QA UI/UX polish regressions", () => {
         onSetAudioFormat={() => {}}
         onSetChannelLayout={() => {}}
         onPlayChannelTest={() => {}}
+        onSetSpeakerConnection={() => {}}
         onSetSpdifMode={() => {}}
       />
     );
@@ -476,6 +481,260 @@ describe("QA UI/UX polish regressions", () => {
     expect(directBtn).toBeDisabled();
     expect(directBtn).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByText(en["output.spdifSavedForSpeakers"])).toBeInTheDocument();
+  });
+
+  it("shows active S/PDIF Direct description in OutputView and switches back to DSP", async () => {
+    const { OutputView } = await import("../views/OutputView");
+    const mock = new MockG6Backend();
+    const snap = await mock.getState();
+    snap.hid.output = "speakers";
+    snap.hid.spdifMode = "direct";
+    const onSetSpdifMode = vi.fn();
+    render(
+      <OutputView
+        t={(k) => en[k]}
+        state={snap}
+        busy={false}
+        testingChannels={false}
+        testingChannel={null}
+        onSetDacFilter={() => {}}
+        onSetAudioFormat={() => {}}
+        onSetChannelLayout={() => {}}
+        onPlayChannelTest={() => {}}
+        onSetSpeakerConnection={() => {}}
+        onSetSpdifMode={onSetSpdifMode}
+      />
+    );
+    expect(screen.getByText(en["output.spdifDirectActiveDesc"])).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: en["output.spdif.direct"] })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    fireEvent.click(screen.getByRole("button", { name: en["output.spdif.off"] }));
+    expect(onSetSpdifMode).toHaveBeenCalledWith("off");
+  });
+
+  it("gates CS43131 DAC filter buttons behind Direct Mode with clear hints", async () => {
+    const { OutputView } = await import("../views/OutputView");
+    const mock = new MockG6Backend();
+    const base = await mock.getState();
+    const onSetDacFilter = vi.fn();
+    const filterNames = [
+      en["output.filter.fast_min"],
+      en["output.filter.slow_min"],
+      en["output.filter.nos"],
+      en["output.filter.fast_linear"],
+      en["output.filter.slow_linear"],
+    ];
+
+    const dspState = structuredClone(base);
+    dspState.hid.directMode = false;
+    const { rerender } = render(
+      <OutputView
+        t={(k) => en[k]}
+        state={dspState}
+        busy={false}
+        testingChannels={false}
+        testingChannel={null}
+        onSetDacFilter={onSetDacFilter}
+        onSetAudioFormat={() => {}}
+        onSetChannelLayout={() => {}}
+        onPlayChannelTest={() => {}}
+        onSetSpeakerConnection={() => {}}
+        onSetSpdifMode={() => {}}
+      />
+    );
+    expect(screen.getByText(en["output.dacFilterDirectOnly"])).toBeInTheDocument();
+    for (const name of filterNames) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    fireEvent.click(screen.getByRole("button", { name: en["output.filter.nos"] }));
+    expect(onSetDacFilter).not.toHaveBeenCalled();
+
+    const directState = structuredClone(base);
+    directState.hid.directMode = true;
+    rerender(
+      <OutputView
+        t={(k) => en[k]}
+        state={directState}
+        busy={false}
+        testingChannels={false}
+        testingChannel={null}
+        onSetDacFilter={onSetDacFilter}
+        onSetAudioFormat={() => {}}
+        onSetChannelLayout={() => {}}
+        onPlayChannelTest={() => {}}
+        onSetSpeakerConnection={() => {}}
+        onSetSpdifMode={() => {}}
+      />
+    );
+    expect(screen.getByText(en["output.dacFilterDesc"])).toBeInTheDocument();
+    for (const name of filterNames) {
+      expect(screen.getByRole("button", { name })).toBeEnabled();
+    }
+    fireEvent.click(screen.getByRole("button", { name: en["output.filter.nos"] }));
+    expect(onSetDacFilter).toHaveBeenCalledWith("nos");
+  });
+
+  it("enforces optical limits in MockG6Backend and OutputView when Speakers use Optical", async () => {
+    const mock = new MockG6Backend();
+    await mock.setDirectMode(true);
+    await mock.setAudioFormat(384000, 32);
+    await mock.setSpeakerConnection("optical");
+
+    // Still on Headphones: full 32-bit / 384 kHz remains available
+    const hpState = await mock.getState();
+    expect(hpState.hid.output).toBe("headphones");
+    expect(hpState.audio.sampleRate).toBe(384000);
+    expect(hpState.audio.bitsPerSample).toBe(32);
+
+    // Switch to Speakers (Optical): auto steps down to 24-bit · 96 kHz Stereo
+    const spkOptical = await mock.setOutput("speakers");
+    expect(spkOptical.audio.channelLayout).toBe("stereo");
+    expect(spkOptical.audio.bitsPerSample).toBe(24);
+    expect(spkOptical.audio.sampleRate).toBe(96000);
+    expect(spkOptical.audio.supportedChannelLayouts).toEqual(["stereo"]);
+    expect(
+      spkOptical.audio.supportedFormats.every(
+        (f) => f.bitsPerSample <= 24 && f.sampleRate <= 96000
+      )
+    ).toBe(true);
+
+    // Reject 32-bit, >96 kHz, and 5.1/7.1 while on optical speakers
+    await expect(mock.setAudioFormat(48000, 32)).rejects.toMatchObject({
+      code: "ERR_AUDIO_FORMAT",
+    });
+    await expect(mock.setAudioFormat(192000, 24)).rejects.toMatchObject({
+      code: "ERR_AUDIO_FORMAT",
+    });
+    await expect(mock.setChannelLayout("surround51")).rejects.toMatchObject({
+      code: "ERR_AUDIO_FORMAT",
+    });
+
+    // OutputView disables DAC filter even in Direct Mode when Optical is active
+    const { OutputView } = await import("../views/OutputView");
+    render(
+      <OutputView
+        t={(k) => en[k]}
+        state={spkOptical}
+        busy={false}
+        testingChannels={false}
+        testingChannel={null}
+        onSetDacFilter={() => {}}
+        onSetAudioFormat={() => {}}
+        onSetChannelLayout={() => {}}
+        onPlayChannelTest={() => {}}
+        onSetSpeakerConnection={() => {}}
+        onSetSpdifMode={() => {}}
+      />
+    );
+    expect(screen.getByText(en["output.dacFilterOpticalUnavailable"])).toBeInTheDocument();
+    expect(screen.getByText(en["output.audioFormatDescOptical"])).toBeInTheDocument();
+    expect(screen.getByText(en["output.channelsOpticalOnly"])).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: en["output.filter.nos"] })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "5.1" })).toBeDisabled();
+
+    // Switching back to Headphones restores full Direct Mode analog capabilities
+    const backHp = await mock.setOutput("headphones");
+    expect(backHp.audio.supportedFormats.some((f) => f.bitsPerSample === 32 && f.sampleRate === 384000)).toBe(true);
+  });
+
+  it("disables HardwareDock volume and mute with hint when optical speakers are active", async () => {
+    const { HardwareDock } = await import("../components/HardwareDock");
+    const mock = new MockG6Backend();
+    const base = await mock.getState();
+
+    const spkOptical = structuredClone(base);
+    spkOptical.hid.output = "speakers";
+    spkOptical.outputMemory.speakerConnection = "optical";
+    const { rerender } = render(
+      <HardwareDock
+        t={(k) => en[k]}
+        state={spkOptical}
+        busy={false}
+        onSetOutput={() => {}}
+        onSetDirectMode={() => {}}
+        onSetVolume={() => {}}
+        onSetMute={() => {}}
+      />
+    );
+    expect(screen.getByRole("slider", { name: en["dock.volume"] })).toBeDisabled();
+    expect(screen.getByRole("button", { name: en["dock.mute"] })).toBeDisabled();
+    expect(screen.getByText("—")).toBeInTheDocument();
+    expect(screen.getByText(en["dock.opticalVolumeHint"])).toBeInTheDocument();
+
+    const hpState = structuredClone(base);
+    hpState.hid.output = "headphones";
+    hpState.outputMemory.speakerConnection = "optical";
+    rerender(
+      <HardwareDock
+        t={(k) => en[k]}
+        state={hpState}
+        busy={false}
+        onSetOutput={() => {}}
+        onSetDirectMode={() => {}}
+        onSetVolume={() => {}}
+        onSetMute={() => {}}
+      />
+    );
+    expect(screen.getByRole("slider", { name: en["dock.volume"] })).toBeEnabled();
+    expect(screen.getByRole("button", { name: en["dock.mute"] })).toBeEnabled();
+    expect(screen.queryByText(en["dock.opticalVolumeHint"])).not.toBeInTheDocument();
+  });
+
+  it("shows S/PDIF Direct warning banner in SoundView only for speakers without global Direct Mode", async () => {
+    const { SoundView } = await import("../views/SoundView");
+    const mock = new MockG6Backend();
+    const base = await mock.getState();
+    const noop = () => {};
+    const commonProps = {
+      t: (k: keyof typeof en) => en[k],
+      busy: false,
+      onSetSbxMaster: noop,
+      onSetScoutMode: noop,
+      onSetSbxEffect: noop,
+      onSetSmartVolumeMode: noop,
+      onSetBassXover: noop,
+      onSetEqEnabled: noop,
+      onSetEqPreamp: noop,
+      onSetEqBand: noop,
+      onResetEqFlat: noop,
+      onApplyProfile: noop,
+      onSaveCustomProfile: noop,
+      onDeleteProfile: noop,
+      onOpenImport: noop,
+    };
+
+    const speakersDirect = structuredClone(base);
+    speakersDirect.hid.directMode = false;
+    speakersDirect.hid.output = "speakers";
+    speakersDirect.hid.spdifMode = "direct";
+    const { rerender } = render(<SoundView {...commonProps} state={speakersDirect} />);
+    expect(screen.getByText(en["sound.spdifDirectActive"])).toBeInTheDocument();
+    expect(screen.getByText(en["sound.spdifDirectNote"])).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: en["sound.sbxTitle"] })).toBeEnabled();
+
+    const speakersDsp = structuredClone(base);
+    speakersDsp.hid.directMode = false;
+    speakersDsp.hid.output = "speakers";
+    speakersDsp.hid.spdifMode = "off";
+    rerender(<SoundView {...commonProps} state={speakersDsp} />);
+    expect(screen.queryByText(en["sound.spdifDirectActive"])).not.toBeInTheDocument();
+
+    const headphonesDirect = structuredClone(base);
+    headphonesDirect.hid.directMode = false;
+    headphonesDirect.hid.output = "headphones";
+    headphonesDirect.hid.spdifMode = "direct";
+    rerender(<SoundView {...commonProps} state={headphonesDirect} />);
+    expect(screen.queryByText(en["sound.spdifDirectActive"])).not.toBeInTheDocument();
+
+    const globalDirect = structuredClone(base);
+    globalDirect.hid.directMode = true;
+    globalDirect.hid.output = "speakers";
+    globalDirect.hid.spdifMode = "direct";
+    rerender(<SoundView {...commonProps} state={globalDirect} />);
+    expect(screen.getByText(en["sound.directActive"])).toBeInTheDocument();
+    expect(screen.queryByText(en["sound.spdifDirectActive"])).not.toBeInTheDocument();
   });
 
   it("closes SoundView inline save profile form on Escape and uses distinct Smart Volume mode group label", async () => {
@@ -618,6 +877,7 @@ describe("QA UI/UX polish regressions", () => {
         onSetAudioFormat={() => {}}
         onSetChannelLayout={() => {}}
         onPlayChannelTest={() => {}}
+        onSetSpeakerConnection={() => {}}
         onSetSpdifMode={() => {}}
       />
     );

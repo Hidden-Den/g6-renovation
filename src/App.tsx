@@ -16,6 +16,7 @@ import type {
   SbImportScanResult,
   SbxEffect,
   SmartVolumeMode,
+  SpeakerConnection,
   SpdifOutMode,
 } from "./api/types";
 import { AutoRuleDialog } from "./components/AutoRuleDialog";
@@ -155,6 +156,7 @@ const INITIAL_STATE: AppStateSnapshot = {
     destroyOnClose: true,
     balance: 0,
     notificationsEnabled: true,
+    speakerConnection: "line_out",
   },
   sbCommandRunning: false,
   profiles: DEFAULT_BUILTIN_PROFILES,
@@ -411,6 +413,12 @@ export function App() {
 
   const handleSetSpdifMode = useCallback(
     (mode: SpdifOutMode) => void runAction(() => g6Api.setSpdifMode(mode)),
+    [runAction]
+  );
+
+  const handleSetSpeakerConnection = useCallback(
+    (connection: SpeakerConnection) =>
+      void runAction(() => g6Api.setSpeakerConnection(connection)),
     [runAction]
   );
 
@@ -870,6 +878,7 @@ export function App() {
                   onSetAudioFormat={handleSetAudioFormat}
                   onSetChannelLayout={handleSetChannelLayout}
                   onPlayChannelTest={handlePlayChannelTest}
+                  onSetSpeakerConnection={handleSetSpeakerConnection}
                   onSetSpdifMode={handleSetSpdifMode}
                 />
               )}

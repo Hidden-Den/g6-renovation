@@ -80,6 +80,10 @@ export function HardwareDock({
 
   const hidUnavailable = hid.connection !== "connected" || busy;
   const audioUnavailable = !audio.endpointFound;
+  const opticalActive =
+    hid.output === "speakers" &&
+    (state.outputMemory.speakerConnection === "optical" || hid.spdifMode === "direct");
+  const volumeUnavailable = audioUnavailable || opticalActive;
 
   const statusDotClass =
     hid.connection === "connected"
@@ -169,10 +173,12 @@ export function HardwareDock({
         </button>
       </div>
 
-      <div className="flex items-center gap-2 min-h-7">
+      <div className={`flex items-center gap-2 min-h-7 ${opticalActive ? "opacity-45" : ""}`}>
         <button
           type="button"
-          disabled={audioUnavailable}
+          disabled={volumeUnavailable}
+          aria-disabled={opticalActive ? "true" : undefined}
+          title={opticalActive ? t("dock.opticalVolumeHint") : undefined}
           onClick={() => onSetMute(!audio.muted)}
           aria-label={audio.muted ? t("dock.unmute") : t("dock.mute")}
           aria-pressed={audio.muted}
@@ -195,7 +201,9 @@ export function HardwareDock({
           max={100}
           step={1}
           value={localVol}
-          disabled={audioUnavailable}
+          disabled={volumeUnavailable}
+          aria-disabled={opticalActive ? "true" : undefined}
+          title={opticalActive ? t("dock.opticalVolumeHint") : undefined}
           aria-label={t("dock.volume")}
           onPointerDown={() => {
             draggingRef.current = true;
@@ -203,18 +211,26 @@ export function HardwareDock({
           onPointerUp={handleSliderCommit}
           onBlur={handleSliderCommit}
           onChange={handleSliderChange}
-          style={{ "--slider-pct": `${audio.muted ? 0 : localVol}%` } as React.CSSProperties}
+          style={
+            { "--slider-pct": `${opticalActive || audio.muted ? 0 : localVol}%` } as React.CSSProperties
+          }
           className={`g6-slider min-w-0 flex-1 ${audio.muted ? "opacity-60" : ""}`}
         />
 
         <span
           className={`text-[0.75rem] tabular-nums shrink-0 text-right min-w-[2.25rem] ${
-            audio.muted ? "text-ink-faint line-through" : "text-ink-soft"
+            !opticalActive && audio.muted ? "text-ink-faint line-through" : "text-ink-soft"
           }`}
         >
-          {`${localVol}%`}
+          {opticalActive ? "—" : `${localVol}%`}
         </span>
       </div>
+
+      {opticalActive && (
+        <p className="text-[0.6875rem] text-ink-muted leading-[1.3] m-0">
+          {t("dock.opticalVolumeHint")}
+        </p>
+      )}
     </section>
   );
 }

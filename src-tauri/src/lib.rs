@@ -22,7 +22,8 @@ use crate::commands::{
     set_eq_band, set_eq_enabled, set_eq_preamp, set_hotkeys, set_input_level, set_lighting_color,
     set_lighting_enabled, set_lighting_mode, set_mic_boost, set_mute, set_noise_reduction_level,
     set_notifications_enabled, set_output, set_sbx_effect, set_sbx_master, set_scout_mode,
-    set_smart_volume_mode, set_spdif_mode, set_voice_switch, set_volume, toggle_mic_mute,
+    set_smart_volume_mode, set_spdif_mode, set_speaker_connection, set_voice_switch, set_volume,
+    toggle_mic_mute,
     upsert_autoprofile_rule, BackendState,
 };
 use crate::g6_hid::G6WorkerHandle;
@@ -44,7 +45,7 @@ pub fn run() {
             let (autoprofiles_path, autoprofiles_cfg) = initial_autoprofiles_config();
             let running_init = running_exe_names();
             let snapshot = Arc::new(Mutex::new(AppStateSnapshot {
-                audio: read_audio_snapshot_for_mode(false).unwrap_or_default(),
+                audio: read_audio_snapshot_for_mode(false, false).unwrap_or_default(),
                 output_memory: persisted,
                 sb_command_running: running_init.contains("creative.sbcommand.exe"),
                 profiles: profile_store.profiles.clone(),
@@ -200,6 +201,7 @@ pub fn run() {
             set_mute,
             set_dac_filter,
             set_spdif_mode,
+            set_speaker_connection,
             set_audio_format,
             set_channel_layout,
             play_channel_test,

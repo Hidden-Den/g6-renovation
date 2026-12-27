@@ -144,6 +144,8 @@ export function SoundView({
   const { sbx, eq } = hid.dsp;
   const hidUnavailable = hid.connection !== "connected" || busy;
   const directBypass = hid.directMode;
+  const spdifDirectBypass =
+    !directBypass && hid.output === "speakers" && hid.spdifMode === "direct";
   const scoutConflict = hid.scoutActive && !directBypass;
 
   // Optimistic local slider values + 35ms per-key throttle for 60fps dragging
@@ -333,6 +335,25 @@ export function SoundView({
             <div className="font-medium text-ink">{t("sound.directActive")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
               {t("sound.directProfileNote")}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* S/PDIF Direct warning banner (optical out only; DSP controls stay active for analog Line-Out) */}
+      {spdifDirectBypass && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 px-3 py-2.5 rounded-[10px] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[0.75rem] text-[var(--status-warn-text)]"
+        >
+          <span
+            aria-hidden="true"
+            className="w-2 h-2 mt-1 rounded-full shrink-0 bg-[var(--status-warn)]"
+          />
+          <div className="min-w-0">
+            <div className="font-medium">{t("sound.spdifDirectActive")}</div>
+            <div className="text-[0.6875rem] opacity-85 mt-0.5">
+              {t("sound.spdifDirectNote")}
             </div>
           </div>
         </div>
