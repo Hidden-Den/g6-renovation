@@ -82,14 +82,14 @@ export function CommandPalette({ t, open, onClose, actions }: CommandPaletteProp
       {...({ closedby: "any" } as Record<string, string>)}
       className="m-auto w-[min(32rem,calc(100vw-2rem))] rounded-xl bg-panel border border-hairline p-0 text-ink backdrop:bg-black/40 backdrop:backdrop-blur-xs animate-surface-enter"
     >
-      <div className="flex items-center min-h-11 px-3 border-b border-subtle gap-2">
+      <div className="flex items-center min-h-11 px-3 border-b border-subtle gap-2 transition-colors focus-within:border-ink">
         <input
           ref={inputRef}
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder={t("palette.placeholder")}
-          className="w-full min-w-0 text-[0.8125rem] bg-transparent outline-none text-ink placeholder:text-ink-muted"
+          className="palette-input w-full min-w-0 text-[0.8125rem] bg-transparent border-0 outline-none text-ink placeholder:text-ink-muted"
         />
         <kbd className="shrink-0 px-1.5 py-0.5 text-[0.625rem] font-mono rounded border border-hairline text-ink-muted">
           Esc

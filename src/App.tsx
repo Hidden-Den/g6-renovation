@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DEFAULT_BUILTIN_PROFILES, g6Api, normalizeCommandError } from "./api/g6";
+import { DEFAULT_BUILTIN_PROFILES, g6Api, isTauriRuntime, normalizeCommandError } from "./api/g6";
 import type {
   AppStateSnapshot,
   AudioFormatPreset,
@@ -185,6 +185,18 @@ function readInitialRuleModalOpen(): boolean {
   return false;
 }
 
+function readInitialDemoError(): CommandError | null {
+  if (!isTauriRuntime() && typeof window !== "undefined") {
+    if (new URLSearchParams(window.location.search).get("demo_error") === "1") {
+      return {
+        code: "ERR_SPDIF_UNSUPPORTED",
+        message: "S/PDIF Stereo Mix is not supported over MI_04 HID",
+      };
+    }
+  }
+  return null;
+}
+
 export function App() {
   const [locale, setLocaleState] = useState<Locale>(detectInitialLocale);
   const [theme, setThemeState] = useState<ThemeMode>(loadThemeMode);
@@ -197,7 +209,7 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [testingChannels, setTestingChannels] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
-  const [errorToast, setErrorToast] = useState<CommandError | null>(null);
+  const [errorToast, setErrorToast] = useState<CommandError | null>(readInitialDemoError);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [importOpen, setImportOpen] = useState<boolean>(readInitialImportOpen);
   const [importLoading, setImportLoading] = useState(false);

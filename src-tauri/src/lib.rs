@@ -27,8 +27,8 @@ use crate::commands::{
 };
 use crate::g6_hid::G6WorkerHandle;
 use crate::state::AppStateSnapshot;
-use crate::system::{get_autostart_enabled, log_info, SystemEvent, SystemEventPump};
-use crate::tray::setup_tray;
+use crate::system::{get_autostart_enabled, is_system_taskbar_light, log_info, SystemEvent, SystemEventPump};
+use crate::tray::{setup_tray, update_tray_icon_for_theme};
 use crate::win_audio::{read_audio_snapshot, running_exe_names};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -138,7 +138,7 @@ pub fn run() {
             log_info("G6 Renovation started");
             app.manage(Arc::clone(&backend));
 
-            setup_tray(app)?;
+            let applied_taskbar_light = setup_tray(app)?;
 
             // Lightweight background monitor (every 3s) for Windows volume wheel,
             // Creative.SBCommand.exe conflict detection, and RunningProcess auto-profile rules.
@@ -146,31 +146,42 @@ pub fn run() {
             let poll_backend = Arc::clone(&backend);
             std::thread::Builder::new()
                 .name("g6-system-sync".into())
-                .spawn(move || loop {
-                    std::thread::sleep(Duration::from_secs(3));
-                    let prev = poll_backend.snapshot();
-                    let need_proc_eval = poll_backend
-                        .autoprofiles
-                        .lock()
-                        .unwrap()
-                        .rules
-                        .iter()
-                        .any(|r| r.enabled && r.match_mode == AutoMatchMode::RunningProcess)
-                        || poll_backend.auto_engine.lock().unwrap().active_rule_id.is_some();
-                    if need_proc_eval {
-                        let running = running_exe_names();
-                        poll_backend.evaluate_autoprofiles(
-                            &poll_app,
-                            ForegroundUpdate::Unchanged,
-                            &running,
-                        );
-                    }
-                    if !poll_backend.refresh_audio_and_conflicts(false) {
-                        continue;
-                    }
-                    let next = poll_backend.snapshot();
-                    if prev.audio != next.audio || prev.sb_command_running != next.sb_command_running {
-                        poll_backend.emit_state(&poll_app);
+                .spawn(move || {
+                    let mut last_taskbar_light = applied_taskbar_light;
+                    loop {
+                        std::thread::sleep(Duration::from_secs(3));
+                        let current_light = is_system_taskbar_light();
+                        if last_taskbar_light != Some(current_light)
+                            && update_tray_icon_for_theme(&poll_app, current_light)
+                        {
+                            last_taskbar_light = Some(current_light);
+                        }
+                        let prev = poll_backend.snapshot();
+                        let need_proc_eval = poll_backend
+                            .autoprofiles
+                            .lock()
+                            .unwrap()
+                            .rules
+                            .iter()
+                            .any(|r| r.enabled && r.match_mode == AutoMatchMode::RunningProcess)
+                            || poll_backend.auto_engine.lock().unwrap().active_rule_id.is_some();
+                        if need_proc_eval {
+                            let running = running_exe_names();
+                            poll_backend.evaluate_autoprofiles(
+                                &poll_app,
+                                ForegroundUpdate::Unchanged,
+                                &running,
+                            );
+                        }
+                        if !poll_backend.refresh_audio_and_conflicts(false) {
+                            continue;
+                        }
+                        let next = poll_backend.snapshot();
+                        if prev.audio != next.audio
+                            || prev.sb_command_running != next.sb_command_running
+                        {
+                            poll_backend.emit_state(&poll_app);
+                        }
                     }
                 })
                 .ok();

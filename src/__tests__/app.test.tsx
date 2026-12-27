@@ -69,6 +69,9 @@ describe("zoom & theme & i18n foundations", () => {
     // Output screen is active by default
     expect(await screen.findByRole("heading", { level: 1 })).toBeInTheDocument();
 
+    // Approved Acoustic Pulse brand mark renders inside the header
+    expect(screen.getByTestId("app-brand-mark")).toBeInTheDocument();
+
     // Only ONE Direct Mode switch (in the pinned sidebar dock)
     expect(screen.getAllByRole("switch")).toHaveLength(1);
 

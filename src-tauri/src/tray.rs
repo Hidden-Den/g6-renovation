@@ -2,10 +2,17 @@
 
 use crate::commands::BackendState;
 use crate::protocol::OutputTarget;
+use crate::system::is_system_taskbar_light;
 use std::sync::Arc;
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+
+const TRAY_ICON_LIGHT_PNG: &[u8] = include_bytes!("../icons/tray-light.png");
+const TRAY_ICON_DARK_PNG: &[u8] = include_bytes!("../icons/tray-dark.png");
+
+pub const TRAY_ID: &str = "g6-tray";
 
 pub const MENU_OPEN: &str = "tray_open";
 pub const MENU_HP: &str = "tray_hp";
@@ -35,7 +42,26 @@ pub fn show_or_recreate_main_window(app: &AppHandle) {
         .build();
 }
 
-pub fn setup_tray(app: &App) -> tauri::Result<()> {
+pub fn tray_icon_for_theme(is_light: bool) -> tauri::Result<Image<'static>> {
+    let bytes = if is_light {
+        TRAY_ICON_LIGHT_PNG
+    } else {
+        TRAY_ICON_DARK_PNG
+    };
+    Ok(Image::from_bytes(bytes)?.to_owned())
+}
+
+pub fn update_tray_icon_for_theme(app: &AppHandle, is_light: bool) -> bool {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return false;
+    };
+    let Ok(icon) = tray_icon_for_theme(is_light) else {
+        return false;
+    };
+    tray.set_icon(Some(icon)).is_ok()
+}
+
+pub fn setup_tray(app: &App) -> tauri::Result<Option<bool>> {
     let open_item = MenuItem::with_id(app, MENU_OPEN, "Open G6 Renovation", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let hp_item = MenuItem::with_id(app, MENU_HP, "Headphones", true, None::<&str>)?;
@@ -65,7 +91,7 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
         ],
     )?;
 
-    let mut builder = TrayIconBuilder::with_id("g6-tray")
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("G6 Renovation")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -121,10 +147,31 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
+    let mut applied_light = None;
+    let initial_light = is_system_taskbar_light();
+    if let Ok(icon) = tray_icon_for_theme(initial_light) {
+        builder = builder.icon(icon);
+        applied_light = Some(initial_light);
+    } else if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
 
     builder.build(app)?;
-    Ok(())
+    Ok(applied_light)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tray_icons_decode_at_32px() {
+        let light = tray_icon_for_theme(true).expect("light tray icon should decode");
+        assert_eq!(light.width(), 32);
+        assert_eq!(light.height(), 32);
+
+        let dark = tray_icon_for_theme(false).expect("dark tray icon should decode");
+        assert_eq!(dark.width(), 32);
+        assert_eq!(dark.height(), 32);
+    }
 }

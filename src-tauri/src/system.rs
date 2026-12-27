@@ -186,6 +186,10 @@ pub fn open_logs_folder() -> Result<(), String> {
     }
 }
 
+pub fn parse_light_theme_dword(val: u32) -> bool {
+    val != 0
+}
+
 #[derive(Debug, Clone)]
 pub enum SystemEvent {
     ForegroundChanged(Option<String>),
@@ -227,6 +231,9 @@ mod platform {
     use windows_core::{HSTRING, PCWSTR, PWSTR};
 
     const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const PERSONALIZE_KEY_PATH: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    const TASKBAR_LIGHT_VALUE: &str = "SystemUsesLightTheme";
     const WM_APP_REBIND_HOTKEYS: u32 = WM_APP + 1;
     const WM_APP_SHOW_TOAST: u32 = WM_APP + 2;
     const WM_APP_TRAY_CB: u32 = WM_APP + 3;
@@ -253,6 +260,41 @@ mod platform {
         let max_len = dst.len() - 1;
         for (i, ch) in text.encode_utf16().take(max_len).enumerate() {
             dst[i] = ch;
+        }
+    }
+
+    pub fn is_system_taskbar_light() -> bool {
+        unsafe {
+            let subkey = HSTRING::from(PERSONALIZE_KEY_PATH);
+            let name = HSTRING::from(TASKBAR_LIGHT_VALUE);
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let mut data: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let status = RegQueryValueExW(
+                hkey,
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                Some((&mut data as *mut u32).cast::<u8>()),
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(hkey);
+            if status.is_ok() && size >= 4 {
+                parse_light_theme_dword(data)
+            } else {
+                false
+            }
         }
     }
 
@@ -662,6 +704,9 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::*;
+    pub fn is_system_taskbar_light() -> bool {
+        false
+    }
     pub fn get_autostart_enabled() -> bool {
         false
     }
@@ -683,7 +728,9 @@ mod platform {
     }
 }
 
-pub use platform::{get_autostart_enabled, set_autostart_enabled, SystemEventPump};
+pub use platform::{
+    get_autostart_enabled, is_system_taskbar_light, set_autostart_enabled, SystemEventPump,
+};
 
 #[cfg(test)]
 mod tests {
@@ -722,5 +769,12 @@ mod tests {
         assert!(report.contains("autostart_enabled: true"));
         assert!(report.contains("Ctrl+Alt+O"));
         assert!(report.contains("[1] [INFO] boot"));
+    }
+
+    #[test]
+    fn test_parse_light_theme_dword() {
+        assert!(!parse_light_theme_dword(0));
+        assert!(parse_light_theme_dword(1));
+        assert!(parse_light_theme_dword(2));
     }
 }
