@@ -171,6 +171,7 @@ pub fn run() {
                 apply_saved_window_bounds(&window, backend.saved_window_bounds());
                 let _ = window.show();
                 let _ = window.set_focus();
+                backend.capture_window_bounds(&window);
             }
 
             // Lightweight background monitor (every 3s) for Windows volume wheel,

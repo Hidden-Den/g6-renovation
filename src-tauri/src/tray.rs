@@ -109,8 +109,45 @@ pub fn apply_saved_window_bounds(window: &WebviewWindow, saved: Option<WindowBou
 /// Show existing `"main"` window or recreate WebView2 window after `UnloadUi`.
 pub fn show_or_recreate_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        if window.is_minimized().unwrap_or(false) {
+        let is_min = window.is_minimized().unwrap_or(false);
+        if is_min {
             let _ = window.unminimize();
+        }
+        // Validate bounds against currently connected monitors in case a display was
+        // disconnected while the window was hidden in the tray.
+        let monitors: Vec<MonitorRect> = window
+            .available_monitors()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
+                let pos = m.position();
+                let size = m.size();
+                MonitorRect {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                }
+            })
+            .collect();
+        let current_bounds = if window.is_maximized().unwrap_or(false) {
+            app.try_state::<Arc<BackendState>>()
+                .and_then(|b| b.saved_window_bounds())
+        } else {
+            window.outer_position().ok().zip(window.inner_size().ok()).map(|(p, s)| {
+                WindowBounds {
+                    x: p.x,
+                    y: p.y,
+                    width: s.width,
+                    height: s.height,
+                    maximized: false,
+                }
+            })
+        };
+        if let Some(b) = current_bounds {
+            if validate_window_bounds(b, &monitors).is_none() {
+                let _ = window.center();
+            }
         }
         let _ = window.show();
         let _ = window.set_focus();

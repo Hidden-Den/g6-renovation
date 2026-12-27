@@ -48,7 +48,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 pub const EVENT_STATE_CHANGED: &str = "g6-state-changed";
 pub const EVENT_CHANNEL_TEST_STEP: &str = "g6-channel-test-step";
@@ -1374,7 +1374,28 @@ impl BackendState {
         if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
             return;
         }
-        let is_max = window.is_maximized().unwrap_or(false);
+        // On Windows, WM_WINDOWPOSCHANGED dispatches Moved before DefWindowProc processes
+        // WM_SIZE(SIZE_MAXIMIZED), so query Win32 IsZoomed directly to avoid clobbering
+        // normal restore bounds with maximized coordinates.
+        let is_max = {
+            #[cfg(windows)]
+            {
+                window
+                    .hwnd()
+                    .ok()
+                    .map(|h| unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::IsZoomed(
+                            windows::Win32::Foundation::HWND(h.0),
+                        )
+                        .as_bool()
+                    })
+                    .unwrap_or_else(|| window.is_maximized().unwrap_or(false))
+            }
+            #[cfg(not(windows))]
+            {
+                window.is_maximized().unwrap_or(false)
+            }
+        };
         let mut guard = self.window_bounds.lock().unwrap();
         let next = if is_max {
             if let Some(prev) = *guard {
@@ -1408,17 +1429,27 @@ impl BackendState {
                     }
                 }
             } else {
-                let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+                // No prior normal bounds captured yet — center default size on current monitor
+                // instead of saving maximized dimensions as the unmaximized restore rect.
+                let (x, y, width, height) = if let Ok(Some(cur_mon)) = window.current_monitor() {
+                    let mpos = cur_mon.position();
+                    let msize = cur_mon.size();
+                    let w = 1120u32.min(msize.width).max(600);
+                    let h = 740u32.min(msize.height).max(400);
+                    (
+                        mpos.x + (msize.width.saturating_sub(w) / 2) as i32,
+                        mpos.y + (msize.height.saturating_sub(h) / 2) as i32,
+                        w,
+                        h,
+                    )
+                } else {
                     return;
                 };
-                if size.width < 600 || size.height < 400 || pos.x <= -10000 || pos.y <= -10000 {
-                    return;
-                }
                 WindowBounds {
-                    x: pos.x,
-                    y: pos.y,
-                    width: size.width,
-                    height: size.height,
+                    x,
+                    y,
+                    width,
+                    height,
                     maximized: true,
                 }
             }
@@ -1444,13 +1475,15 @@ impl BackendState {
     }
 
     pub fn flush_window_bounds(&self) {
+        // Acquire snapshot BEFORE window_bounds so dirty-check, read, and save are atomic
+        // with reset_all_to_defaults (same lock order everywhere).
+        let mut snap_guard = self.snapshot.lock().unwrap();
         if !self.bounds_dirty.swap(false, Ordering::AcqRel) {
             return;
         }
         let bounds = *self.window_bounds.lock().unwrap();
-        let mut guard = self.snapshot.lock().unwrap();
-        guard.output_memory.window_bounds = bounds;
-        let _ = guard.output_memory.save(&self.state_path);
+        snap_guard.output_memory.window_bounds = bounds;
+        let _ = snap_guard.output_memory.save(&self.state_path);
     }
 
     pub fn set_direct_mode_inner(
@@ -3718,6 +3751,8 @@ pub async fn reset_all_to_defaults(
                 .output_memory
                 .software_dsp
                 .sync_active_peq_mirror(next_output);
+            *st.window_bounds.lock().unwrap() = None;
+            st.bounds_dirty.store(false, Ordering::Release);
             let _ = guard.output_memory.save(&st.state_path);
 
             guard.autoprofiles = auto_cfg.clone();
@@ -3729,8 +3764,12 @@ pub async fn reset_all_to_defaults(
                 guard.hid.spdif_mode == SpdifOutMode::Direct,
             )
         };
-        *st.window_bounds.lock().unwrap() = None;
-        st.bounds_dirty.store(false, Ordering::Release);
+
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unmaximize();
+            let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(1120.0, 740.0)));
+            let _ = window.center();
+        }
 
         if let Some(pump) = st.system_pump.lock().unwrap().clone() {
             let errors = pump.rebind_hotkeys(default_auto.hotkeys);

@@ -346,15 +346,25 @@ export function App() {
   useEffect(() => {
     applyZoomValue(zoom, false);
     if (!isTauriRuntime()) return;
-    try {
-      const availW = Math.max(1020, (window.screen?.availWidth ?? 1920) - 32);
-      const availH = Math.max(660, (window.screen?.availHeight ?? 1080) - 48);
-      const minW = Math.min(availW, Math.round(1020 * Math.max(1, zoom)));
-      const minH = Math.min(availH, Math.round(660 * Math.max(1, zoom)));
-      void getCurrentWindow().setMinSize(new LogicalSize(minW, minH));
-    } catch {
-      // ignore in non-Tauri or unsupported environments
-    }
+    let cancelled = false;
+    const syncMinSize = async () => {
+      try {
+        const win = getCurrentWindow();
+        if (await win.isMaximized()) return;
+        if (cancelled) return;
+        const availW = Math.max(1020, (window.screen?.availWidth ?? 1920) - 32);
+        const availH = Math.max(660, (window.screen?.availHeight ?? 1080) - 48);
+        const minW = Math.min(availW, Math.round(1020 * Math.max(1, zoom)));
+        const minH = Math.min(availH, Math.round(660 * Math.max(1, zoom)));
+        await win.setMinSize(new LogicalSize(minW, minH));
+      } catch {
+        // ignore in non-Tauri or unsupported environments
+      }
+    };
+    void syncMinSize();
+    return () => {
+      cancelled = true;
+    };
   }, [zoom]);
 
   // Global keyboard shortcuts: zoom (Ctrl +/-/0) & Ctrl+K command palette

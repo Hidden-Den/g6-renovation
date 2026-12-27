@@ -150,15 +150,20 @@ impl PersistedState {
         let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(&raw) else {
             return Self::default();
         };
-        let has_close_behavior = raw_value
+        let (has_close_behavior, has_destroy_on_close) = raw_value
             .as_object()
-            .map(|obj| obj.contains_key("closeBehavior"))
-            .unwrap_or(false);
+            .map(|obj| {
+                (
+                    obj.contains_key("closeBehavior"),
+                    obj.contains_key("destroyOnClose"),
+                )
+            })
+            .unwrap_or((false, false));
         let mut parsed: Self = match serde_json::from_value(raw_value) {
             Ok(p) => p,
             Err(_) => return Self::default(),
         };
-        if !has_close_behavior {
+        if !has_close_behavior && has_destroy_on_close {
             parsed.close_behavior = if parsed.destroy_on_close {
                 CloseBehavior::HideToTray
             } else {
@@ -303,6 +308,13 @@ mod tests {
         let legacy_quit = PersistedState::load_or_default(&path);
         assert_eq!(legacy_quit.close_behavior, CloseBehavior::Quit);
         assert!(!legacy_quit.destroy_on_close);
+
+        // Legacy state.json without closeBehavior AND without destroyOnClose -> HideToTray default
+        let legacy_missing_both = r#"{"headphones":{"volume":22,"muted":false},"speakers":{"volume":41,"muted":false},"balance":0,"notificationsEnabled":true}"#;
+        fs::write(&path, legacy_missing_both).unwrap();
+        let legacy_both = PersistedState::load_or_default(&path);
+        assert_eq!(legacy_both.close_behavior, CloseBehavior::HideToTray);
+        assert!(!legacy_both.destroy_on_close);
 
         // Round-trip save/load of Optical, all CloseBehavior variants, and WindowBounds
         let mut opt_prefs = legacy_loaded;
