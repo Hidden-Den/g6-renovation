@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_BUILTIN_PROFILES, g6Api, isTauriRuntime, normalizeCommandError } from "./api/g6";
 import type {
   AppStateSnapshot,
-  AudioFormatPreset,
   AutoProfileRule,
   ChannelLayout,
   CommandError,
@@ -139,6 +138,8 @@ const INITIAL_STATE: AppStateSnapshot = {
     sampleRate: 48000,
     bitsPerSample: 24,
     channels: 2,
+    supportedFormats: [],
+    supportedChannelLayouts: ["stereo", "surround51", "surround71"],
     inputs: [
       { kind: "external_mic", status: "unavailable", endpointName: null, volume: 0, muted: false },
       { kind: "line_in", status: "unavailable", endpointName: null, volume: 0, muted: false },
@@ -208,6 +209,7 @@ export function App() {
   );
   const [busy, setBusy] = useState(false);
   const [testingChannels, setTestingChannels] = useState(false);
+  const [testingChannel, setTestingChannel] = useState<string | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [errorToast, setErrorToast] = useState<CommandError | null>(readInitialDemoError);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -333,9 +335,19 @@ export function App() {
       if (active) unlisten = fn;
       else fn();
     });
+    let unlistenStep: (() => void) | undefined;
+    void g6Api
+      .subscribeChannelTestStep((ch) => {
+        if (active) setTestingChannel(ch);
+      })
+      .then((fn) => {
+        if (active) unlistenStep = fn;
+        else fn();
+      });
     return () => {
       active = false;
       unlisten?.();
+      unlistenStep?.();
     };
   }, []);
 
@@ -387,7 +399,8 @@ export function App() {
   );
 
   const handleSetAudioFormat = useCallback(
-    (format: AudioFormatPreset) => void runAction(() => g6Api.setAudioFormat(format)),
+    (sampleRate: number, bitsPerSample: number) =>
+      void runAction(() => g6Api.setAudioFormat(sampleRate, bitsPerSample)),
     [runAction]
   );
 
@@ -403,10 +416,14 @@ export function App() {
 
   const handlePlayChannelTest = useCallback(() => {
     setTestingChannels(true);
+    setTestingChannel(null);
     void g6Api
       .playChannelTest()
       .catch((err) => setErrorToast(normalizeCommandError(err)))
-      .finally(() => setTestingChannels(false));
+      .finally(() => {
+        setTestingChannels(false);
+        setTestingChannel(null);
+      });
   }, []);
 
   const handleSetDestroyOnClose = useCallback(
@@ -848,6 +865,7 @@ export function App() {
                   state={state}
                   busy={busy}
                   testingChannels={testingChannels}
+                  testingChannel={testingChannel}
                   onSetDacFilter={handleSetDacFilter}
                   onSetAudioFormat={handleSetAudioFormat}
                   onSetChannelLayout={handleSetChannelLayout}

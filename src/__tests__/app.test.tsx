@@ -85,6 +85,11 @@ describe("zoom & theme & i18n foundations", () => {
     const stereoMixBtn = screen.getByRole("button", { name: "Stereo Mix" });
     expect(stereoMixBtn).toBeDisabled();
 
+    // Dynamic Audio Format select shows DSP-compatible rates (<= 96 kHz)
+    const fmtSelect = screen.getByRole("combobox", { name: /Формат звука|Audio Format/ });
+    expect(within(fmtSelect).queryByText(/384 kHz/)).not.toBeInTheDocument();
+    expect(within(fmtSelect).getByText("32-bit · 96 kHz")).toBeInTheDocument();
+
     // Switching to Settings reveals theme & language controls
     fireEvent.click(screen.getByRole("button", { name: /Настройки|Settings/ }));
     expect(screen.getByRole("button", { name: "English" })).toBeInTheDocument();
@@ -459,6 +464,7 @@ describe("QA UI/UX polish regressions", () => {
         state={snap}
         busy={false}
         testingChannels={false}
+        testingChannel={null}
         onSetDacFilter={() => {}}
         onSetAudioFormat={() => {}}
         onSetChannelLayout={() => {}}
@@ -552,5 +558,71 @@ describe("QA UI/UX polish regressions", () => {
     fireEvent.keyDown(window, { code: "KeyK", key: "k", ctrlKey: true });
     expect(onSetHotkeys).not.toHaveBeenCalled();
     expect(screen.getByText(en["auto.hotkeyErrorReserved"])).toBeInTheDocument();
+  });
+
+  it("enforces G6 Direct Mode vs DSP Mode format and layout rules in MockG6Backend", async () => {
+    const mock = new MockG6Backend();
+    // Default DSP mode: 5.1/7.1 available, capped at 96 kHz
+    const dsp = await mock.getState();
+    expect(dsp.hid.directMode).toBe(false);
+    expect(dsp.audio.supportedChannelLayouts).toEqual(["stereo", "surround51", "surround71"]);
+    expect(dsp.audio.supportedFormats.every((f) => f.sampleRate <= 96000)).toBe(true);
+
+    // Reject 384 kHz while in DSP mode
+    await expect(mock.setAudioFormat(384000, 32)).rejects.toMatchObject({
+      code: "ERR_AUDIO_FORMAT",
+    });
+
+    // Switch to 5.1 while in DSP mode
+    const s51 = await mock.setChannelLayout("surround51");
+    expect(s51.audio.channelLayout).toBe("surround51");
+    expect(s51.audio.channels).toBe(6);
+
+    // Direct Mode ON auto-switches back to Stereo and unlocks 384 kHz
+    const direct = await mock.setDirectMode(true);
+    expect(direct.audio.channelLayout).toBe("stereo");
+    expect(direct.audio.supportedChannelLayouts).toEqual(["stereo"]);
+    expect(direct.audio.supportedFormats.some((f) => f.sampleRate === 384000)).toBe(true);
+
+    // Reject 5.1 in Direct Mode
+    await expect(mock.setChannelLayout("surround51")).rejects.toMatchObject({
+      code: "ERR_AUDIO_FORMAT",
+    });
+
+    // Choose 32-bit 384 kHz in Direct Mode, then leave Direct Mode -> steps down to 32-bit 96 kHz
+    await mock.setAudioFormat(384000, 32);
+    const backToDsp = await mock.setDirectMode(false);
+    expect(backToDsp.audio.sampleRate).toBe(96000);
+    expect(backToDsp.audio.bitsPerSample).toBe(32);
+
+    // Channel test refuses to run while muted
+    await mock.setMute(true);
+    await expect(mock.playChannelTest()).rejects.toMatchObject({ code: "ERR_AUDIO_MUTED" });
+  });
+
+  it("disables 5.1/7.1 in Direct Mode and disables Test button when muted in OutputView", async () => {
+    const { OutputView } = await import("../views/OutputView");
+    const mock = new MockG6Backend();
+    const snap = await mock.setDirectMode(true);
+    snap.audio.muted = true;
+    render(
+      <OutputView
+        t={(k) => en[k]}
+        state={snap}
+        busy={false}
+        testingChannels={false}
+        testingChannel={null}
+        onSetDacFilter={() => {}}
+        onSetAudioFormat={() => {}}
+        onSetChannelLayout={() => {}}
+        onPlayChannelTest={() => {}}
+        onSetSpdifMode={() => {}}
+      />
+    );
+    expect(screen.getByRole("button", { name: "5.1" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "7.1" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: en["output.test"] })).toBeDisabled();
+    const fmtSelect = screen.getByRole("combobox", { name: en["output.audioFormat"] });
+    expect(within(fmtSelect).getByText("32-bit · 384 kHz")).toBeInTheDocument();
   });
 });

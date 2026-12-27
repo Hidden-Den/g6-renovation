@@ -1,6 +1,6 @@
 import type {
   AppStateSnapshot,
-  AudioFormatPreset,
+  AudioFormatOption,
   ChannelLayout,
   DacFilter,
   SpdifOutMode,
@@ -12,8 +12,9 @@ interface OutputViewProps {
   state: AppStateSnapshot;
   busy: boolean;
   testingChannels: boolean;
+  testingChannel: string | null;
   onSetDacFilter: (filter: DacFilter) => void;
-  onSetAudioFormat: (format: AudioFormatPreset) => void;
+  onSetAudioFormat: (sampleRate: number, bitsPerSample: number) => void;
   onSetChannelLayout: (layout: ChannelLayout) => void;
   onPlayChannelTest: () => void;
   onSetSpdifMode: (mode: SpdifOutMode) => void;
@@ -27,23 +28,33 @@ const DAC_FILTERS: { id: DacFilter; labelKey: I18nKey }[] = [
   { id: "slow_linear", labelKey: "output.filter.slow_linear" },
 ];
 
-const AUDIO_FORMATS: { id: AudioFormatPreset; labelKey: I18nKey }[] = [
-  { id: "pcm32_384", labelKey: "output.format.pcm32_384" },
-  { id: "pcm24_96", labelKey: "output.format.pcm24_96" },
-  { id: "pcm24_48", labelKey: "output.format.pcm24_48" },
-];
-
 const CHANNEL_LAYOUTS: { id: ChannelLayout; labelKey: I18nKey }[] = [
   { id: "stereo", labelKey: "output.channel.stereo" },
   { id: "surround51", labelKey: "output.channel.surround51" },
   { id: "surround71", labelKey: "output.channel.surround71" },
 ];
 
+function formatKey(opt: AudioFormatOption): string {
+  return `${opt.bitsPerSample}:${opt.sampleRate}`;
+}
+
+function formatRateLabel(hz: number): string {
+  const khz = hz / 1000;
+  return Number.isInteger(khz) ? `${khz} kHz` : `${khz.toFixed(1)} kHz`;
+}
+
+function formatOptionLabel(opt: AudioFormatOption): string {
+  return `${opt.bitsPerSample}-bit · ${formatRateLabel(opt.sampleRate)}`;
+}
+
+const VALID_TEST_CHANNELS = new Set(["fl", "fr", "fc", "lfe", "bl", "br", "sl", "sr"]);
+
 export function OutputView({
   t,
   state,
   busy,
   testingChannels,
+  testingChannel,
   onSetDacFilter,
   onSetAudioFormat,
   onSetChannelLayout,
@@ -56,6 +67,27 @@ export function OutputView({
   const spdifDirectDisabled = hidUnavailable || hid.output !== "speakers";
   const spdifDirectActive = hid.output === "speakers" && hid.spdifMode === "direct";
   const spdifPendingForSpeakers = hid.output !== "speakers" && hid.spdifMode === "direct";
+
+  const currentFormat: AudioFormatOption = {
+    sampleRate: audio.sampleRate,
+    bitsPerSample: audio.bitsPerSample,
+  };
+  const currentKey = formatKey(currentFormat);
+  const formatOptions = audio.supportedFormats.some((f) => formatKey(f) === currentKey)
+    ? audio.supportedFormats
+    : [currentFormat, ...audio.supportedFormats];
+  const allowedLayouts =
+    audio.supportedChannelLayouts.length > 0
+      ? audio.supportedChannelLayouts
+      : hid.directMode
+        ? (["stereo"] as ChannelLayout[])
+        : (["stereo", "surround51", "surround71"] as ChannelLayout[]);
+  const testButtonLabel =
+    testingChannels && testingChannel && VALID_TEST_CHANNELS.has(testingChannel)
+      ? `${t("output.testing")} · ${t(`output.ch.${testingChannel}` as I18nKey)}`
+      : testingChannels
+        ? t("output.testing")
+        : t("output.test");
 
   return (
     <section aria-labelledby="output-heading" className="flex flex-col gap-4">
@@ -104,39 +136,37 @@ export function OutputView({
           </div>
         </div>
 
-        {/* 2. Audio Format — Windows Core Audio shared mode */}
+        {/* 2. Audio Format — dynamic driver-supported formats for active mode & layout */}
         <div className="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-subtle">
           <div className="min-w-0">
             <div className="text-[0.8125rem] font-medium text-ink">{t("output.audioFormat")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
-              {t("output.audioFormatDesc")}
+              {hid.directMode ? t("output.audioFormatDescDirect") : t("output.audioFormatDescDsp")}
             </div>
           </div>
-          <div
-            role="group"
+          <select
             aria-label={t("output.audioFormat")}
-            className="inline-flex flex-wrap p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
+            disabled={audioUnavailable || formatOptions.length === 0}
+            value={currentKey}
+            onChange={(e) => {
+              const [bitsStr, rateStr] = e.target.value.split(":");
+              const bitsPerSample = Number(bitsStr);
+              const sampleRate = Number(rateStr);
+              if (Number.isFinite(bitsPerSample) && Number.isFinite(sampleRate)) {
+                onSetAudioFormat(sampleRate, bitsPerSample);
+              }
+            }}
+            className="min-h-8 px-2.5 rounded-md border border-control bg-panel text-[0.75rem] font-medium tabular-nums text-ink cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
           >
-            {AUDIO_FORMATS.map((fmt) => {
-              const active = audio.format === fmt.id;
+            {formatOptions.map((opt) => {
+              const key = formatKey(opt);
               return (
-                <button
-                  key={fmt.id}
-                  type="button"
-                  disabled={audioUnavailable}
-                  aria-pressed={active}
-                  onClick={() => onSetAudioFormat(fmt.id)}
-                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium tabular-nums whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
-                    active
-                      ? "bg-ink text-panel"
-                      : "bg-transparent text-ink-muted hover:text-ink"
-                  }`}
-                >
-                  {t(fmt.labelKey)}
-                </button>
+                <option key={key} value={key}>
+                  {formatOptionLabel(opt)}
+                </option>
               );
             })}
-          </div>
+          </select>
         </div>
 
         {/* 3. Channels + Test Tone */}
@@ -144,7 +174,7 @@ export function OutputView({
           <div className="min-w-0">
             <div className="text-[0.8125rem] font-medium text-ink">{t("output.channels")}</div>
             <div className="text-[0.6875rem] text-ink-muted mt-0.5">
-              {t("output.channelsDesc")}
+              {hid.directMode ? t("output.channelsDirectOnly") : t("output.channelsDesc")}
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -155,14 +185,17 @@ export function OutputView({
             >
               {CHANNEL_LAYOUTS.map((layout) => {
                 const active = audio.channelLayout === layout.id;
+                const supported = allowedLayouts.includes(layout.id);
                 return (
                   <button
                     key={layout.id}
                     type="button"
-                    disabled={audioUnavailable}
+                    disabled={audioUnavailable || !supported}
+                    aria-disabled={!supported ? "true" : undefined}
+                    title={!supported && hid.directMode ? t("output.channelsDirectOnly") : undefined}
                     aria-pressed={active}
                     onClick={() => onSetChannelLayout(layout.id)}
-                    className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium tabular-nums whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
+                    className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium tabular-nums whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed pressable ${
                       active
                         ? "bg-ink text-panel"
                         : "bg-transparent text-ink-muted hover:text-ink"
@@ -176,11 +209,11 @@ export function OutputView({
 
             <button
               type="button"
-              disabled={audioUnavailable || testingChannels}
+              disabled={audioUnavailable || testingChannels || audio.muted}
               onClick={onPlayChannelTest}
-              className="min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium whitespace-nowrap hover:bg-selection cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable"
+              className="min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium whitespace-nowrap tabular-nums hover:bg-selection cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable"
             >
-              {testingChannels ? t("output.testing") : t("output.test")}
+              {testButtonLabel}
             </button>
           </div>
         </div>

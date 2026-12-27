@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AppStateSnapshot,
+  AudioFormatOption,
   AudioFormatPreset,
   AutoProfileRule,
   ChannelLayout,
@@ -22,6 +23,68 @@ import type {
 } from "./types";
 
 export const EVENT_STATE_CHANGED = "g6-state-changed";
+export const EVENT_CHANNEL_TEST_STEP = "g6-channel-test-step";
+
+const DSP_MAX_SAMPLE_RATE = 96000;
+const MOCK_STEREO_RATES = [384000, 192000, 96000, 88200, 48000, 44100];
+const MOCK_SURROUND_RATES = [96000, 88200, 48000, 44100];
+const MOCK_BITS = [32, 24, 16];
+const CHANNEL_STEP_LABELS = ["fl", "fr", "fc", "lfe", "bl", "br", "sl", "sr"];
+
+function buildFormatOptions(rates: number[]): AudioFormatOption[] {
+  const out: AudioFormatOption[] = [];
+  for (const bitsPerSample of MOCK_BITS) {
+    for (const sampleRate of rates) {
+      out.push({ sampleRate, bitsPerSample });
+    }
+  }
+  return out;
+}
+
+function mockCapabilitiesForMode(
+  layout: ChannelLayout,
+  directMode: boolean
+): { layouts: ChannelLayout[]; formats: AudioFormatOption[] } {
+  if (directMode) {
+    return {
+      layouts: ["stereo"],
+      formats: buildFormatOptions(MOCK_STEREO_RATES),
+    };
+  }
+  const rates = layout === "stereo" ? MOCK_SURROUND_RATES : MOCK_SURROUND_RATES;
+  return {
+    layouts: ["stereo", "surround51", "surround71"],
+    formats: buildFormatOptions(rates).filter((f) => f.sampleRate <= DSP_MAX_SAMPLE_RATE),
+  };
+}
+
+function mockPickCompatible(
+  formats: AudioFormatOption[],
+  preferredBits: number,
+  preferredRate: number
+): AudioFormatOption {
+  const exact = formats.find(
+    (f) => f.bitsPerSample === preferredBits && f.sampleRate === preferredRate
+  );
+  if (exact) return exact;
+  const sameBits = formats.filter((f) => f.bitsPerSample === preferredBits);
+  if (sameBits.length > 0) {
+    const le = sameBits
+      .filter((f) => f.sampleRate <= preferredRate)
+      .sort((a, b) => b.sampleRate - a.sampleRate)[0];
+    return le ?? sameBits.sort((a, b) => b.sampleRate - a.sampleRate)[0];
+  }
+  const anyLe = formats
+    .filter((f) => f.sampleRate <= preferredRate)
+    .sort((a, b) => b.sampleRate - a.sampleRate || b.bitsPerSample - a.bitsPerSample)[0];
+  return anyLe ?? formats[0];
+}
+
+function formatPresetFromRaw(sampleRate: number, bitsPerSample: number): AudioFormatPreset {
+  if (sampleRate === 384000 && bitsPerSample === 32) return "pcm32_384";
+  if (sampleRate === 96000 && bitsPerSample === 24) return "pcm24_96";
+  return "pcm24_48";
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -249,6 +312,7 @@ function resolveImportName(existing: string[], desired: string): string {
 export class MockG6Backend {
   private state: AppStateSnapshot;
   private listeners = new Set<(snap: AppStateSnapshot) => void>();
+  private channelTestListeners = new Set<(ch: string | null) => void>();
 
   constructor(initial?: Partial<AppStateSnapshot>) {
     const params =
@@ -300,11 +364,13 @@ export class MockG6Backend {
         volume: 68,
         muted: false,
         balance: 0,
-        format: "pcm32_384",
+        format: directMode ? "pcm32_384" : "pcm24_96",
         channelLayout: "stereo",
-        sampleRate: 384000,
-        bitsPerSample: 32,
+        sampleRate: directMode ? 384000 : 96000,
+        bitsPerSample: directMode ? 32 : 24,
         channels: 2,
+        supportedFormats: mockCapabilitiesForMode("stereo", directMode).formats,
+        supportedChannelLayouts: mockCapabilitiesForMode("stereo", directMode).layouts,
         inputs: [
           {
             kind: "external_mic",
@@ -407,6 +473,15 @@ export class MockG6Backend {
     return () => this.listeners.delete(fn);
   }
 
+  subscribeChannelTestStep(fn: (ch: string | null) => void): () => void {
+    this.channelTestListeners.add(fn);
+    return () => this.channelTestListeners.delete(fn);
+  }
+
+  private emitChannelTestStep(ch: string | null): void {
+    this.channelTestListeners.forEach((fn) => fn(ch));
+  }
+
   getStateSync(): AppStateSnapshot {
     return structuredClone(this.state);
   }
@@ -439,6 +514,21 @@ export class MockG6Backend {
     this.emit();
     await new Promise((r) => setTimeout(r, 120));
     this.state.hid.directMode = enabled;
+    const nextLayout: ChannelLayout = enabled ? "stereo" : this.state.audio.channelLayout;
+    const caps = mockCapabilitiesForMode(nextLayout, enabled);
+    this.state.audio.channelLayout = nextLayout;
+    this.state.audio.channels = nextLayout === "surround71" ? 8 : nextLayout === "surround51" ? 6 : 2;
+    this.state.audio.supportedChannelLayouts = caps.layouts;
+    this.state.audio.supportedFormats = caps.formats;
+    const maxPref = !enabled && this.state.audio.sampleRate > DSP_MAX_SAMPLE_RATE
+      ? DSP_MAX_SAMPLE_RATE
+      : this.state.audio.sampleRate;
+    const chosen = mockPickCompatible(caps.formats, this.state.audio.bitsPerSample, maxPref);
+    if (chosen) {
+      this.state.audio.sampleRate = chosen.sampleRate;
+      this.state.audio.bitsPerSample = chosen.bitsPerSample;
+      this.state.audio.format = formatPresetFromRaw(chosen.sampleRate, chosen.bitsPerSample);
+    }
     this.state.hid.connection = "connected";
     return this.emit();
   }
@@ -476,29 +566,63 @@ export class MockG6Backend {
     return this.emit();
   }
 
-  async setAudioFormat(format: AudioFormatPreset): Promise<AppStateSnapshot> {
-    this.state.audio.format = format;
-    if (format === "pcm32_384") {
-      this.state.audio.sampleRate = 384000;
-      this.state.audio.bitsPerSample = 32;
-    } else if (format === "pcm24_96") {
-      this.state.audio.sampleRate = 96000;
-      this.state.audio.bitsPerSample = 24;
-    } else {
-      this.state.audio.sampleRate = 48000;
-      this.state.audio.bitsPerSample = 24;
+  async setAudioFormat(sampleRate: number, bitsPerSample: number): Promise<AppStateSnapshot> {
+    const allowed = this.state.audio.supportedFormats.some(
+      (f) => f.sampleRate === sampleRate && f.bitsPerSample === bitsPerSample
+    );
+    if (!allowed) {
+      throw {
+        code: "ERR_AUDIO_FORMAT",
+        message: "Selected audio format is not supported by the device",
+      } satisfies CommandError;
     }
+    this.state.audio.sampleRate = sampleRate;
+    this.state.audio.bitsPerSample = bitsPerSample;
+    this.state.audio.format = formatPresetFromRaw(sampleRate, bitsPerSample);
     return this.emit();
   }
 
   async setChannelLayout(layout: ChannelLayout): Promise<AppStateSnapshot> {
+    if (this.state.hid.directMode && layout !== "stereo") {
+      throw {
+        code: "ERR_AUDIO_FORMAT",
+        message: "Selected audio format is not supported by the device",
+      } satisfies CommandError;
+    }
+    const caps = mockCapabilitiesForMode(layout, this.state.hid.directMode);
+    const chosen = mockPickCompatible(
+      caps.formats,
+      this.state.audio.bitsPerSample,
+      this.state.audio.sampleRate
+    );
     this.state.audio.channelLayout = layout;
     this.state.audio.channels = layout === "surround71" ? 8 : layout === "surround51" ? 6 : 2;
+    this.state.audio.supportedChannelLayouts = caps.layouts;
+    this.state.audio.supportedFormats = caps.formats;
+    if (chosen) {
+      this.state.audio.sampleRate = chosen.sampleRate;
+      this.state.audio.bitsPerSample = chosen.bitsPerSample;
+      this.state.audio.format = formatPresetFromRaw(chosen.sampleRate, chosen.bitsPerSample);
+    }
     return this.emit();
   }
 
   async playChannelTest(): Promise<void> {
-    await new Promise((r) => setTimeout(r, 250));
+    if (this.state.audio.muted) {
+      throw {
+        code: "ERR_AUDIO_MUTED",
+        message: "Audio output is muted",
+      } satisfies CommandError;
+    }
+    try {
+      const chCount = this.state.audio.channels;
+      for (let i = 0; i < chCount; i += 1) {
+        this.emitChannelTestStep(CHANNEL_STEP_LABELS[i] ?? null);
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    } finally {
+      this.emitChannelTestStep(null);
+    }
   }
 
   async setDestroyOnClose(enabled: boolean): Promise<AppStateSnapshot> {
@@ -863,10 +987,10 @@ export const g6Api = {
   async setSpdifMode(mode: SpdifOutMode): Promise<AppStateSnapshot> {
     return isTauriRuntime() ? invoke("set_spdif_mode", { mode }) : mockBackend.setSpdifMode(mode);
   },
-  async setAudioFormat(format: AudioFormatPreset): Promise<AppStateSnapshot> {
+  async setAudioFormat(sampleRate: number, bitsPerSample: number): Promise<AppStateSnapshot> {
     return isTauriRuntime()
-      ? invoke("set_audio_format", { format })
-      : mockBackend.setAudioFormat(format);
+      ? invoke("set_audio_format", { sampleRate, bitsPerSample })
+      : mockBackend.setAudioFormat(sampleRate, bitsPerSample);
   },
   async setChannelLayout(layout: ChannelLayout): Promise<AppStateSnapshot> {
     return isTauriRuntime()
@@ -1051,5 +1175,16 @@ export const g6Api = {
       return unlisten;
     }
     return mockBackend.subscribe(onChange);
+  },
+  async subscribeChannelTestStep(
+    onStep: (channel: string | null) => void
+  ): Promise<() => void> {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<string | null>(EVENT_CHANNEL_TEST_STEP, (event) => {
+        onStep(event.payload ?? null);
+      });
+      return unlisten;
+    }
+    return mockBackend.subscribeChannelTestStep(onStep);
   },
 };

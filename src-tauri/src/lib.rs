@@ -29,7 +29,7 @@ use crate::g6_hid::G6WorkerHandle;
 use crate::state::AppStateSnapshot;
 use crate::system::{get_autostart_enabled, is_system_taskbar_light, log_info, SystemEvent, SystemEventPump};
 use crate::tray::{setup_tray, update_tray_icon_for_theme};
-use crate::win_audio::{read_audio_snapshot, running_exe_names};
+use crate::win_audio::{read_audio_snapshot_for_mode, running_exe_names};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
@@ -44,7 +44,7 @@ pub fn run() {
             let (autoprofiles_path, autoprofiles_cfg) = initial_autoprofiles_config();
             let running_init = running_exe_names();
             let snapshot = Arc::new(Mutex::new(AppStateSnapshot {
-                audio: read_audio_snapshot().unwrap_or_default(),
+                audio: read_audio_snapshot_for_mode(false).unwrap_or_default(),
                 output_memory: persisted,
                 sb_command_running: running_init.contains("creative.sbcommand.exe"),
                 profiles: profile_store.profiles.clone(),
