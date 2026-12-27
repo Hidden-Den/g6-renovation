@@ -112,6 +112,10 @@ export function AutoProfilesView({
         return;
       }
       if (!parsed.value) return;
+      if (parsed.value.toLowerCase() === "ctrl+k") {
+        setHotkeyError(t("auto.hotkeyErrorReserved"));
+        return;
+      }
 
       const others = (Object.entries(autoprofiles.hotkeys) as [HotkeyField, string][])
         .filter(([k]) => k !== recording)
@@ -231,7 +235,9 @@ export function AutoProfilesView({
                       <span className="text-[0.8125rem] font-medium text-ink font-mono truncate">
                         {rule.exeName}
                       </span>
-                      {rule.name && rule.name.toLowerCase() !== rule.exeName.replace(/\.exe$/i, "") && (
+                      {rule.name &&
+                        rule.name.toLowerCase() !==
+                          rule.exeName.replace(/\.exe$/i, "").toLowerCase() && (
                         <span className="text-[0.75rem] text-ink-muted truncate">{rule.name}</span>
                       )}
                     </div>

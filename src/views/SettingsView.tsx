@@ -178,7 +178,7 @@ export function SettingsView({
               type="button"
               disabled={zoom <= ZOOM_MIN}
               onClick={onZoomOut}
-              aria-label="Zoom out"
+              aria-label={t("settings.zoomOut")}
               className="w-7 h-7 rounded-md border border-hairline bg-panel text-ink text-[0.875rem] font-medium hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
             >
               −
@@ -190,7 +190,7 @@ export function SettingsView({
               type="button"
               disabled={zoom >= ZOOM_MAX}
               onClick={onZoomIn}
-              aria-label="Zoom in"
+              aria-label={t("settings.zoomIn")}
               className="w-7 h-7 rounded-md border border-hairline bg-panel text-ink text-[0.875rem] font-medium hover:bg-selection cursor-pointer disabled:opacity-45 pressable"
             >
               +

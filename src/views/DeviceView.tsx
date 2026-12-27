@@ -81,6 +81,8 @@ export function DeviceView({
       const normalized = `#${clean.toUpperCase()}`;
       setHexDraft(normalized);
       onSetLightingColor(normalized);
+    } else {
+      setHexDraft(currentHex);
     }
   };
 
@@ -166,18 +168,17 @@ export function DeviceView({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <div
                 role="group"
-                aria-label={t("device.lighting")}
+                aria-label={t("device.lightingMode")}
                 className="inline-flex p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
               >
                 <button
                   type="button"
-                  disabled={hidUnavailable}
+                  disabled={hidUnavailable || !hid.lighting.enabled}
                   aria-pressed={hid.lighting.enabled}
-                  onClick={() => onSetLightingEnabled(true)}
-                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 pressable ${
+                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed pressable ${
                     hid.lighting.enabled
-                      ? "bg-ink text-panel"
-                      : "bg-transparent text-ink-muted hover:text-ink"
+                      ? "bg-ink text-panel cursor-default"
+                      : "bg-transparent text-ink-muted"
                   }`}
                 >
                   {t("device.lighting.static")}
@@ -264,7 +265,7 @@ export function DeviceView({
                 type="text"
                 value={hexDraft}
                 disabled={hidUnavailable}
-                aria-label="RGB Hex"
+                aria-label={t("device.lightingHex")}
                 maxLength={7}
                 onChange={(e) => setHexDraft(e.target.value.toUpperCase())}
                 onBlur={() => commitHex(hexDraft)}

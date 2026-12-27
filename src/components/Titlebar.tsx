@@ -7,11 +7,18 @@ import { AppBrandMark } from "./AppBrandMark";
 interface TitlebarProps {
   t: (key: I18nKey) => string;
   zoomPct: number;
+  showZoomControl?: boolean;
   onResetZoom: () => void;
   onOpenPalette: () => void;
 }
 
-export function Titlebar({ t, zoomPct, onResetZoom, onOpenPalette }: TitlebarProps) {
+export function Titlebar({
+  t,
+  zoomPct,
+  showZoomControl = true,
+  onResetZoom,
+  onOpenPalette,
+}: TitlebarProps) {
   const handleMinimize = () => {
     if (isTauriRuntime()) {
       void getCurrentWindow().minimize();
@@ -40,16 +47,18 @@ export function Titlebar({ t, zoomPct, onResetZoom, onOpenPalette }: TitlebarPro
         <span className="text-[0.75rem] font-semibold text-ink truncate" data-tauri-drag-region>
           {t("app.name")}
         </span>
-        <button
-          type="button"
-          onClick={onResetZoom}
-          disabled={zoomPct === 100}
-          title={t("settings.zoomReset")}
-          style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
-          className="text-[0.6875rem] font-medium px-1.5 py-0.5 rounded border border-hairline bg-paper text-ink-muted tabular-nums shrink-0 enabled:hover:text-ink enabled:cursor-pointer disabled:cursor-default pressable"
-        >
-          {zoomPct}%
-        </button>
+        {showZoomControl && (
+          <button
+            type="button"
+            onClick={onResetZoom}
+            disabled={zoomPct === 100}
+            title={t("settings.zoomReset")}
+            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+            className="text-[0.6875rem] font-medium px-1.5 py-0.5 rounded border border-hairline bg-paper text-ink-muted tabular-nums shrink-0 enabled:hover:text-ink enabled:cursor-pointer disabled:cursor-default pressable"
+          >
+            {zoomPct}%
+          </button>
+        )}
       </div>
 
       <div

@@ -97,7 +97,7 @@ export function HardwareDock({
 
   return (
     <section
-      aria-label={t("dock.connected")}
+      aria-label={statusLabel}
       className="@container bg-paper border border-hairline rounded-[10px] p-2.5 flex flex-col gap-2.5 shrink-0"
     >
       <div className="flex items-center gap-1.5 min-w-0">
@@ -107,7 +107,7 @@ export function HardwareDock({
 
       <div
         role="group"
-        aria-label={t("dock.headphones")}
+        aria-label={t("dock.output")}
         className="grid grid-cols-1 @[12.5rem]:grid-cols-2 p-0.5 rounded-[8px] bg-window border border-hairline gap-0.5"
       >
         <button

@@ -309,21 +309,21 @@ export class MockG6Backend {
           {
             kind: "external_mic",
             status: inactiveInputs ? "disabled" : "active",
-            endpointName: inactiveInputs ? "Внешний микрофон (G6)" : "External Mic (Sound BlasterX G6)",
+            endpointName: inactiveInputs ? "Внешний микрофон · G6" : "External Mic · Sound BlasterX G6",
             volume: 82,
             muted: false,
           },
           {
             kind: "line_in",
             status: inactiveInputs ? "unplugged" : "active",
-            endpointName: "Line-In (Sound BlasterX G6)",
+            endpointName: "Line-In · Sound BlasterX G6",
             volume: 50,
             muted: false,
           },
           {
             kind: "spdif_in",
             status: inactiveInputs ? "disabled" : "active",
-            endpointName: "S/PDIF-In (Sound BlasterX G6)",
+            endpointName: "S/PDIF-In · Sound BlasterX G6",
             volume: 60,
             muted: false,
           },
@@ -336,7 +336,7 @@ export class MockG6Backend {
           },
         ],
         micMuted: false,
-        micControlAvailable: !disconnected,
+        micControlAvailable: !disconnected && !inactiveInputs,
       },
       outputMemory: {
         headphones: { volume: 68, muted: false },
@@ -691,6 +691,10 @@ export class MockG6Backend {
 
   async toggleMicMute(): Promise<AppStateSnapshot> {
     this.state.audio.micMuted = !this.state.audio.micMuted;
+    const extMic = this.state.audio.inputs.find((i) => i.kind === "external_mic");
+    if (extMic && extMic.status === "active") {
+      extMic.muted = this.state.audio.micMuted;
+    }
     return this.emit();
   }
 
