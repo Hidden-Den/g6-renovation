@@ -51,15 +51,17 @@ pub fn tray_icon_for_theme(is_light: bool) -> tauri::Result<Image<'static>> {
     Ok(Image::from_bytes(bytes)?.to_owned())
 }
 
-pub fn update_tray_icon_for_theme(app: &AppHandle, is_light: bool) {
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        if let Ok(icon) = tray_icon_for_theme(is_light) {
-            let _ = tray.set_icon(Some(icon));
-        }
-    }
+pub fn update_tray_icon_for_theme(app: &AppHandle, is_light: bool) -> bool {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return false;
+    };
+    let Ok(icon) = tray_icon_for_theme(is_light) else {
+        return false;
+    };
+    tray.set_icon(Some(icon)).is_ok()
 }
 
-pub fn setup_tray(app: &App) -> tauri::Result<()> {
+pub fn setup_tray(app: &App) -> tauri::Result<Option<bool>> {
     let open_item = MenuItem::with_id(app, MENU_OPEN, "Open G6 Renovation", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let hp_item = MenuItem::with_id(app, MENU_HP, "Headphones", true, None::<&str>)?;
@@ -145,14 +147,17 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
             }
         });
 
-    if let Ok(icon) = tray_icon_for_theme(is_system_taskbar_light()) {
+    let mut applied_light = None;
+    let initial_light = is_system_taskbar_light();
+    if let Ok(icon) = tray_icon_for_theme(initial_light) {
         builder = builder.icon(icon);
+        applied_light = Some(initial_light);
     } else if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
 
     builder.build(app)?;
-    Ok(())
+    Ok(applied_light)
 }
 
 #[cfg(test)]

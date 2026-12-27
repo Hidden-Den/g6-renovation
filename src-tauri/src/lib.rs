@@ -138,7 +138,7 @@ pub fn run() {
             log_info("G6 Renovation started");
             app.manage(Arc::clone(&backend));
 
-            setup_tray(app)?;
+            let applied_taskbar_light = setup_tray(app)?;
 
             // Lightweight background monitor (every 3s) for Windows volume wheel,
             // Creative.SBCommand.exe conflict detection, and RunningProcess auto-profile rules.
@@ -147,13 +147,14 @@ pub fn run() {
             std::thread::Builder::new()
                 .name("g6-system-sync".into())
                 .spawn(move || {
-                    let mut last_taskbar_light = is_system_taskbar_light();
+                    let mut last_taskbar_light = applied_taskbar_light;
                     loop {
                         std::thread::sleep(Duration::from_secs(3));
                         let current_light = is_system_taskbar_light();
-                        if current_light != last_taskbar_light {
-                            last_taskbar_light = current_light;
-                            update_tray_icon_for_theme(&poll_app, current_light);
+                        if last_taskbar_light != Some(current_light)
+                            && update_tray_icon_for_theme(&poll_app, current_light)
+                        {
+                            last_taskbar_light = Some(current_light);
                         }
                         let prev = poll_backend.snapshot();
                         let need_proc_eval = poll_backend
