@@ -31,7 +31,7 @@ use crate::win_audio::{
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 
@@ -175,8 +175,9 @@ pub struct BackendState {
     pub auto_eval_lock: Mutex<()>,
     pub system_pump: Mutex<Option<Arc<SystemEventPump>>>,
     pub flushing_pending_profile: AtomicBool,
-    pub direct_mode_in_flight: AtomicBool,
+    pub direct_mode_in_flight: AtomicUsize,
     pub direct_audio_syncing: AtomicBool,
+    pub direct_audio_sync_gen: AtomicU64,
     pub dsp_param_seq: Mutex<HashMap<String, u64>>,
     pub audio_write_lock: Arc<Mutex<()>>,
     pub volume_seq: AtomicU64,
@@ -341,35 +342,44 @@ impl BackendState {
                 None
             };
             let need_audio_sync = if guard.hid.connection == HidConnectionState::Connected
-                && !self.direct_mode_in_flight.load(Ordering::SeqCst)
+                && self.direct_mode_in_flight.load(Ordering::SeqCst) == 0
                 && (prev_conn != HidConnectionState::Connected
                     || prev_direct != guard.hid.direct_mode)
             {
-                Some(guard.hid.direct_mode)
+                self.direct_audio_sync_gen.fetch_add(1, Ordering::SeqCst);
+                true
             } else {
-                None
+                false
             };
             (act, pending, need_audio_sync)
         };
-        if let Some(target_direct) = mode_sync_needed {
-            if !self.direct_audio_syncing.swap(true, Ordering::SeqCst) {
-                let st = Arc::clone(self);
-                let app_clone = app.clone();
-                let _ = std::thread::Builder::new()
-                    .name("g6-direct-audio-sync".into())
-                    .spawn(move || {
-                        let mut desired = target_direct;
-                        loop {
-                            let (mode_matches, snap) = st.reconcile_audio_for_mode(desired);
-                            if !mode_matches {
-                                desired = snap.hid.direct_mode;
-                                continue;
-                            }
-                            break;
+        if mode_sync_needed && !self.direct_audio_syncing.swap(true, Ordering::SeqCst) {
+            let st = Arc::clone(self);
+            let app_clone = app.clone();
+            if std::thread::Builder::new()
+                .name("g6-direct-audio-sync".into())
+                .spawn(move || {
+                    loop {
+                        let gen = st.direct_audio_sync_gen.load(Ordering::SeqCst);
+                        let desired = st.snapshot.lock().unwrap().hid.direct_mode;
+                        let (mode_matches, _) = st.reconcile_audio_for_mode(desired);
+                        if !mode_matches
+                            || st.direct_audio_sync_gen.load(Ordering::SeqCst) != gen
+                        {
+                            continue;
                         }
                         st.direct_audio_syncing.store(false, Ordering::SeqCst);
-                        st.emit_state(&app_clone);
-                    });
+                        if st.direct_audio_sync_gen.load(Ordering::SeqCst) == gen
+                            || st.direct_audio_syncing.swap(true, Ordering::SeqCst)
+                        {
+                            break;
+                        }
+                    }
+                    st.emit_state(&app_clone);
+                })
+                .is_err()
+            {
+                self.direct_audio_syncing.store(false, Ordering::SeqCst);
             }
         }
         if let ExternalOutputAction::ApplyRemembered(mem) = action {
@@ -809,10 +819,17 @@ impl BackendState {
             }
         }
 
+        struct AtomicUsizeGuard<'a>(&'a AtomicUsize);
+        impl Drop for AtomicUsizeGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
         // Prevent `update_hid_snapshot` from spawning concurrent profile flush or audio sync
         // threads while `set_direct_mode_inner_with_source` handles both itself.
-        self.direct_mode_in_flight.store(true, Ordering::SeqCst);
-        let _direct_guard = FlushFlagGuard(&self.direct_mode_in_flight);
+        self.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
+        let _direct_guard = AtomicUsizeGuard(&self.direct_mode_in_flight);
         let _flush_guard = if !enabled {
             self.flushing_pending_profile.store(true, Ordering::SeqCst);
             Some(FlushFlagGuard(&self.flushing_pending_profile))

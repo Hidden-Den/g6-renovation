@@ -31,7 +31,7 @@ use crate::system::{get_autostart_enabled, is_system_taskbar_light, log_info, Sy
 use crate::tray::{setup_tray, update_tray_icon_for_theme};
 use crate::win_audio::{read_audio_snapshot_for_mode, running_exe_names};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Manager, RunEvent};
@@ -80,8 +80,9 @@ pub fn run() {
                     auto_eval_lock: Mutex::new(()),
                     system_pump: Mutex::new(None),
                     flushing_pending_profile: AtomicBool::new(false),
-                    direct_mode_in_flight: AtomicBool::new(false),
+                    direct_mode_in_flight: AtomicUsize::new(0),
                     direct_audio_syncing: AtomicBool::new(false),
+                    direct_audio_sync_gen: AtomicU64::new(0),
                     dsp_param_seq: Mutex::new(HashMap::new()),
                     audio_write_lock: Arc::new(Mutex::new(())),
                     volume_seq: AtomicU64::new(0),
