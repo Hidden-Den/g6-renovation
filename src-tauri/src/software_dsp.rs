@@ -1,0 +1,760 @@
+//! Equalizer APO bridge, 10-band PEQ rendering, and native BS2B headphone crossfeed.
+
+use crate::autoeq::{evaluate_peq_curve, find_autoeq_entry, ParametricEqPreset, PeqBand, PeqFilterType};
+use crate::protocol::OutputTarget;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+pub const EQUALIZER_APO_URL: &str = "https://sourceforge.net/projects/equalizerapo/";
+pub const DEFAULT_APO_CONFIG_PATH: &str = r"C:\Program Files\EqualizerAPO\config\config.txt";
+pub const PEQ_BAND_COUNT: usize = 10;
+pub const OPTICAL_VOL_MIN_DB: f32 = -60.0;
+pub const OPTICAL_VOL_MAX_DB: f32 = 0.0;
+pub const OPTICAL_MUTE_DB: f32 = -150.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossfeedMode {
+    #[default]
+    Off,
+    Light,
+    Studio,
+    Warm,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoftwareDspSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub peq_enabled: bool,
+    #[serde(default = "default_peq_preset")]
+    pub peq: ParametricEqPreset,
+    #[serde(default)]
+    pub crossfeed: CrossfeedMode,
+    #[serde(default)]
+    pub optical_volume_enabled: bool,
+    #[serde(default)]
+    pub optical_volume_db: f32,
+    #[serde(default)]
+    pub optical_volume_muted: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_peq_preset() -> ParametricEqPreset {
+    if let Some(entry) = find_autoeq_entry("sennheiser-hd-560s") {
+        let mut peq = entry.parametric_eq.normalized();
+        pad_peq_bands(&mut peq);
+        return peq;
+    }
+    ParametricEqPreset {
+        preamp: 0.0,
+        bands: (0..PEQ_BAND_COUNT)
+            .map(|i| PeqBand {
+                filter_type: PeqFilterType::Pk,
+                freq_hz: [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0][i],
+                gain_db: 0.0,
+                q: 1.0,
+            })
+            .collect(),
+    }
+}
+
+pub fn pad_peq_bands(peq: &mut ParametricEqPreset) {
+    const FALLBACK_FREQS: [f32; PEQ_BAND_COUNT] = [
+        31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+    ];
+    peq.bands.truncate(PEQ_BAND_COUNT);
+    while peq.bands.len() < PEQ_BAND_COUNT {
+        let idx = peq.bands.len();
+        peq.bands.push(PeqBand {
+            filter_type: PeqFilterType::Pk,
+            freq_hz: FALLBACK_FREQS[idx],
+            gain_db: 0.0,
+            q: 1.0,
+        });
+    }
+}
+
+impl Default for SoftwareDspSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            peq_enabled: true,
+            peq: default_peq_preset(),
+            crossfeed: CrossfeedMode::Off,
+            optical_volume_enabled: false,
+            optical_volume_db: 0.0,
+            optical_volume_muted: false,
+        }
+    }
+}
+
+impl SoftwareDspSettings {
+    pub fn normalized(mut self) -> Self {
+        self.peq = self.peq.normalized();
+        pad_peq_bands(&mut self.peq);
+        self.optical_volume_db = if self.optical_volume_db.is_finite() {
+            self.optical_volume_db.clamp(OPTICAL_VOL_MIN_DB, OPTICAL_VOL_MAX_DB)
+        } else {
+            0.0
+        };
+        if self.optical_volume_db == 0.0 {
+            self.optical_volume_db = 0.0;
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SoftwareDspStatus {
+    pub apo_installed: bool,
+    pub apo_connected: bool,
+    pub config_path: String,
+    pub active_dsp_path: String,
+    pub backup_exists: bool,
+    pub optical_volume_active: bool,
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ApoError {
+    #[error("Equalizer APO config.txt not found")]
+    NotInstalled,
+    #[error("Write access denied for Equalizer APO config.txt")]
+    PermissionDenied,
+    #[error("Administrator permission prompt was cancelled")]
+    UacCancelled,
+    #[error("Invalid Equalizer APO path")]
+    InvalidPath,
+    #[error("Equalizer APO I/O error: {0}")]
+    Io(String),
+}
+
+pub fn default_apo_config_path() -> PathBuf {
+    PathBuf::from(DEFAULT_APO_CONFIG_PATH)
+}
+
+pub fn default_active_dsp_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        PathBuf::from(appdata).join("G6Renovation").join("dsp-active.txt")
+    } else {
+        PathBuf::from("G6Renovation").join("dsp-active.txt")
+    }
+}
+
+pub fn backup_path_for(config_path: &Path) -> PathBuf {
+    let name = config_path
+        .file_name()
+        .map(|n| format!("{}.bak", n.to_string_lossy()))
+        .unwrap_or_else(|| "config.txt.bak".to_string());
+    config_path.with_file_name(name)
+}
+
+fn validate_path(path: &Path) -> Result<String, ApoError> {
+    let s = path.to_string_lossy();
+    if s.is_empty() || s.contains(['\0', '\r', '\n']) {
+        return Err(ApoError::InvalidPath);
+    }
+    Ok(s.into_owned())
+}
+
+fn normalize_path_key(raw: &str) -> String {
+    let mut s = raw.trim_start_matches('\u{feff}').trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = &s[1..s.len() - 1];
+    }
+    s.trim()
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
+fn is_matching_include_line(line: &str, target_key: &str) -> bool {
+    let trimmed = line.trim_start_matches('\u{feff}').trim();
+    let Some((k, v)) = trimmed.split_once(':') else {
+        return false;
+    };
+    k.trim().eq_ignore_ascii_case("include") && normalize_path_key(v) == target_key
+}
+
+fn map_io_err(err: std::io::Error) -> ApoError {
+    if err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5) {
+        ApoError::PermissionDenied
+    } else {
+        ApoError::Io(err.to_string())
+    }
+}
+
+pub fn is_optical_software_volume_active(
+    status_connected: bool,
+    settings: &SoftwareDspSettings,
+    optical_active: bool,
+) -> bool {
+    status_connected && settings.enabled && settings.optical_volume_enabled && optical_active
+}
+
+pub fn config_has_include(content: &str, active_dsp_path: &Path) -> bool {
+    let target_key = normalize_path_key(&active_dsp_path.to_string_lossy());
+    if target_key.is_empty() {
+        return false;
+    }
+    content
+        .lines()
+        .any(|line| is_matching_include_line(line, &target_key))
+}
+
+pub fn add_include_line(content: &str, active_dsp_path: &Path) -> String {
+    if config_has_include(content, active_dsp_path) {
+        return content.to_string();
+    }
+    let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = content.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(nl);
+    }
+    out.push_str(&format!("Include: {}{nl}", active_dsp_path.to_string_lossy()));
+    out
+}
+
+pub fn remove_include_lines(content: &str, active_dsp_path: &Path) -> String {
+    let target_key = normalize_path_key(&active_dsp_path.to_string_lossy());
+    if target_key.is_empty() {
+        return content.to_string();
+    }
+    let has_bom = content.starts_with('\u{feff}');
+    let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let body = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let had_trailing_nl = body.ends_with('\n');
+    let kept: Vec<&str> = body
+        .lines()
+        .filter(|line| !is_matching_include_line(line, &target_key))
+        .collect();
+    let mut out = String::new();
+    if has_bom {
+        out.push('\u{feff}');
+    }
+    out.push_str(&kept.join(nl));
+    if had_trailing_nl && !kept.is_empty() {
+        out.push_str(nl);
+    }
+    out
+}
+
+pub fn detect_apo_status(
+    config_path: &Path,
+    active_dsp_path: &Path,
+    settings: &SoftwareDspSettings,
+    optical_active: bool,
+) -> SoftwareDspStatus {
+    let apo_installed = config_path.is_file();
+    let apo_connected = if apo_installed {
+        fs::read_to_string(config_path)
+            .map(|raw| config_has_include(&raw, active_dsp_path))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let backup_exists = backup_path_for(config_path).is_file();
+    SoftwareDspStatus {
+        apo_installed,
+        apo_connected,
+        config_path: config_path.to_string_lossy().into_owned(),
+        active_dsp_path: active_dsp_path.to_string_lossy().into_owned(),
+        backup_exists,
+        optical_volume_active: is_optical_software_volume_active(
+            apo_connected,
+            settings,
+            optical_active,
+        ),
+    }
+}
+
+pub fn compute_peq_auto_preamp_db(peq: &ParametricEqPreset) -> f32 {
+    let norm = peq.normalized();
+    let mut freqs = Vec::with_capacity(160 + norm.bands.len());
+    let log_min = 20.0_f64.ln();
+    let log_max = 20_000.0_f64.ln();
+    for i in 0..160 {
+        let t = i as f64 / 159.0;
+        freqs.push((log_min + t * (log_max - log_min)).exp() as f32);
+    }
+    for band in &norm.bands {
+        if band.gain_db.abs() >= 1e-4 {
+            freqs.push(band.freq_hz);
+        }
+    }
+    let max_peak = evaluate_peq_curve(&norm, &freqs)
+        .into_iter()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f32, f32::max);
+    if max_peak <= 0.0 {
+        return 0.0;
+    }
+    let stepped = -((max_peak * 10.0).ceil() / 10.0);
+    let clamped = stepped.clamp(-12.0, 0.0);
+    if clamped == 0.0 { 0.0 } else { clamped }
+}
+
+fn format_freq_hz(freq: f32) -> String {
+    if (freq - freq.round()).abs() < 0.05 {
+        format!("{:.0}", freq.round())
+    } else {
+        format!("{freq:.1}")
+    }
+}
+
+fn clean_zero(val: f32) -> f32 {
+    if val.abs() < 0.005 { 0.0 } else { val }
+}
+
+fn format_filter_type(ft: PeqFilterType) -> &'static str {
+    match ft {
+        PeqFilterType::Pk => "PK",
+        PeqFilterType::Lsc => "LSC",
+        PeqFilterType::Hsc => "HSC",
+    }
+}
+
+fn crossfeed_params(mode: CrossfeedMode) -> Option<(&'static str, f32, f32, f32)> {
+    match mode {
+        CrossfeedMode::Off => None,
+        CrossfeedMode::Light => Some(("Light", 650.0, 0.25, -9.5)),
+        CrossfeedMode::Studio => Some(("Studio", 700.0, 0.26, -4.5)),
+        CrossfeedMode::Warm => Some(("Warm", 600.0, 0.30, -3.0)),
+    }
+}
+
+pub fn render_dsp_config(
+    settings: &SoftwareDspSettings,
+    output: OutputTarget,
+    optical_active: bool,
+) -> String {
+    let norm = settings.clone().normalized();
+    if !norm.enabled {
+        return "# G6 Renovation DSP disabled\n".to_string();
+    }
+
+    let mut out = String::from("# Generated by G6 Renovation - do not edit manually\n");
+    let mut wrote_block = false;
+
+    if norm.optical_volume_enabled && optical_active {
+        wrote_block = true;
+        out.push_str("\n# Optical software volume\n");
+        if norm.optical_volume_muted {
+            out.push_str(&format!("Preamp: {OPTICAL_MUTE_DB:.1} dB\n"));
+        } else {
+            out.push_str(&format!("Preamp: {:.1} dB\n", clean_zero(norm.optical_volume_db)));
+        }
+    }
+
+    if norm.peq_enabled {
+        wrote_block = true;
+        out.push_str("\n# 10-band Parametric EQ\n");
+        out.push_str(&format!("Preamp: {:.1} dB\n", clean_zero(norm.peq.preamp)));
+        for (idx, band) in norm.peq.bands.iter().take(PEQ_BAND_COUNT).enumerate() {
+            let state = if band.gain_db.abs() < 0.05 { "OFF" } else { "ON" };
+            out.push_str(&format!(
+                "Filter {}: {} {} Fc {} Hz Gain {:.1} dB Q {:.2}\n",
+                idx + 1,
+                state,
+                format_filter_type(band.filter_type),
+                format_freq_hz(band.freq_hz),
+                clean_zero(band.gain_db),
+                band.q
+            ));
+        }
+    }
+
+    if output == OutputTarget::Headphones {
+        if let Some((label, fc_hz, delay_ms, feed_db)) = crossfeed_params(norm.crossfeed) {
+            wrote_block = true;
+            let cross_raw = 10_f64.powf(f64::from(feed_db) / 20.0);
+            let direct_gain = 1.0 / (1.0 + cross_raw);
+            let cross_gain = cross_raw * direct_gain;
+            out.push_str(&format!(
+                "\n# BS2B Crossfeed {label}: {fc_hz:.0} Hz, {feed_db:.1} dB, {delay_ms:.2} ms\n"
+            ));
+            out.push_str("Copy: XLC=R XRC=L\n");
+            out.push_str("Channel: XLC XRC\n");
+            out.push_str(&format!("Delay: {delay_ms:.2} ms\n"));
+            out.push_str(&format!("Filter: ON LP Fc {fc_hz:.0} Hz\n"));
+            out.push_str("Channel: all\n");
+            out.push_str(&format!(
+                "Copy: L={direct_gain:.3}*L+{cross_gain:.3}*XLC R={direct_gain:.3}*R+{cross_gain:.3}*XRC\n"
+            ));
+        }
+    }
+
+    if !wrote_block {
+        return "# G6 Renovation DSP idle\n".to_string();
+    }
+    out
+}
+
+pub fn write_active_dsp_atomic(active_dsp_path: &Path, content: &str) -> Result<(), ApoError> {
+    let _ = validate_path(active_dsp_path)?;
+    if let Some(parent) = active_dsp_path.parent() {
+        fs::create_dir_all(parent).map_err(map_io_err)?;
+    }
+    let tmp = active_dsp_path.with_extension("txt.tmp");
+    fs::write(&tmp, content.as_bytes()).map_err(map_io_err)?;
+    if let Err(err) = fs::rename(&tmp, active_dsp_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(map_io_err(err));
+    }
+    Ok(())
+}
+
+pub fn connect_apo_files(config_path: &Path, active_dsp_path: &Path) -> Result<bool, ApoError> {
+    let _ = validate_path(config_path)?;
+    let _ = validate_path(active_dsp_path)?;
+    if !config_path.is_file() {
+        return Err(ApoError::NotInstalled);
+    }
+    if !active_dsp_path.is_file() {
+        write_active_dsp_atomic(active_dsp_path, "# G6 Renovation DSP idle\n")?;
+    }
+    let backup_path = backup_path_for(config_path);
+    let mut backup_created = false;
+    if !backup_path.exists() {
+        fs::copy(config_path, &backup_path).map_err(map_io_err)?;
+        backup_created = true;
+    }
+    let raw = fs::read_to_string(config_path).map_err(map_io_err)?;
+    let next = add_include_line(&raw, active_dsp_path);
+    if next != raw {
+        fs::write(config_path, next.as_bytes()).map_err(map_io_err)?;
+    }
+    Ok(backup_created)
+}
+
+pub fn disconnect_apo_files(config_path: &Path, active_dsp_path: &Path) -> Result<(), ApoError> {
+    let _ = validate_path(config_path)?;
+    let _ = validate_path(active_dsp_path)?;
+    if config_path.is_file() {
+        let raw = fs::read_to_string(config_path).map_err(map_io_err)?;
+        let next = remove_include_lines(&raw, active_dsp_path);
+        if next != raw {
+            fs::write(config_path, next.as_bytes()).map_err(map_io_err)?;
+        }
+    }
+    if active_dsp_path.is_file() || active_dsp_path.parent().is_some_and(Path::is_dir) {
+        write_active_dsp_atomic(active_dsp_path, "# G6 Renovation DSP disconnected\n")?;
+    }
+    Ok(())
+}
+
+pub fn connect_apo_with_uac_fallback(
+    config_path: &Path,
+    active_dsp_path: &Path,
+) -> Result<bool, ApoError> {
+    match connect_apo_files(config_path, active_dsp_path) {
+        Err(ApoError::PermissionDenied) => {
+            let bak_existed = backup_path_for(config_path).is_file();
+            run_elevated_apo_action(config_path, active_dsp_path, true)?;
+            Ok(!bak_existed && backup_path_for(config_path).is_file())
+        }
+        other => other,
+    }
+}
+
+pub fn disconnect_apo_with_uac_fallback(
+    config_path: &Path,
+    active_dsp_path: &Path,
+) -> Result<(), ApoError> {
+    match disconnect_apo_files(config_path, active_dsp_path) {
+        Err(ApoError::PermissionDenied) => {
+            run_elevated_apo_action(config_path, active_dsp_path, false)?;
+            write_active_dsp_atomic(active_dsp_path, "# G6 Renovation DSP disconnected\n")?;
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+#[cfg(windows)]
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+#[cfg(windows)]
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg(windows)]
+fn build_elevated_ps_script(config_path: &str, active_dsp_path: &str, connect: bool) -> String {
+    let cfg = ps_single_quote(config_path);
+    let dsp = ps_single_quote(active_dsp_path);
+    let bak = ps_single_quote(&backup_path_for(Path::new(config_path)).to_string_lossy());
+    if connect {
+        format!(
+            "$ErrorActionPreference='Stop';$cfg={cfg};$bak={bak};$dsp={dsp};$inc=('Include: '+$dsp);\
+if(-not (Test-Path -LiteralPath $cfg)){{exit 2}};\
+if(-not (Test-Path -LiteralPath $bak)){{Copy-Item -LiteralPath $cfg -Destination $bak -Force}};\
+$raw=[System.IO.File]::ReadAllText($cfg,[System.Text.Encoding]::UTF8);\
+$target=$dsp.TrimEnd('\\');$has=$false;\
+foreach($line in ($raw -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\');if($p.Equals($target,[System.StringComparison]::OrdinalIgnoreCase)){{$has=$true}}}}}};\
+if(-not $has){{$nl=if($raw.Contains(\"`r`n\")){{\"`r`n\"}}else{{\"`n\"}};$pre=if($raw.Length -eq 0 -or $raw.EndsWith(\"`n\")){{''}}else{{$nl}};[System.IO.File]::WriteAllText($cfg,($raw+$pre+$inc+$nl),(New-Object System.Text.UTF8Encoding($false)))}}"
+        )
+    } else {
+        format!(
+            "$ErrorActionPreference='Stop';$cfg={cfg};$dsp={dsp};\
+if(-not (Test-Path -LiteralPath $cfg)){{exit 0}};\
+$raw=[System.IO.File]::ReadAllText($cfg,[System.Text.Encoding]::UTF8);\
+$bom=$raw.StartsWith([char]0xFEFF);$body=if($bom){{$raw.Substring(1)}}else{{$raw}};\
+$nl=if($body.Contains(\"`r`n\")){{\"`r`n\"}}else{{\"`n\"}};\
+$trail=$body.EndsWith(\"`n\");$target=$dsp.TrimEnd('\\');\
+$kept=New-Object System.Collections.Generic.List[string];\
+foreach($line in ($body -split \"\\r?\\n\")){{$t=$line.TrimStart([char]0xFEFF).Trim();$drop=$false;if($t -match '^(?i)Include\\s*:\\s*(.+)$'){{$p=$matches[1].Trim().Trim('\"').TrimEnd('\\');if($p.Equals($target,[System.StringComparison]::OrdinalIgnoreCase)){{$drop=$true}}}};if(-not $drop){{[void]$kept.Add($line)}}}};\
+if($kept.Count -gt 0 -and $kept[$kept.Count-1] -eq '' -and $trail){{$kept.RemoveAt($kept.Count-1)}};\
+$out=($kept -join $nl);if($trail -and $kept.Count -gt 0){{$out+=$nl}};\
+[System.IO.File]::WriteAllText($cfg,$out,(New-Object System.Text.UTF8Encoding($bom)))"
+        )
+    }
+}
+
+#[cfg(windows)]
+fn run_elevated_apo_action(
+    config_path: &Path,
+    active_dsp_path: &Path,
+    connect: bool,
+) -> Result<(), ApoError> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let cfg = validate_path(config_path)?;
+    let dsp = validate_path(active_dsp_path)?;
+    let script = build_elevated_ps_script(&cfg, &dsp, connect);
+    let utf16_bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let encoded = encode_base64(&utf16_bytes);
+    let params = format!("-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {encoded}");
+    let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: w!("powershell.exe"),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+
+    unsafe {
+        if let Err(err) = ShellExecuteExW(&mut info) {
+            if err.code() == ERROR_CANCELLED.to_hresult() || (err.code().0 as u32 & 0xFFFF) == 1223 {
+                return Err(ApoError::UacCancelled);
+            }
+            return Err(ApoError::Io(err.to_string()));
+        }
+        if info.hProcess.is_invalid() {
+            return Err(ApoError::Io("Elevated process handle unavailable".into()));
+        }
+        let _ = WaitForSingleObject(info.hProcess, INFINITE);
+        let mut exit_code = 0u32;
+        let _ = GetExitCodeProcess(info.hProcess, &mut exit_code);
+        let _ = CloseHandle(info.hProcess);
+        if exit_code != 0 {
+            return Err(ApoError::Io(format!("Elevated APO helper exited with code {exit_code}")));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn run_elevated_apo_action(
+    _config_path: &Path,
+    _active_dsp_path: &Path,
+    _connect: bool,
+) -> Result<(), ApoError> {
+    Err(ApoError::PermissionDenied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("g6-apo-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_include_line_idempotency_spaces_bom_and_removal() {
+        let dsp_path = PathBuf::from(r"C:\Users\Alex Doe\AppData\Roaming\G6Renovation\dsp-active.txt");
+        let existing = "\u{feff}Preamp: -1 dB\r\nDevice: all\r\n";
+        assert!(!config_has_include(existing, &dsp_path));
+
+        let added = add_include_line(existing, &dsp_path);
+        assert!(added.contains(r"Include: C:\Users\Alex Doe\AppData\Roaming\G6Renovation\dsp-active.txt"));
+        assert!(!added.contains('"'), "Include path must not be quoted");
+        assert!(added.contains("\r\n"), "Should preserve CRLF line endings");
+        assert!(config_has_include(&added, &dsp_path));
+
+        // Idempotent second add
+        let added_again = add_include_line(&added, &dsp_path);
+        assert_eq!(added_again, added);
+
+        // Case-insensitive match & quoted legacy cleanup
+        let mixed = "\u{feff}Preamp: -1 dB\r\ninclude: \"c:\\users\\alex doe\\appdata\\roaming\\g6renovation\\dsp-active.txt\"\r\nInclude: other.txt\r\n";
+        assert!(config_has_include(mixed, &dsp_path));
+        let cleaned = remove_include_lines(mixed, &dsp_path);
+        assert!(!config_has_include(&cleaned, &dsp_path));
+        assert!(cleaned.contains("Preamp: -1 dB"));
+        assert!(cleaned.contains("Include: other.txt"));
+    }
+
+    #[test]
+    fn test_connect_creates_backup_once_and_disconnect_preserves_backup() {
+        let dir = unique_temp_dir("connect");
+        let cfg = dir.join("config.txt");
+        let bak = dir.join("config.txt.bak");
+        let dsp = dir.join("user data").join("dsp-active.txt");
+        fs::write(&cfg, "Preamp: 0 dB\n").unwrap();
+
+        let created = connect_apo_files(&cfg, &dsp).unwrap();
+        assert!(created);
+        assert!(bak.is_file());
+        assert!(dsp.is_file());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "Preamp: 0 dB\n");
+
+        let status = detect_apo_status(&cfg, &dsp, &SoftwareDspSettings::default(), false);
+        assert!(status.apo_installed);
+        assert!(status.apo_connected);
+        assert!(status.backup_exists);
+
+        // Reconnect must never overwrite the original backup
+        fs::write(&cfg, "Preamp: -2 dB\n").unwrap();
+        let created_second = connect_apo_files(&cfg, &dsp).unwrap();
+        assert!(!created_second);
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "Preamp: 0 dB\n");
+
+        // Disconnect removes Include: and keeps backup, clears dsp-active.txt
+        disconnect_apo_files(&cfg, &dsp).unwrap();
+        let after = fs::read_to_string(&cfg).unwrap();
+        assert!(!config_has_include(&after, &dsp));
+        assert!(after.contains("Preamp: -2 dB"));
+        assert!(bak.is_file());
+        assert!(!fs::read_to_string(&dsp).unwrap().contains("Filter "));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_render_dsp_config_hd560s_crossfeed_and_optical_volume() {
+        let mut settings = SoftwareDspSettings::default();
+        assert!(!render_dsp_config(&settings, OutputTarget::Headphones, false).contains("Filter "));
+
+        settings.enabled = true;
+        settings.peq_enabled = true;
+        settings.crossfeed = CrossfeedMode::Studio;
+        settings.optical_volume_enabled = true;
+        settings.optical_volume_db = -12.5;
+
+        // Headphones: PEQ + BS2B crossfeed, NO optical Preamp
+        let hp_txt = render_dsp_config(&settings, OutputTarget::Headphones, false);
+        assert!(hp_txt.contains("Preamp: -5.4 dB"));
+        assert!(hp_txt.contains("Filter 1: ON PK Fc 53 Hz Gain -2.6 dB Q 1.00"));
+        assert!(hp_txt.contains("Filter 2: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.71"));
+        assert!(hp_txt.contains("Filter 10: ON HSC Fc 10000 Hz Gain 4.1 dB Q 0.71"));
+        assert!(hp_txt.contains("Copy: XLC=R XRC=L"));
+        assert!(hp_txt.contains("Delay: 0.26 ms"));
+        assert!(hp_txt.contains("Filter: ON LP Fc 700 Hz"));
+        assert!(!hp_txt.contains("Preamp: -12.5 dB"));
+
+        // Speakers + Optical: optical Preamp ON, BS2B crossfeed auto-bypassed
+        let spk_opt_txt = render_dsp_config(&settings, OutputTarget::Speakers, true);
+        assert!(spk_opt_txt.contains("Preamp: -12.5 dB"));
+        assert!(!spk_opt_txt.contains("Copy: XLC=R XRC=L"));
+        assert!(!spk_opt_txt.contains("Delay:"));
+
+        // Optical muted -> complete silence Preamp
+        settings.optical_volume_muted = true;
+        let muted_txt = render_dsp_config(&settings, OutputTarget::Speakers, true);
+        assert!(muted_txt.contains("Preamp: -150.0 dB"));
+        assert!(!muted_txt.contains("Preamp: -12.5 dB"));
+    }
+
+    #[test]
+    fn test_peq_auto_preamp_and_normalization_clamp_edges() {
+        let mut peq = default_peq_preset();
+        let auto = compute_peq_auto_preamp_db(&peq);
+        assert!(auto <= -5.0 && auto >= -6.0, "got {auto}");
+
+        peq.bands[0] = PeqBand {
+            filter_type: PeqFilterType::Pk,
+            freq_hz: f32::NAN,
+            gain_db: 24.0,
+            q: 0.01,
+        };
+        let norm = SoftwareDspSettings {
+            optical_volume_db: -99.0,
+            peq,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(norm.optical_volume_db, OPTICAL_VOL_MIN_DB);
+        assert_eq!(norm.peq.bands[0].freq_hz, 1000.0);
+        assert_eq!(norm.peq.bands[0].gain_db, 12.0);
+        assert_eq!(norm.peq.bands[0].q, 0.1);
+        assert_eq!(norm.peq.bands.len(), 10);
+    }
+
+    #[test]
+    fn test_optical_software_volume_truth_table() {
+        let mut s = SoftwareDspSettings::default();
+        assert!(!is_optical_software_volume_active(true, &s, true));
+        s.enabled = true;
+        assert!(!is_optical_software_volume_active(true, &s, true));
+        s.optical_volume_enabled = true;
+        assert!(!is_optical_software_volume_active(false, &s, true));
+        assert!(!is_optical_software_volume_active(true, &s, false));
+        assert!(is_optical_software_volume_active(true, &s, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_elevated_script_escaping_and_base64() {
+        assert_eq!(ps_single_quote(r"C:\Users\O'Brien\dsp.txt"), r"'C:\Users\O''Brien\dsp.txt'");
+        assert_eq!(encode_base64(b"G6"), "RzY=");
+        let script = build_elevated_ps_script(
+            r"C:\Program Files\EqualizerAPO\config\config.txt",
+            r"C:\Users\O'Brien\AppData\Roaming\G6Renovation\dsp-active.txt",
+            true,
+        );
+        assert!(script.contains(r"C:\Users\O''Brien\AppData\Roaming\G6Renovation\dsp-active.txt"));
+        assert!(script.contains("Copy-Item -LiteralPath $cfg -Destination $bak"));
+    }
+}

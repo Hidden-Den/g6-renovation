@@ -8,6 +8,7 @@ pub mod g6_hid;
 pub mod hotkeys;
 pub mod profiles;
 pub mod protocol;
+pub mod software_dsp;
 pub mod state;
 pub mod system;
 pub mod tray;
