@@ -139,6 +139,16 @@ pub fn format_diagnostic_report(
         snapshot.autoprofiles.hotkeys.toggle_direct,
         snapshot.autoprofiles.hotkeys.toggle_mic_mute
     ));
+    out.push_str(&format!(
+        "software_dsp: installed={} connected={} enabled={} peq={} crossfeed={:?} opt_vol={} opt_vol_db={:.1}\n",
+        snapshot.software_dsp_status.apo_installed,
+        snapshot.software_dsp_status.apo_connected,
+        snapshot.output_memory.software_dsp.enabled,
+        snapshot.output_memory.software_dsp.peq_enabled,
+        snapshot.output_memory.software_dsp.crossfeed,
+        snapshot.output_memory.software_dsp.optical_volume_enabled,
+        snapshot.output_memory.software_dsp.optical_volume_db
+    ));
     if !recent_logs.is_empty() {
         out.push_str("\n--- Recent Logs ---\n");
         for line in recent_logs {
@@ -183,6 +193,22 @@ pub fn open_logs_folder() -> Result<(), String> {
     #[cfg(not(windows))]
     {
         Err("Opening logs folder is supported on Windows".to_string())
+    }
+}
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("Opening external URLs is supported on Windows".to_string())
     }
 }
 

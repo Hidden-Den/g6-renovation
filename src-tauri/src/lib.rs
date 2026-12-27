@@ -16,21 +16,26 @@ pub mod win_audio;
 
 use crate::autoprofiles::{AutoMatchMode, AutoProfileEngine, ForegroundUpdate};
 use crate::commands::{
-    apply_dsp_snapshot, apply_profile, auto_preamp, delete_autoprofile_rule, delete_profile,
+    apply_dsp_snapshot, apply_profile, auto_preamp, auto_software_peq_preamp,
+    connect_equalizer_apo, delete_autoprofile_rule, delete_profile, disconnect_equalizer_apo,
     export_logs_bundle, get_app_state, get_autoeq_catalog, get_diagnostic_report,
     import_autoeq_profile, import_eq_txt, import_sb_command_items, initial_autoprofiles_config,
-    initial_persisted_state, initial_profile_store, move_autoprofile_rule, open_logs_folder,
-    play_channel_test, preview_eq_txt, refresh_state, reset_eq_flat, save_custom_profile,
-    scan_sb_command_imports, set_audio_format, set_autoprofiles_enabled, set_autostart,
-    set_balance, set_bass_xover, set_channel_layout, set_dac_filter, set_decoder_mode,
-    set_destroy_on_close, set_direct_mode, set_eq_band, set_eq_enabled, set_eq_preamp,
-    set_hotkeys, set_input_level, set_lighting_color, set_lighting_enabled, set_lighting_mode,
-    set_mic_boost, set_mute, set_noise_reduction_level, set_notifications_enabled, set_output,
-    set_sbx_effect, set_sbx_master, set_scout_mode, set_smart_volume_mode, set_spdif_mode,
-    set_speaker_connection, set_voice_switch, set_volume, toggle_mic_mute,
-    upsert_autoprofile_rule, BackendState,
+    initial_persisted_state, initial_profile_store, load_software_peq_from_profile,
+    move_autoprofile_rule, open_equalizer_apo_site, open_logs_folder, play_channel_test,
+    preview_eq_txt, refresh_software_dsp_status, refresh_state, reset_eq_flat,
+    reset_software_peq_flat, save_custom_profile, scan_sb_command_imports, set_audio_format,
+    set_autoprofiles_enabled, set_autostart, set_balance, set_bass_xover, set_channel_layout,
+    set_crossfeed_mode, set_dac_filter, set_decoder_mode, set_destroy_on_close, set_direct_mode,
+    set_eq_band, set_eq_enabled, set_eq_preamp, set_hotkeys, set_input_level, set_lighting_color,
+    set_lighting_enabled, set_lighting_mode, set_mic_boost, set_mute, set_noise_reduction_level,
+    set_notifications_enabled, set_optical_volume_enabled, set_optical_volume_level, set_output,
+    set_sbx_effect, set_sbx_master, set_scout_mode, set_smart_volume_mode,
+    set_software_dsp_enabled, set_software_peq_band, set_software_peq_enabled,
+    set_software_peq_preamp, set_spdif_mode, set_speaker_connection, set_voice_switch, set_volume,
+    toggle_mic_mute, upsert_autoprofile_rule, BackendState,
 };
 use crate::g6_hid::G6WorkerHandle;
+use crate::software_dsp::{default_active_dsp_path, default_apo_config_path};
 use crate::state::AppStateSnapshot;
 use crate::system::{get_autostart_enabled, is_system_taskbar_light, log_info, SystemEvent, SystemEventPump};
 use crate::tray::{setup_tray, update_tray_icon_for_theme};
@@ -94,10 +99,14 @@ pub fn run() {
                     dsp_param_seq: Mutex::new(HashMap::new()),
                     audio_write_lock: Arc::new(Mutex::new(())),
                     volume_seq: AtomicU64::new(0),
+                    apo_config_path: default_apo_config_path(),
+                    apo_active_path: default_active_dsp_path(),
+                    apo_io_lock: Mutex::new(()),
                 });
                 *slot_guard = Some(Arc::clone(&backend));
                 backend
             };
+            backend.sync_software_dsp_file();
 
             let app_handle_sys = app.handle().clone();
             let sys_backend = Arc::clone(&backend);
@@ -253,6 +262,20 @@ pub fn run() {
             open_logs_folder,
             get_diagnostic_report,
             export_logs_bundle,
+            refresh_software_dsp_status,
+            connect_equalizer_apo,
+            disconnect_equalizer_apo,
+            open_equalizer_apo_site,
+            set_software_dsp_enabled,
+            set_software_peq_enabled,
+            set_software_peq_preamp,
+            set_software_peq_band,
+            reset_software_peq_flat,
+            auto_software_peq_preamp,
+            load_software_peq_from_profile,
+            set_crossfeed_mode,
+            set_optical_volume_enabled,
+            set_optical_volume_level,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build G6 Renovation Tauri application");
