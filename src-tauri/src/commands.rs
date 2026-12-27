@@ -1378,9 +1378,34 @@ impl BackendState {
         let mut guard = self.window_bounds.lock().unwrap();
         let next = if is_max {
             if let Some(prev) = *guard {
-                WindowBounds {
-                    maximized: true,
-                    ..prev
+                if let Ok(Some(cur_mon)) = window.current_monitor() {
+                    let mpos = cur_mon.position();
+                    let msize = cur_mon.size();
+                    let mon_rect = crate::tray::MonitorRect {
+                        x: mpos.x,
+                        y: mpos.y,
+                        width: msize.width,
+                        height: msize.height,
+                    };
+                    if crate::tray::validate_window_bounds(prev, &[mon_rect]).is_some() {
+                        WindowBounds {
+                            maximized: true,
+                            ..prev
+                        }
+                    } else {
+                        WindowBounds {
+                            x: mon_rect.x + 80,
+                            y: mon_rect.y + 60,
+                            width: prev.width.min(mon_rect.width).max(600),
+                            height: prev.height.min(mon_rect.height).max(400),
+                            maximized: true,
+                        }
+                    }
+                } else {
+                    WindowBounds {
+                        maximized: true,
+                        ..prev
+                    }
                 }
             } else {
                 let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {

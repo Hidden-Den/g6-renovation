@@ -109,7 +109,9 @@ pub fn apply_saved_window_bounds(window: &WebviewWindow, saved: Option<WindowBou
 /// Show existing `"main"` window or recreate WebView2 window after `UnloadUi`.
 pub fn show_or_recreate_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
         let _ = window.show();
         let _ = window.set_focus();
         return;
