@@ -1,21 +1,29 @@
 # G6 Renovation
 
-Modern, lightweight Windows 11 control center for the **Creative Sound BlasterX G6** (`USB 041E:3256`) designed to replace the legacy Sound Blaster Command software without Creative DLLs or administrator privileges.
+Modern, lightweight Windows 11 control center for the **Creative Sound BlasterX G6** (`USB 041E:3256`) designed to replace the legacy Sound Blaster Command software without Creative DLLs, administrator privileges, or auto-updater bloat.
 
-> **Status:** `M0` complete (verified hardware protocol matrix) · `M1` App Shell, Tray, Self-Hosted Windows CI & Playback implemented.  
+> **Status:** **v1.0.0** — `M0`–`M4` complete (`PER-170..188`).  
 > See [Specification](docs/superpowers/specs/2026-12-26-g6-renovation-design.md) and [Verified Protocol Matrix](docs/superpowers/specs/g6-protocol-matrix.md).
 
-## Architecture
+## Features
 
-- **Core (`src-tauri/`):**
-  - `protocol.rs` & `g6_hid.rs` — Direct 65-byte `MI_04` (`0xFF00`) USB HID worker with automatic ~600 ms USB re-enumeration recovery for `Direct Mode` / `S/PDIF Direct` and bidirectional input listener.
-  - `win_audio.rs` — Unelevated Windows Core Audio (`IMMDeviceEnumerator`, `IAudioEndpointVolume`, `IPolicyConfig`, WASAPI multi-channel test tone, and Win32 ToolHelp `Creative.SBCommand.exe` conflict detector).
-  - `state.rs` — Per-output volume & mute memory (`Headphones` vs `Speakers`) persisted in `%APPDATA%\G6Renovation\state.json`.
-  - `tray.rs` — Native Windows system tray with destroy-on-close WebView2 lifecycle (~20–30 MB idle RAM).
-- **UI (`src/`):** React 19 + TypeScript + Tailwind CSS v4 following Ink & Paper monochrome (`Light`, `Dark`, `System`), elastic `rem` zoom (`70%–200%`), resizable split sidebar, and `RU + EN` localization.
-- **CI (`.github/workflows/ci.yml`):** Self-hosted Windows runners (`[self-hosted, Windows]`) with `concurrency: cancel-in-progress: true` and local disk caches.
+- **Pinned Hardware Dock (zero duplication):** connection status, `Headphones / Speakers` switch with independent per-output volume & mute memory, `Direct Mode` toggle, and master volume slider.
+- **Output:** all 5 Cirrus Logic CS43131 DAC filters (including `NOS`), Windows shared audio format (`32-bit/384 kHz`, `24-bit/96 kHz`, `24-bit/48 kHz`), `2.0 / 5.1 / 7.1` channel layout + WASAPI channel test tone, and optical `S/PDIF` (`Off` / `Direct`).
+- **Sound & EQ:** simultaneous `SBX Acoustic Engine` and 10-band hardware EQ without mutual resets, `Scout Mode` (honest firmware-exclusive state), built-in & custom profiles, and strictly read-only **Sound Blaster Command** JSON importer (`· Импорт` suffix on collisions).
+- **Mixer & Voice:** L/R channel balance, capture/monitoring input levels with honest status badges, and `CrystalVoice` (`Noise Reduction`, `Smart Volume`, `Acoustic Echo Cancellation`, `Mic Boost`).
+- **Device:** `Dolby Decoder` (`Full` / `Normal` / `Night`), `X-Logo` static RGB lighting (`ABGR` wire order), hardware diagnostics, and state refresh.
+- **Auto-Profiles & Hotkeys:** priority `.exe` rules (`SetWinEventHook` + running-process option), global hotkeys (`Ctrl+Alt+O`, `Ctrl+Alt+D`, `Ctrl+Alt+M`) working even with WebView2 unloaded in tray, and native Windows toast notifications.
+- **Settings:** `Light / Dark / System` Ink & Paper monochrome theme (no flash on boot), `RU / EN` localization, elastic `rem` zoom (`70%–200%`), `Destroy-on-close` tray (~20–30 MB idle RAM), unelevated `HKCU` autostart, and local diagnostic logs export.
 
-## Development
+## Installation & Rollback
+
+G6 Renovation runs **strictly unelevated** (no UAC prompts, no Creative driver or file changes) and ships **without auto-updates** in v1.
+
+- **Installer (NSIS):** `src-tauri/target/release/bundle/nsis/G6 Renovation_1.0.0_x64-setup.exe` (`installMode: "currentUser"`, installs to `%LOCALAPPDATA%` with English/Russian selector).
+- **Portable executable:** `src-tauri/target/release/g6-renovation.exe`.
+- **Rollback:** simply close G6 Renovation and launch Sound Blaster Command — Creative files, drivers, and `%LOCALAPPDATA%\Creative\...` presets are never modified.
+
+## Development & Build
 
 ```bash
 npm ci
@@ -24,7 +32,14 @@ npm run test
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path spikes/g6-probe/Cargo.toml
+npx tauri build
 ```
+
+## Architecture
+
+- **`src-tauri/`:** `protocol.rs` & `g6_hid.rs` (`MI_04` `0xFF00` 65-byte HID worker with ~600 ms USB re-enum recovery), `win_audio.rs` (`IMMDeviceEnumerator`, `IAudioEndpointVolume`, `IPolicyConfig`, WASAPI test tone, `Creative.SBCommand.exe` detector), `profiles.rs` (read-only SB Command scanner/importer), `autoprofiles.rs`, `hotkeys.rs`, `system.rs` (`SetWinEventHook`, `RegisterHotKey`, `NIF_INFO` toasts, rotating logs, `HKCU` autostart, taskbar theme detection), and `tray.rs` (Light/Dark tray icon switching + destroy-on-close).
+- **`src/`:** React 19 + TypeScript + Tailwind CSS v4, resizable inset split sidebar with cursor-tracking ink glow, native `<dialog>` modals and `Ctrl+K` command palette.
+- **CI (`.github/workflows/ci.yml`):** `[self-hosted, Windows]` runners only, `concurrency: cancel-in-progress: true`, local disk caches (`C:\ci-cache\`).
 
 ## License
 
