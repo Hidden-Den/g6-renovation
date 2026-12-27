@@ -1172,7 +1172,7 @@ impl BackendState {
             );
         }
 
-        let (hid_snap, dsp_to_apply) = {
+        let (hid_snap, dsp_to_apply, did_usb_reenum) = {
             let (outgoing_direct, outgoing_restore_direct, outgoing_dsp) = {
                 let g = self.snapshot.lock().unwrap();
                 (
@@ -1271,11 +1271,14 @@ impl BackendState {
                     hid_snap = updated;
                 }
             }
-            (hid_snap, dsp_to_apply)
+            let did_usb_reenum = suspended_direct_for_optical || should_restore_direct;
+            (hid_snap, dsp_to_apply, did_usb_reenum)
         };
         let _ = dsp_to_apply;
 
-        if endpoint_found && (prev_output != target && !apply_before || target_optical) {
+        let need_post_vol =
+            endpoint_found && (prev_output != target && !apply_before || target_optical);
+        if need_post_vol && !did_usb_reenum {
             let _ = set_volume_and_mute_balanced(
                 Some(next_mem.volume),
                 Some(next_mem.muted),
@@ -1304,6 +1307,15 @@ impl BackendState {
                 cur
             }
         };
+        if need_post_vol && did_usb_reenum {
+            let _ = set_volume_and_mute_balanced(
+                Some(next_mem.volume),
+                Some(next_mem.muted),
+                Some(balance),
+            );
+            audio.volume = next_mem.volume;
+            audio.muted = next_mem.muted;
+        }
         reconcile_audio_snapshot_locked(&mut audio, hid_snap.direct_mode, optical_active);
 
         let snap = {
@@ -3625,6 +3637,15 @@ pub async fn reset_all_to_defaults(
         }
 
         if is_connected {
+            struct InFlightGuard<'a>(&'a AtomicUsize);
+            impl Drop for InFlightGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            st.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
+            let _in_flight_guard = InFlightGuard(&st.direct_mode_in_flight);
+
             if was_direct {
                 let _ = st.hid.send(G6Command::SetDirectMode(false));
             }
