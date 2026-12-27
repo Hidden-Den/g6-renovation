@@ -18,6 +18,11 @@
   --ink-muted: #6B6B70;
   --ink-faint: #A8A29E;
 
+  /* Brand mark (Acoustic Pulse) */
+  --icon-tile-bg: #FFFFFF;
+  --icon-tile-border: #D4D4D8;
+  --icon-glyph: #0A0A0A;
+
   /* Semantic status (functional only) */
   --status-success: #10B981;
   --status-success-text: #047857;
@@ -53,6 +58,9 @@
   --ink-soft: #D4D4D8;
   --ink-muted: #A1A1AA;
   --ink-faint: #71717A;
+  --icon-tile-bg: #0B0B0D;
+  --icon-tile-border: #27272A;
+  --icon-glyph: #FAFAFA;
   --status-success-text: #10B981;
   --status-warn: #F59E0B;
   --status-warn-text: #FBBF24;
@@ -82,6 +90,9 @@
     --ink-soft: #D4D4D8;
     --ink-muted: #A1A1AA;
     --ink-faint: #71717A;
+    --icon-tile-bg: #0B0B0D;
+    --icon-tile-border: #27272A;
+    --icon-glyph: #FAFAFA;
     --status-success-text: #10B981;
     --status-warn: #F59E0B;
     --status-warn-text: #FBBF24;

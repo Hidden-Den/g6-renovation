@@ -2,6 +2,7 @@ import { Minus, Search, Square, X } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauriRuntime } from "../api/g6";
 import type { I18nKey } from "../i18n";
+import { AppBrandMark } from "./AppBrandMark";
 
 interface TitlebarProps {
   t: (key: I18nKey) => string;
@@ -35,12 +36,7 @@ export function Titlebar({ t, zoomPct, onResetZoom, onOpenPalette }: TitlebarPro
       className="flex items-center justify-between gap-3 min-h-[2.375rem] px-3 border-b border-hairline bg-window select-none shrink-0"
     >
       <div className="flex items-center gap-2 min-w-0" data-tauri-drag-region>
-        <span
-          aria-hidden="true"
-          className="w-5 h-5 rounded-[5px] bg-ink text-panel inline-flex items-center justify-center text-[0.625rem] font-bold tracking-[-0.03em] shrink-0"
-        >
-          G6
-        </span>
+        <AppBrandMark className="w-5 h-5 shrink-0" />
         <span className="text-[0.75rem] font-semibold text-ink truncate" data-tauri-drag-region>
           {t("app.name")}
         </span>

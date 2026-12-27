@@ -1,0 +1,16 @@
+<svg width="128" height="128" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .tile { fill: #FFFFFF; stroke: #D4D4D8; }
+    .bar { fill: #0A0A0A; }
+    @media (prefers-color-scheme: dark) {
+      .tile { fill: #0B0B0D; stroke: #27272A; }
+      .bar { fill: #FAFAFA; }
+    }
+  </style>
+  <rect class="tile" x="4.5" y="4.5" width="119" height="119" rx="27.5" stroke-width="3"/>
+  <rect class="bar" x="22" y="53" width="11" height="22" rx="5.5"/>
+  <rect class="bar" x="40" y="38" width="11" height="52" rx="5.5"/>
+  <rect class="bar" x="58.5" y="24" width="11" height="80" rx="5.5"/>
+  <rect class="bar" x="77" y="38" width="11" height="52" rx="5.5"/>
+  <rect class="bar" x="95" y="53" width="11" height="22" rx="5.5"/>
+</svg>
