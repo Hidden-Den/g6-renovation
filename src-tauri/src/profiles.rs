@@ -579,16 +579,18 @@ impl ProfileStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp = path.with_extension("json.tmp");
         let serialized = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&tmp, serialized).map_err(|e| e.to_string())?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path).map_err(|e| e.to_string())
+        crate::state::atomic_write_file(path, &serialized)
+    }
+
+    /// Clear per-output active profiles and manual DSP snapshots without touching saved profiles.
+    pub fn reset_active_selections(&mut self) {
+        self.active_profile_id = None;
+        self.pending_direct_apply = false;
+        self.headphones_profile_id = None;
+        self.speakers_profile_id = None;
+        self.headphones_dsp_snapshot = None;
+        self.speakers_dsp_snapshot = None;
     }
 
     pub fn find(&self, id: &str) -> Option<&SoundProfile> {
@@ -704,9 +706,32 @@ impl ProfileStore {
         sbx: SbxState,
         eq: EqState,
     ) -> Result<SoundProfile, String> {
+        self.save_custom_with_peq(name, sbx_master, scout_mode, sbx, eq, None)
+    }
+
+    pub fn save_custom_with_peq(
+        &mut self,
+        name: &str,
+        sbx_master: bool,
+        scout_mode: bool,
+        sbx: SbxState,
+        eq: EqState,
+        parametric_eq: Option<ParametricEqPreset>,
+    ) -> Result<SoundProfile, String> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err("Profile name cannot be empty".to_string());
+        }
+        if trimmed.chars().count() > 64 {
+            return Err("Profile name is too long".to_string());
+        }
+        let lower = trimmed.to_lowercase();
+        if self
+            .profiles
+            .iter()
+            .any(|p| p.name.trim().to_lowercase() == lower)
+        {
+            return Err("A profile with this name already exists".to_string());
         }
         let id = slugify_id("custom", trimmed, &self.profiles);
         let profile = SoundProfile {
@@ -719,7 +744,7 @@ impl ProfileStore {
             scout_mode,
             sbx: sbx.normalized(),
             eq: eq.normalized(),
-            parametric_eq: None,
+            parametric_eq: parametric_eq.map(|p| p.normalized()),
             recommended_output: None,
             source: Some("user".to_string()),
         };

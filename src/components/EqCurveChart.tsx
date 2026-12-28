@@ -60,10 +60,10 @@ export function EqCurveChart({
     () =>
       BAND_SHORT_LABELS.map((_, idx) => ({
         x: bandX(idx),
-        y: gainY(bands[idx] ?? 0),
+        y: gainY((bands[idx] ?? 0) + preamp),
         db: bands[idx] ?? 0,
       })),
-    [bands]
+    [bands, preamp]
   );
 
   const linePath = useMemo(() => buildSmoothCurvePath(points), [points]);
@@ -301,7 +301,7 @@ export function PeqCurveChart({
       freqs.push(Math.exp(PEQ_LOG_MIN + (i / (count - 1)) * (PEQ_LOG_MAX - PEQ_LOG_MIN)));
     }
     const mags = evaluatePeqCurve(peq, freqs);
-    return freqs.map((f, i) => ({ hz: f, db: mags[i] ?? 0 }));
+    return freqs.map((f, i) => ({ hz: f, db: (mags[i] ?? 0) + peq.preamp }));
   }, [peq]);
 
   const yZero = gainY(0);
@@ -322,11 +322,10 @@ export function PeqCurveChart({
   const effectivePeak = useMemo(() => {
     let maxVal = -Infinity;
     for (const s of samples) {
-      const v = s.db + peq.preamp;
-      if (v > maxVal) maxVal = v;
+      if (s.db > maxVal) maxVal = s.db;
     }
     return maxVal;
-  }, [samples, peq.preamp]);
+  }, [samples]);
   const isClipping = enabled && effectivePeak > 0.05;
 
   const clientToSvg = useCallback((clientX: number, clientY: number) => {

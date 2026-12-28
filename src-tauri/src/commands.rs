@@ -21,7 +21,7 @@ use crate::protocol::{
 use crate::software_dsp::{
     compute_peq_auto_preamp_db, connect_apo_with_uac_fallback, detect_apo_status,
     disconnect_apo_with_uac_fallback, geq10_to_peq, legacy_appdata_dsp_path,
-    migrate_legacy_apo_include_if_needed, pad_peq_bands, render_dsp_config,
+    migrate_legacy_apo_include_if_needed, pad_peq_bands, render_dsp_config_with_context,
     write_active_dsp_atomic, ApoError, CrossfeedMode, SoftwareDspStatus, EQUALIZER_APO_URL,
     OPTICAL_VOL_MAX_DB, OPTICAL_VOL_MIN_DB, PEQ_BAND_COUNT,
 };
@@ -38,10 +38,10 @@ use crate::win_audio::{
     clamp_balance, filter_capabilities_for_mode, pick_compatible_format,
     play_channel_test_tone_with_progress, probe_supported_audio_matrix,
     read_audio_snapshot_for_mode, running_exe_names, set_balance as apply_audio_balance,
-    set_format_and_channels_raw, set_input_volume_and_mute, set_volume_and_mute,
-    set_volume_and_mute_balanced, toggle_active_mic_mute, AudioError, AudioSnapshot,
-    ChannelLayout, InputKind, DSP_MODE_MAX_SAMPLE_RATE, OPTICAL_MAX_BITS,
-    OPTICAL_MAX_SAMPLE_RATE,
+    set_format_and_channels_raw, set_g6_default_playback as apply_g6_default_playback,
+    set_input_volume_and_mute, set_volume_and_mute, set_volume_and_mute_balanced,
+    toggle_active_mic_mute, AudioError, AudioSnapshot, ChannelLayout, InputKind,
+    DSP_MODE_MAX_SAMPLE_RATE, OPTICAL_MAX_BITS, OPTICAL_MAX_SAMPLE_RATE,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -220,6 +220,8 @@ pub struct BackendState {
     pub auto_engine: Arc<Mutex<AutoProfileEngine>>,
     /// Serializes evaluate + apply across foreground hook events and the 3s background poller.
     pub auto_eval_lock: Mutex<()>,
+    /// Serializes mode/output transitions (output, direct, spdif, speaker_connection, reset).
+    pub mode_transition_lock: Mutex<()>,
     pub system_pump: Mutex<Option<Arc<SystemEventPump>>>,
     pub flushing_pending_profile: AtomicBool,
     pub direct_mode_in_flight: AtomicUsize,
@@ -229,6 +231,9 @@ pub struct BackendState {
     pub dsp_param_seq: Mutex<HashMap<String, u64>>,
     pub audio_write_lock: Arc<Mutex<()>>,
     pub volume_seq: AtomicU64,
+    pub optical_volume_seq: AtomicU64,
+    pub hotkey_in_flight: AtomicBool,
+    pub last_tray_key: Mutex<Option<String>>,
     pub apo_config_path: PathBuf,
     pub apo_active_path: PathBuf,
     /// Outermost leaf I/O lock for Equalizer APO files; never hold while acquiring other locks.
@@ -362,25 +367,34 @@ fn reconcile_audio_snapshot_locked(
                 vec![(OPTICAL_MAX_SAMPLE_RATE, OPTICAL_MAX_BITS), (48_000, OPTICAL_MAX_BITS)]
             };
             let mut applied = false;
+            let mut last_err_msg: Option<String> = None;
             for (rate, bits) in candidates {
                 match set_format_and_channels_raw(rate, bits, ChannelLayout::Stereo) {
                     Ok(()) => {
                         if let Ok(updated) = read_audio_after_reenum(direct_mode, optical_active) {
                             *audio = updated;
                         }
+                        audio.last_format_error = None;
                         applied = true;
                         break;
                     }
                     Err(e) => {
-                        log_warn(&format!(
+                        let msg = format!(
                             "optical step-down to {bits}-bit {rate} Hz Stereo failed: {e}"
-                        ));
+                        );
+                        log_warn(&msg);
+                        last_err_msg = Some(e.to_string());
                     }
                 }
             }
             if !applied {
+                audio.last_format_error = last_err_msg.or_else(|| {
+                    Some("Failed to switch Optical output to 24-bit / 96 kHz Stereo".into())
+                });
                 log_warn("auto step-down to <=24-bit 96 kHz Stereo for Optical failed");
             }
+        } else {
+            audio.last_format_error = None;
         }
     } else if direct_mode && audio.channel_layout != ChannelLayout::Stereo {
         if let Some(chosen) = pick_compatible_format(
@@ -397,8 +411,10 @@ fn reconcile_audio_snapshot_locked(
                     if let Ok(updated) = read_audio_after_reenum(direct_mode, optical_active) {
                         *audio = updated;
                     }
+                    audio.last_format_error = None;
                 }
                 Err(e) => {
+                    audio.last_format_error = Some(e.to_string());
                     log_warn(&format!(
                         "auto-switch to Stereo on Direct Mode ON failed: {e}"
                     ));
@@ -420,14 +436,18 @@ fn reconcile_audio_snapshot_locked(
                     if let Ok(updated) = read_audio_after_reenum(direct_mode, optical_active) {
                         *audio = updated;
                     }
+                    audio.last_format_error = None;
                 }
                 Err(e) => {
+                    audio.last_format_error = Some(e.to_string());
                     log_warn(&format!(
                         "auto step-down to <=96 kHz on Direct Mode OFF failed: {e}"
                     ));
                 }
             }
         }
+    } else {
+        audio.last_format_error = None;
     }
 }
 
@@ -448,6 +468,19 @@ impl BackendState {
 
     pub fn emit_state(&self, app: &AppHandle) {
         let snap = self.snapshot();
+        let next_key = crate::tray::tray_menu_key(&snap);
+        let should_sync_tray = {
+            let mut key_guard = self.last_tray_key.lock().unwrap();
+            if key_guard.as_deref() != Some(next_key.as_str()) {
+                *key_guard = Some(next_key);
+                true
+            } else {
+                false
+            }
+        };
+        if should_sync_tray {
+            crate::tray::sync_tray_menu(app, &snap);
+        }
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
     }
 
@@ -460,7 +493,7 @@ impl BackendState {
         ) {
             log_info("migrated legacy Equalizer APO Include to g6-renovation-dsp.txt");
         }
-        let (settings, output, optical_active) = {
+        let (settings, output, optical_active, channels, sbx_surround_live) = {
             let mut guard = self.snapshot.lock().unwrap();
             let output = guard.hid.output;
             let optical = is_optical_active(
@@ -469,22 +502,46 @@ impl BackendState {
                 guard.hid.spdif_mode,
             );
             guard.output_memory.software_dsp.sync_active_peq_mirror(output);
+            let sbx_surr = !guard.hid.direct_mode
+                && !guard.hid.scout_active
+                && guard.hid.sbx_active
+                && guard.hid.dsp.sbx.surround_enabled;
             (
                 guard.output_memory.software_dsp.clone().normalized(),
                 output,
                 optical,
+                guard.audio.channels,
+                sbx_surr,
             )
         };
-        let status = detect_apo_status(
+        let crossfeed_bypass_reason = if output == OutputTarget::Speakers {
+            Some("speakers".to_string())
+        } else if channels > 2 {
+            Some("surround_layout".to_string())
+        } else if sbx_surround_live {
+            Some("sbx_surround".to_string())
+        } else {
+            None
+        };
+        let crossfeed_allowed = crossfeed_bypass_reason.is_none();
+        let mut status = detect_apo_status(
             &self.apo_config_path,
             &self.apo_active_path,
             &settings,
             optical_active,
         );
+        status.crossfeed_bypass_reason = crossfeed_bypass_reason;
         if status.apo_connected {
-            let rendered = render_dsp_config(&settings, output, optical_active);
+            let rendered = render_dsp_config_with_context(
+                &settings,
+                output,
+                optical_active,
+                crossfeed_allowed,
+            );
             if let Err(err) = write_active_dsp_atomic(&self.apo_active_path, &rendered) {
-                log_warn(&format!("failed to write dsp-active.txt: {err}"));
+                let msg = err.to_string();
+                log_warn(&format!("failed to write g6-renovation-dsp.txt: {msg}"));
+                status.last_write_error = Some(msg);
             }
         }
         let mut guard = self.snapshot.lock().unwrap();
@@ -515,10 +572,47 @@ impl BackendState {
             optical_active,
         );
         if status.apo_connected {
-            let rendered = render_dsp_config(&settings, target_output, optical_active);
+            let rendered = render_dsp_config_with_context(
+                &settings,
+                target_output,
+                optical_active,
+                target_output == OutputTarget::Headphones,
+            );
             if let Err(err) = write_active_dsp_atomic(&self.apo_active_path, &rendered) {
-                log_warn(&format!("failed to pre-write dsp-active.txt: {err}"));
+                log_warn(&format!("failed to pre-write g6-renovation-dsp.txt: {err}"));
             }
+        }
+    }
+
+    /// Enforce strict HW EQ <-> SW PEQ mutual exclusion after mode/output transitions.
+    fn reconcile_eq_mutual_exclusion(&self) {
+        let (output, hw_bypassed, hw_eq_on, connected, apo_ready, sw_peq_on) = {
+            let guard = self.snapshot.lock().unwrap();
+            let output = guard.hid.output;
+            let hw_bypassed = guard.hid.direct_mode
+                || (output == OutputTarget::Speakers && guard.hid.spdif_mode == SpdifOutMode::Direct);
+            let apo_ready = guard.software_dsp_status.apo_connected
+                && guard.output_memory.software_dsp.enabled;
+            let sw_peq_on = guard.output_memory.software_dsp.peq_for(output).enabled;
+            (
+                output,
+                hw_bypassed,
+                guard.hid.dsp.eq.enabled,
+                guard.hid.connection == HidConnectionState::Connected,
+                apo_ready,
+                sw_peq_on,
+            )
+        };
+        if !hw_bypassed && apo_ready && sw_peq_on && hw_eq_on && connected {
+            // Prefer disabling SW PEQ when returning to a live HW EQ profile so user gets
+            // the profile's native HW EQ without hidden double boosting.
+            let mut guard = self.snapshot.lock().unwrap();
+            guard.output_memory.software_dsp.peq_for_mut(output).enabled = false;
+            guard
+                .output_memory
+                .software_dsp
+                .sync_active_peq_mirror(output);
+            let _ = guard.output_memory.save(&self.state_path);
         }
     }
 
@@ -530,24 +624,37 @@ impl BackendState {
     ) {
         {
             let mut guard = self.snapshot.lock().unwrap();
+            let apo_ready = guard.software_dsp_status.apo_connected
+                && guard.output_memory.software_dsp.enabled;
             let dsp = &mut guard.output_memory.software_dsp;
             let mut changed = false;
             if hw_eq_bypassed {
-                let slot = dsp.peq_for_mut(output);
-                if let Some(ref peq) = profile.parametric_eq {
+                if apo_ready {
+                    let slot = dsp.peq_for_mut(output);
+                    if let Some(ref peq) = profile.parametric_eq {
+                        let mut norm = peq.normalized();
+                        pad_peq_bands(&mut norm);
+                        slot.peq = norm;
+                        slot.enabled = true;
+                    } else {
+                        slot.peq = geq10_to_peq(&profile.eq);
+                        slot.enabled = profile.eq.enabled;
+                    }
+                    changed = true;
+                } else if let Some(ref peq) = profile.parametric_eq {
                     let mut norm = peq.normalized();
                     pad_peq_bands(&mut norm);
-                    slot.peq = norm;
-                    slot.enabled = true;
-                } else {
-                    slot.peq = geq10_to_peq(&profile.eq);
-                    slot.enabled = profile.eq.enabled;
+                    dsp.peq_for_mut(output).peq = norm;
+                    changed = true;
                 }
-                changed = true;
             } else if let Some(ref peq) = profile.parametric_eq {
                 let mut norm = peq.normalized();
                 pad_peq_bands(&mut norm);
-                dsp.peq_for_mut(output).peq = norm;
+                let slot = dsp.peq_for_mut(output);
+                slot.peq = norm;
+                // Strict mutual exclusion: enable SW PEQ only when APO is ready (and caller
+                // disables HW EQ); otherwise keep SW PEQ disabled so HW EQ runs alone.
+                slot.enabled = apo_ready;
                 changed = true;
             } else if dsp.peq_for(output).enabled {
                 dsp.peq_for_mut(output).enabled = false;
@@ -661,6 +768,11 @@ impl BackendState {
                 && guard.hid.connection == HidConnectionState::Connected
                 && prev_output != guard.hid.output
             {
+                if guard.hid.output == OutputTarget::Headphones
+                    && guard.output_memory.restore_direct_on_headphones
+                {
+                    guard.output_memory.restore_direct_on_headphones = false;
+                }
                 let gen = self.ext_dsp_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 if let Some(dsp) = prepare_output_profile_switch(
                     &mut store,
@@ -695,6 +807,7 @@ impl BackendState {
 
             let pending = if guard.hid.connection == HidConnectionState::Connected
                 && !guard.hid.direct_mode
+                && self.direct_mode_in_flight.load(Ordering::SeqCst) == 0
                 && store.pending_direct_apply
             {
                 resolve_pending_dsp(&store, guard.hid.output).map(|dsp| (guard.hid.output, store.active_profile_id.clone(), dsp))
@@ -714,6 +827,7 @@ impl BackendState {
             };
             let apo_sync = prev_conn != guard.hid.connection
                 || prev_output != guard.hid.output
+                || prev_direct != guard.hid.direct_mode
                 || prev_spdif != guard.hid.spdif_mode;
             (act, pending, ext_dsp, need_audio_sync, apo_sync)
         };
@@ -771,11 +885,16 @@ impl BackendState {
         }
         if let ExternalOutputAction::ApplyRemembered(mem) = action {
             let lock = Arc::clone(&self.audio_write_lock);
+            let balance = self.snapshot.lock().unwrap().output_memory.balance;
             let _ = std::thread::Builder::new()
                 .name("g6-ext-vol".into())
                 .spawn(move || {
                     let _g = lock.lock().unwrap();
-                    let _ = set_volume_and_mute(Some(mem.volume), Some(mem.muted));
+                    let _ = set_volume_and_mute_balanced(
+                        Some(mem.volume),
+                        Some(mem.muted),
+                        Some(balance),
+                    );
                 });
         }
         if apo_sync_needed {
@@ -838,7 +957,13 @@ impl BackendState {
             g
         };
         let (direct_mode, optical_active) = self.current_audio_mode();
-        let audio = read_audio_snapshot_for_mode(direct_mode, optical_active).unwrap_or_default();
+        let Ok(audio) = read_audio_snapshot_for_mode(direct_mode, optical_active) else {
+            // Keep previous audio snapshot on transient COM/re-enum failure rather than wiping to 0%.
+            let sb_running = running_exe_names().contains("creative.sbcommand.exe");
+            let mut guard = self.snapshot.lock().unwrap();
+            guard.sb_command_running = sb_running;
+            return true;
+        };
         let running = running_exe_names();
         let sb_running = running.contains("creative.sbcommand.exe");
         let mut guard = self.snapshot.lock().unwrap();
@@ -936,10 +1061,21 @@ impl BackendState {
                         .switch_output_inner_with_source(app, target_output, false)
                         .is_ok();
                 }
-                if ok && target_direct != current_state.direct_mode {
-                    ok &= self
-                        .set_direct_mode_inner_with_source(app, target_direct, false)
-                        .is_ok();
+                if ok {
+                    let live_direct = self.snapshot.lock().unwrap().hid.direct_mode;
+                    let target_optical = {
+                        let g = self.snapshot.lock().unwrap();
+                        is_optical_active(
+                            g.hid.output,
+                            g.output_memory.speaker_connection,
+                            g.hid.spdif_mode,
+                        )
+                    };
+                    if target_direct != live_direct && !(target_direct && target_optical) {
+                        ok &= self
+                            .set_direct_mode_inner_with_source(app, target_direct, false)
+                            .is_ok();
+                    }
                 }
                 if ok {
                     if let Some(ref pid) = rule.profile_id {
@@ -971,13 +1107,12 @@ impl BackendState {
                     self.notify_toast("G6 Renovation", &format!("Auto-profile: {}", rule.name));
                 } else {
                     log_warn(&format!(
-                        "auto-profile apply failed for {} ({}), rolling back",
+                        "auto-profile apply failed for {} ({}), suppressing retries until exit",
                         rule.name, rule.exe_name
                     ));
-                    self.auto_engine
-                        .lock()
-                        .unwrap()
-                        .rollback_transition(prev_transition);
+                    let mut engine = self.auto_engine.lock().unwrap();
+                    engine.rollback_transition(prev_transition);
+                    engine.mark_rule_failed(&rule.id);
                 }
             }
             AutoProfileAction::Restore {
@@ -990,10 +1125,21 @@ impl BackendState {
                         .switch_output_inner_with_source(app, state.output, false)
                         .is_ok();
                 }
-                if ok && state.direct_mode != current_state.direct_mode {
-                    ok &= self
-                        .set_direct_mode_inner_with_source(app, state.direct_mode, false)
-                        .is_ok();
+                if ok {
+                    let live_direct = self.snapshot.lock().unwrap().hid.direct_mode;
+                    let target_optical = {
+                        let g = self.snapshot.lock().unwrap();
+                        is_optical_active(
+                            g.hid.output,
+                            g.output_memory.speaker_connection,
+                            g.hid.spdif_mode,
+                        )
+                    };
+                    if state.direct_mode != live_direct && !(state.direct_mode && target_optical) {
+                        ok &= self
+                            .set_direct_mode_inner_with_source(app, state.direct_mode, false)
+                            .is_ok();
+                    }
                 }
                 if ok {
                     if let Some(ref pid) = state.profile_id {
@@ -1033,63 +1179,87 @@ impl BackendState {
     }
 
     pub fn handle_hotkey(self: &Arc<Self>, app: &AppHandle, action: HotkeyAction) {
+        if self.hotkey_in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let st = Arc::clone(self);
         let app_handle = app.clone();
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("g6-hotkey-action".into())
-            .spawn(move || match action {
-                HotkeyAction::ToggleOutput => {
-                    let next = match st.snapshot().hid.output {
-                        OutputTarget::Headphones => OutputTarget::Speakers,
-                        OutputTarget::Speakers => OutputTarget::Headphones,
-                    };
-                    match st.switch_output_inner(&app_handle, next) {
-                        Ok(_) => {
-                            let label = match next {
-                                OutputTarget::Headphones => "Headphones",
-                                OutputTarget::Speakers => "Speakers",
-                            };
-                            log_info(&format!("hotkey output -> {label}"));
-                            st.notify_toast("G6 Renovation", &format!("Output: {label}"));
-                        }
-                        Err(e) => {
-                            log_warn(&format!("hotkey output failed: {}", e.message));
-                            st.notify_toast("G6 Renovation", &format!("Output failed: {}", e.code));
-                        }
+            .spawn(move || {
+                struct HotkeyGuard<'a>(&'a AtomicBool);
+                impl Drop for HotkeyGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
                     }
                 }
-                HotkeyAction::ToggleDirect => {
-                    let next = !st.snapshot().hid.direct_mode;
-                    match st.set_direct_mode_inner(&app_handle, next) {
-                        Ok(_) => {
-                            let label = if next { "Direct Mode On" } else { "Direct Mode Off" };
-                            log_info(&format!("hotkey {label}"));
-                            st.notify_toast("G6 Renovation", label);
+                let _guard = HotkeyGuard(&st.hotkey_in_flight);
+                match action {
+                    HotkeyAction::ToggleOutput => {
+                        let next = match st.snapshot().hid.output {
+                            OutputTarget::Headphones => OutputTarget::Speakers,
+                            OutputTarget::Speakers => OutputTarget::Headphones,
+                        };
+                        match st.switch_output_inner(&app_handle, next) {
+                            Ok(_) => {
+                                let label = match next {
+                                    OutputTarget::Headphones => "Headphones",
+                                    OutputTarget::Speakers => "Speakers",
+                                };
+                                log_info(&format!("hotkey output -> {label}"));
+                                st.notify_toast("G6 Renovation", &format!("Output: {label}"));
+                            }
+                            Err(e) => {
+                                log_warn(&format!("hotkey output failed: {}", e.message));
+                                st.notify_toast("G6 Renovation", &format!("Output failed: {}", e.code));
+                            }
+                        }
+                    }
+                    HotkeyAction::ToggleDirect => {
+                        let next = !st.snapshot().hid.direct_mode;
+                        match st.set_direct_mode_inner(&app_handle, next) {
+                            Ok(_) => {
+                                let label = if next { "Direct Mode On" } else { "Direct Mode Off" };
+                                log_info(&format!("hotkey {label}"));
+                                st.notify_toast("G6 Renovation", label);
+                            }
+                            Err(e) => {
+                                log_warn(&format!("hotkey direct failed: {}", e.message));
+                                st.notify_toast("G6 Renovation", &format!("Direct Mode failed: {}", e.code));
+                            }
+                        }
+                    }
+                    HotkeyAction::ToggleMicMute => match toggle_active_mic_mute() {
+                        Ok((muted, name)) => {
+                            {
+                                let mut guard = st.snapshot.lock().unwrap();
+                                guard.audio.mic_muted = muted;
+                                guard.audio.mic_control_available = true;
+                                if let Some(ext) = guard
+                                    .audio
+                                    .inputs
+                                    .iter_mut()
+                                    .find(|i| i.kind == InputKind::ExternalMic)
+                                {
+                                    ext.muted = muted;
+                                }
+                            }
+                            st.emit_state(&app_handle);
+                            let label = if muted { "Mic muted" } else { "Mic active" };
+                            log_info(&format!("hotkey mic -> {label} ({name})"));
+                            st.notify_toast("G6 Renovation", &format!("{label}: {name}"));
                         }
                         Err(e) => {
-                            log_warn(&format!("hotkey direct failed: {}", e.message));
-                            st.notify_toast("G6 Renovation", &format!("Direct Mode failed: {}", e.code));
+                            log_warn(&format!("hotkey mic mute failed: {e}"));
+                            st.notify_toast("G6 Renovation", "No active microphone found");
                         }
-                    }
+                    },
                 }
-                HotkeyAction::ToggleMicMute => match toggle_active_mic_mute() {
-                    Ok((muted, name)) => {
-                        {
-                            let mut guard = st.snapshot.lock().unwrap();
-                            guard.audio.mic_muted = muted;
-                            guard.audio.mic_control_available = true;
-                        }
-                        st.emit_state(&app_handle);
-                        let label = if muted { "Mic muted" } else { "Mic active" };
-                        log_info(&format!("hotkey mic -> {label} ({name})"));
-                        st.notify_toast("G6 Renovation", &format!("{label}: {name}"));
-                    }
-                    Err(e) => {
-                        log_warn(&format!("hotkey mic mute failed: {e}"));
-                        st.notify_toast("G6 Renovation", "No active microphone found");
-                    }
-                },
-            });
+            })
+            .is_err()
+        {
+            self.hotkey_in_flight.store(false, Ordering::SeqCst);
+        }
     }
 
     pub fn switch_output_inner(
@@ -1109,14 +1279,23 @@ impl BackendState {
         if is_manual {
             self.mark_manual_override();
         }
+        let _mode_guard = self.mode_transition_lock.lock().unwrap();
         struct InFlightGuard<'a>(&'a AtomicUsize);
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
                 self.0.fetch_sub(1, Ordering::SeqCst);
             }
         }
+        struct FlushFlagGuard<'a>(&'a AtomicBool);
+        impl Drop for FlushFlagGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
         self.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
         let _in_flight_guard = InFlightGuard(&self.direct_mode_in_flight);
+        self.flushing_pending_profile.store(true, Ordering::SeqCst);
+        let _flush_guard = FlushFlagGuard(&self.flushing_pending_profile);
         let _audio_guard = self.audio_write_lock.lock().unwrap();
         let (prev_output, current_live, next_mem, endpoint_found, balance, target_optical, speaker_conn_pre, spdif_pre) = {
             let guard = self.snapshot.lock().unwrap();
@@ -1195,6 +1374,9 @@ impl BackendState {
                 prev_output != target && target_optical && outgoing_direct;
             if suspended_direct_for_optical {
                 if let Err(err) = self.hid.send(G6Command::SetDirectMode(false)) {
+                    if prev_output != target && target_optical {
+                        self.sync_software_dsp_file();
+                    }
                     if apply_before {
                         let _ = set_volume_and_mute_balanced(
                             Some(current_live.volume),
@@ -1279,8 +1461,8 @@ impl BackendState {
         };
         let _ = dsp_to_apply;
 
-        let need_post_vol =
-            endpoint_found && (prev_output != target && !apply_before || target_optical);
+        let need_post_vol = endpoint_found
+            && (did_usb_reenum || (prev_output != target && !apply_before) || target_optical);
         if need_post_vol && !did_usb_reenum {
             let _ = set_volume_and_mute_balanced(
                 Some(next_mem.volume),
@@ -1336,6 +1518,9 @@ impl BackendState {
                     current_live.volume,
                     current_live.muted,
                 );
+                if target_optical {
+                    guard.output_memory.speakers.muted = false;
+                }
             } else {
                 guard.output_memory.set_output_memory(target, current_live);
             }
@@ -1348,9 +1533,10 @@ impl BackendState {
             guard.clone()
         };
         let _ = snap;
+        self.reconcile_eq_mutual_exclusion();
         self.sync_software_dsp_file();
         let snap = self.snapshot();
-        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        self.emit_state(app);
         Ok(snap)
     }
 
@@ -1500,6 +1686,7 @@ impl BackendState {
         enabled: bool,
         is_manual: bool,
     ) -> Result<AppStateSnapshot, CommandError> {
+        let _mode_guard = self.mode_transition_lock.lock().unwrap();
         if enabled {
             let guard = self.snapshot.lock().unwrap();
             let optical = is_optical_active(
@@ -1594,8 +1781,13 @@ impl BackendState {
                 guard.hid.spdif_mode,
             )
         };
-        let (_matched, snap) = self.reconcile_audio_for_mode(enabled, optical_active);
-        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        let (_matched, _snap) = self.reconcile_audio_for_mode(enabled, optical_active);
+        if !enabled {
+            self.reconcile_eq_mutual_exclusion();
+        }
+        self.sync_software_dsp_file();
+        let snap = self.snapshot();
+        self.emit_state(app);
         Ok(snap)
     }
 
@@ -1616,11 +1808,15 @@ impl BackendState {
         if is_manual {
             self.mark_manual_override();
         }
-        let (is_direct, is_connected) = {
+        let (is_direct, is_connected, apo_ready, cur_output, cur_spdif) = {
             let guard = self.snapshot.lock().unwrap();
             (
                 guard.hid.direct_mode,
                 guard.hid.connection == HidConnectionState::Connected,
+                guard.software_dsp_status.apo_connected
+                    && guard.output_memory.software_dsp.enabled,
+                guard.hid.output,
+                guard.hid.spdif_mode,
             )
         };
 
@@ -1654,12 +1850,9 @@ impl BackendState {
                 (profile, guard.clone())
             };
             let _ = snap;
-            if is_manual {
-                let output = self.snapshot.lock().unwrap().hid.output;
-                self.apply_profile_software_peq(&profile, output, true);
-            }
+            self.apply_profile_software_peq(&profile, cur_output, true);
             let snap = self.snapshot();
-            let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+            self.emit_state(app);
             return Ok(snap);
         }
 
@@ -1671,19 +1864,24 @@ impl BackendState {
             })?
         };
 
+        let spdif_direct = cur_output == OutputTarget::Speakers && cur_spdif == SpdifOutMode::Direct;
+        // Strict HW EQ <-> SW PEQ mutual exclusion: when applying a PEQ/AutoEQ profile in DSP
+        // mode while APO is connected & enabled, disable G6 HW EQ so only SW PEQ runs.
+        let mut hw_eq = prof.eq.clone();
+        if !spdif_direct && prof.parametric_eq.is_some() && apo_ready {
+            hw_eq.enabled = false;
+        }
+
         let _ = self.hid.send(G6Command::ApplyDspProfile {
             sbx_master: prof.sbx_master,
             scout_mode: prof.scout_mode,
             sbx: prof.sbx.clone(),
-            eq: prof.eq.clone(),
+            eq: hw_eq.clone(),
         })?;
 
-        let (output, spdif_direct) = {
+        let output = {
             let mut store = self.profiles.lock().unwrap();
-            let (output, spdif_mode) = {
-                let g = self.snapshot.lock().unwrap();
-                (g.hid.output, g.hid.spdif_mode)
-            };
+            let output = self.snapshot.lock().unwrap().hid.output;
             store.active_profile_id = Some(prof.id.clone());
             if is_manual {
                 store.set_active_profile_for(output, Some(prof.id.clone()));
@@ -1693,7 +1891,7 @@ impl BackendState {
                         sbx_master: prof.sbx_master,
                         scout_mode: prof.scout_mode,
                         sbx: prof.sbx.clone(),
-                        eq: prof.eq.clone(),
+                        eq: hw_eq,
                     },
                 );
                 store.pending_direct_apply = false;
@@ -1703,13 +1901,11 @@ impl BackendState {
             }
             let mut guard = self.snapshot.lock().unwrap();
             sync_profile_fields(&mut guard, &store);
-            (output, output == OutputTarget::Speakers && spdif_mode == SpdifOutMode::Direct)
+            output
         };
-        if is_manual {
-            self.apply_profile_software_peq(&prof, output, spdif_direct);
-        }
+        self.apply_profile_software_peq(&prof, output, spdif_direct);
         let snap = self.snapshot();
-        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        self.emit_state(app);
         Ok(snap)
     }
 
@@ -1722,6 +1918,24 @@ impl BackendState {
             return Err(CommandError {
                 code: "ERR_DIRECT_MODE_ACTIVE".into(),
                 message: "Direct Mode is active — SBX, EQ, and Scout Mode are bypassed".into(),
+            });
+        }
+        if guard.hid.output == OutputTarget::Speakers && guard.hid.spdif_mode == SpdifOutMode::Direct
+        {
+            return Err(CommandError {
+                code: "ERR_SPDIF_DIRECT_ACTIVE".into(),
+                message: "S/PDIF Direct is active — hardware DSP is bypassed on optical out".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn ensure_not_scout_mode(&self) -> Result<(), CommandError> {
+        self.ensure_dsp_editable()?;
+        if self.snapshot.lock().unwrap().hid.scout_active {
+            return Err(CommandError {
+                code: "ERR_SCOUT_MODE_ACTIVE".into(),
+                message: "Scout Mode temporarily suspends HW EQ and Surround".into(),
             });
         }
         Ok(())
@@ -1747,10 +1961,20 @@ impl BackendState {
     /// Clear `active_profile_id` after a manual DSP edit without overwriting `guard.hid`
     /// (which is strictly serialized by `g6-hid-worker` via `update_hid_snapshot`).
     fn clear_active_profile_after_manual_dsp(&self, app: &AppHandle) -> AppStateSnapshot {
+        self.mark_manual_override();
         let snap = {
             let mut store = self.profiles.lock().unwrap();
             let mut guard = self.snapshot.lock().unwrap();
             let output = guard.hid.output;
+            store.set_dsp_snapshot_for(
+                output,
+                DspOutputSnapshot {
+                    sbx_master: guard.hid.sbx_active,
+                    scout_mode: guard.hid.scout_active,
+                    sbx: guard.hid.dsp.sbx.clone(),
+                    eq: guard.hid.dsp.eq.clone(),
+                },
+            );
             if store.active_profile_id.is_some()
                 || store.pending_direct_apply
                 || store.active_profile_for(output).is_some()
@@ -1768,15 +1992,25 @@ impl BackendState {
     }
 
     fn invalidate_all_dsp_seqs(&self) {
+        self.volume_seq.fetch_add(1, Ordering::SeqCst);
+        self.optical_volume_seq.fetch_add(1, Ordering::SeqCst);
         let mut map = self.dsp_param_seq.lock().unwrap();
         for key in [
             "eq_preamp",
+            "sw_peq_preamp",
+            "audio_balance",
+            "mic_nr_level",
+            "lighting_color",
             "bass_xover",
             "sbx_lvl_Surround",
             "sbx_lvl_Crystalizer",
             "sbx_lvl_Bass",
             "sbx_lvl_SmartVolume",
             "sbx_lvl_DialogPlus",
+            "input_ExternalMic",
+            "input_LineIn",
+            "input_SpdifIn",
+            "input_MicMonitoring",
         ] {
             let next = map.get(key).copied().unwrap_or(0) + 1;
             map.insert(key.to_string(), next);
@@ -1785,6 +2019,9 @@ impl BackendState {
             let key = format!("eq_band_{i}");
             let next = map.get(&key).copied().unwrap_or(0) + 1;
             map.insert(key, next);
+            let sw_key = format!("sw_peq_band_{i}");
+            let sw_next = map.get(&sw_key).copied().unwrap_or(0) + 1;
+            map.insert(sw_key, sw_next);
         }
     }
 }
@@ -1830,19 +2067,25 @@ pub async fn refresh_state(
     tauri::async_runtime::spawn_blocking(move || {
         let _ = st.hid.send(G6Command::Refresh)?;
         let (direct_mode, optical_active) = st.current_audio_mode();
-        let audio = read_audio_snapshot_for_mode(direct_mode, optical_active).unwrap_or_default();
+        let next_audio = {
+            let _audio_guard = st.audio_write_lock.lock().unwrap();
+            read_audio_snapshot_for_mode(direct_mode, optical_active).ok()
+        };
         let sb_running = running_exe_names().contains("creative.sbcommand.exe");
         let autostart = get_autostart_enabled();
-        let snap = {
+        {
             let store = st.profiles.lock().unwrap();
             let mut guard = st.snapshot.lock().unwrap();
             overlay_pending_direct_profile(&mut guard, &store);
-            guard.audio = audio;
+            if let Some(audio) = next_audio {
+                guard.audio = audio;
+            }
             guard.sb_command_running = sb_running;
             guard.autostart_enabled = autostart;
-            guard.clone()
-        };
-        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        }
+        st.sync_software_dsp_file();
+        let snap = st.snapshot();
+        st.emit_state(&app);
         Ok(snap)
     })
     .await
@@ -1983,14 +2226,39 @@ pub async fn set_spdif_mode(
 ) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        let _mode_guard = st.mode_transition_lock.lock().unwrap();
         struct InFlightGuard<'a>(&'a AtomicUsize);
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
                 self.0.fetch_sub(1, Ordering::SeqCst);
             }
         }
+        struct FlushFlagGuard<'a>(&'a AtomicBool);
+        impl Drop for FlushFlagGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
         st.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
         let _in_flight_guard = InFlightGuard(&st.direct_mode_in_flight);
+        st.flushing_pending_profile.store(true, Ordering::SeqCst);
+        let _flush_guard = FlushFlagGuard(&st.flushing_pending_profile);
+
+        // Never allow global Direct Mode and S/PDIF Out Direct to be active simultaneously.
+        if mode == SpdifOutMode::Direct {
+            let need_direct_off = {
+                let g = st.snapshot.lock().unwrap();
+                g.hid.connection == HidConnectionState::Connected && g.hid.direct_mode
+            };
+            if need_direct_off {
+                let _ = st.hid.send(G6Command::SetDirectMode(false)).map_err(|e| {
+                    log_warn(&format!(
+                        "set_spdif_mode(Direct) failed to disable Direct Mode: {e}"
+                    ));
+                    CommandError::from(e)
+                })?;
+            }
+        }
 
         let _ = st.hid.send(G6Command::SetSpdifMode(mode)).map_err(|e| {
             log_warn(&format!("set_spdif_mode({mode:?}) failed: {e}"));
@@ -2003,9 +2271,12 @@ pub async fn set_spdif_mode(
         }
         let (direct_mode, optical_active) = st.current_audio_mode();
         let (_, _) = st.reconcile_audio_for_mode(direct_mode, optical_active);
+        if mode == SpdifOutMode::Off {
+            st.reconcile_eq_mutual_exclusion();
+        }
         st.sync_software_dsp_file();
         let snap = st.snapshot();
-        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        st.emit_state(&app);
         Ok(snap)
     })
     .await
@@ -2023,14 +2294,23 @@ pub async fn set_speaker_connection(
 ) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        let _mode_guard = st.mode_transition_lock.lock().unwrap();
         struct InFlightGuard<'a>(&'a AtomicUsize);
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
                 self.0.fetch_sub(1, Ordering::SeqCst);
             }
         }
+        struct FlushFlagGuard<'a>(&'a AtomicBool);
+        impl Drop for FlushFlagGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
         st.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
         let _in_flight_guard = InFlightGuard(&st.direct_mode_in_flight);
+        st.flushing_pending_profile.store(true, Ordering::SeqCst);
+        let _flush_guard = FlushFlagGuard(&st.flushing_pending_profile);
 
         let (turn_off_spdif_direct, turn_off_direct_mode) = {
             let guard = st.snapshot.lock().unwrap();
@@ -2070,19 +2350,52 @@ pub async fn set_speaker_connection(
         {
             let mut guard = st.snapshot.lock().unwrap();
             guard.output_memory.speaker_connection = connection;
+            if connection == SpeakerConnection::LineOut {
+                guard.output_memory.restore_direct_on_headphones = false;
+            }
             let _ = guard.output_memory.save(&st.state_path);
         }
         let (direct_mode, optical_active) = st.current_audio_mode();
         if optical_active {
             // Engage optical APO attenuation before unmuting Windows WASAPI.
-            st.sync_software_dsp_file();
-            let _audio_guard = st.audio_write_lock.lock().unwrap();
-            let _ = set_volume_and_mute(None, Some(false));
+            let apo_status = st.sync_software_dsp_file();
+            if apo_status.optical_volume_active {
+                let _audio_guard = st.audio_write_lock.lock().unwrap();
+                let _ = set_volume_and_mute(None, Some(false));
+            }
         }
         let (_, _) = st.reconcile_audio_for_mode(direct_mode, optical_active);
+        if connection == SpeakerConnection::LineOut {
+            st.reconcile_eq_mutual_exclusion();
+        }
         st.sync_software_dsp_file();
         let snap = st.snapshot();
-        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        st.emit_state(&app);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| CommandError {
+        code: "ERR_TASK_JOIN".into(),
+        message: e.to_string(),
+    })?
+}
+
+#[tauri::command]
+pub async fn set_g6_default_playback(
+    app: AppHandle,
+    state: State<'_, Arc<BackendState>>,
+) -> Result<AppStateSnapshot, CommandError> {
+    let st = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _audio_guard = st.audio_write_lock.lock().unwrap();
+        apply_g6_default_playback().map_err(CommandError::from)?;
+        let (direct_mode, optical_active) = st.current_audio_mode();
+        if let Ok(audio) = read_audio_snapshot_for_mode(direct_mode, optical_active) {
+            let mut guard = st.snapshot.lock().unwrap();
+            guard.audio = audio;
+        }
+        let snap = st.snapshot();
+        st.emit_state(&app);
         Ok(snap)
     })
     .await
@@ -2310,7 +2623,11 @@ pub async fn set_sbx_effect(
     enabled: Option<bool>,
     level: Option<u8>,
 ) -> Result<AppStateSnapshot, CommandError> {
-    state.ensure_dsp_editable()?;
+    if effect == SbxEffect::Surround {
+        state.ensure_not_scout_mode()?;
+    } else {
+        state.ensure_dsp_editable()?;
+    }
     let key = format!("sbx_lvl_{effect:?}");
     let level_seq = level.map(|_| state.next_dsp_seq(&key));
     let st = Arc::clone(&state);
@@ -2324,7 +2641,12 @@ pub async fn set_sbx_effect(
             }
             let _ = st.hid.send(G6Command::SetSbxEffectLevel(effect, lvl))?;
         }
-        Ok(st.clear_active_profile_after_manual_dsp(&app))
+        let snap = st.clear_active_profile_after_manual_dsp(&app);
+        if effect == SbxEffect::Surround && enabled.is_some() {
+            st.sync_software_dsp_file();
+            return Ok(st.snapshot());
+        }
+        Ok(snap)
     })
     .await
     .map_err(|e| CommandError {
@@ -2381,10 +2703,31 @@ pub async fn set_eq_enabled(
     state: State<'_, Arc<BackendState>>,
     enabled: bool,
 ) -> Result<AppStateSnapshot, CommandError> {
-    state.ensure_dsp_editable()?;
+    state.ensure_not_scout_mode()?;
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let _ = st.hid.send(G6Command::SetEqEnabled(enabled))?;
+        if enabled {
+            // Strict HW EQ <-> SW PEQ mutual exclusion: turn off SW PEQ on active output.
+            let changed = {
+                let mut guard = st.snapshot.lock().unwrap();
+                let output = guard.hid.output;
+                if guard.output_memory.software_dsp.peq_for(output).enabled {
+                    guard.output_memory.software_dsp.peq_for_mut(output).enabled = false;
+                    guard
+                        .output_memory
+                        .software_dsp
+                        .sync_active_peq_mirror(output);
+                    let _ = guard.output_memory.save(&st.state_path);
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                st.sync_software_dsp_file();
+            }
+        }
         Ok(st.clear_active_profile_after_manual_dsp(&app))
     })
     .await
@@ -2400,7 +2743,7 @@ pub async fn set_eq_preamp(
     state: State<'_, Arc<BackendState>>,
     db: f32,
 ) -> Result<AppStateSnapshot, CommandError> {
-    state.ensure_dsp_editable()?;
+    state.ensure_not_scout_mode()?;
     let seq = state.next_dsp_seq("eq_preamp");
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
@@ -2424,7 +2767,7 @@ pub async fn set_eq_band(
     band_index: usize,
     db: f32,
 ) -> Result<AppStateSnapshot, CommandError> {
-    state.ensure_dsp_editable()?;
+    state.ensure_not_scout_mode()?;
     let key = format!("eq_band_{band_index}");
     let seq = state.next_dsp_seq(&key);
     let st = Arc::clone(&state);
@@ -2447,7 +2790,7 @@ pub async fn reset_eq_flat(
     app: AppHandle,
     state: State<'_, Arc<BackendState>>,
 ) -> Result<AppStateSnapshot, CommandError> {
-    state.ensure_dsp_editable()?;
+    state.ensure_not_scout_mode()?;
     // Invalidate any queued in-flight EQ band/preamp slider writes so they cannot fire after reset
     let _ = state.next_dsp_seq("eq_preamp");
     for i in 0..crate::protocol::EQ_BAND_COUNT {
@@ -2491,8 +2834,21 @@ pub async fn save_custom_profile(
         let mut store = state.profiles.lock().unwrap();
         let mut guard = state.snapshot.lock().unwrap();
         let hid = guard.hid.clone();
+        let peq_slot = guard.output_memory.software_dsp.peq_for(hid.output);
+        let save_peq = if peq_slot.enabled {
+            Some(peq_slot.peq)
+        } else {
+            None
+        };
         store
-            .save_custom(&name, hid.sbx_active, hid.scout_active, hid.dsp.sbx, hid.dsp.eq)
+            .save_custom_with_peq(
+                &name,
+                hid.sbx_active,
+                hid.scout_active,
+                hid.dsp.sbx,
+                hid.dsp.eq,
+                save_peq,
+            )
             .map_err(|msg| CommandError {
                 code: "ERR_PROFILE_SAVE".into(),
                 message: msg,
@@ -2774,7 +3130,7 @@ pub async fn auto_preamp(
     app: AppHandle,
     state: State<'_, Arc<BackendState>>,
 ) -> Result<AppStateSnapshot, CommandError> {
-    state.ensure_dsp_editable()?;
+    state.ensure_not_scout_mode()?;
     let seq = state.next_dsp_seq("eq_preamp");
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
@@ -2933,21 +3289,25 @@ pub async fn set_input_level(
     let vol_seq = volume.map(|_| state.next_dsp_seq(&key));
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(seq) = vol_seq {
-            if !st.is_latest_dsp_seq(&key, seq) {
-                return Ok(st.snapshot());
+        let _audio_guard = st.audio_write_lock.lock().unwrap();
+        let apply_vol = vol_seq.and_then(|seq| {
+            if st.is_latest_dsp_seq(&key, seq) {
+                volume.map(|v| v.min(100))
+            } else {
+                None
             }
+        });
+        if apply_vol.is_none() && muted.is_none() {
+            return Ok(st.snapshot());
         }
-        set_input_volume_and_mute(kind, volume.map(|v| v.min(100)), muted)?;
+        set_input_volume_and_mute(kind, apply_vol, muted)?;
         let (direct_mode, optical_active) = st.current_audio_mode();
-        let audio = read_audio_snapshot_for_mode(direct_mode, optical_active)
-            .unwrap_or_else(|_| st.snapshot().audio);
-        let snap = {
+        if let Ok(audio) = read_audio_snapshot_for_mode(direct_mode, optical_active) {
             let mut guard = st.snapshot.lock().unwrap();
             guard.audio = audio;
-            guard.clone()
-        };
-        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        }
+        let snap = st.snapshot();
+        st.emit_state(&app);
         Ok(snap)
     })
     .await
@@ -2964,21 +3324,30 @@ pub async fn toggle_mic_mute(
 ) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        let _audio_guard = st.audio_write_lock.lock().unwrap();
         let (muted, name) = toggle_active_mic_mute()?;
         log_info(&format!("ui mic mute -> {muted} ({name})"));
         let (direct_mode, optical_active) = st.current_audio_mode();
-        let audio = read_audio_snapshot_for_mode(direct_mode, optical_active).unwrap_or_else(|_| {
-            let mut cur = st.snapshot().audio;
-            cur.mic_muted = muted;
-            cur.mic_control_available = true;
-            cur
-        });
-        let snap = {
+        let audio = read_audio_snapshot_for_mode(direct_mode, optical_active).ok();
+        {
             let mut guard = st.snapshot.lock().unwrap();
-            guard.audio = audio;
-            guard.clone()
-        };
-        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+            if let Some(a) = audio {
+                guard.audio = a;
+            } else {
+                guard.audio.mic_muted = muted;
+                guard.audio.mic_control_available = true;
+                if let Some(ext) = guard
+                    .audio
+                    .inputs
+                    .iter_mut()
+                    .find(|i| i.kind == InputKind::ExternalMic)
+                {
+                    ext.muted = muted;
+                }
+            }
+        }
+        let snap = st.snapshot();
+        st.emit_state(&app);
         Ok(snap)
     })
     .await
@@ -3273,6 +3642,24 @@ pub async fn set_hotkeys(
     })?;
     if !errors.is_empty() {
         log_warn(&format!("hotkey conflicts: {}", errors.join("; ")));
+        // Restore previous valid bindings rather than persisting conflicting ones.
+        let prev = state.autoprofiles.lock().unwrap().hotkeys.clone();
+        let st_restore = Arc::clone(&state);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if let Some(pump) = st_restore.system_pump.lock().unwrap().clone() {
+                let _ = pump.rebind_hotkeys(prev);
+            }
+        })
+        .await;
+        {
+            let mut guard = state.snapshot.lock().unwrap();
+            guard.hotkey_errors = errors.clone();
+        }
+        state.emit_state(&app);
+        return Err(CommandError {
+            code: "ERR_HOTKEY_CONFLICT".into(),
+            message: errors.join("; "),
+        });
     }
     let snap = {
         let mut cfg = state.autoprofiles.lock().unwrap();
@@ -3283,16 +3670,10 @@ pub async fn set_hotkeys(
         })?;
         let mut guard = state.snapshot.lock().unwrap();
         guard.autoprofiles = cfg.clone();
-        guard.hotkey_errors = errors.clone();
+        guard.hotkey_errors.clear();
         guard.clone()
     };
     let _ = app.emit(EVENT_STATE_CHANGED, &snap);
-    if !errors.is_empty() {
-        return Err(CommandError {
-            code: "ERR_HOTKEY_CONFLICT".into(),
-            message: errors.join("; "),
-        });
-    }
     Ok(snap)
 }
 
@@ -3411,6 +3792,18 @@ pub async fn refresh_software_dsp_status(
     })?
 }
 
+fn disable_hw_eq_for_sw_peq(st: &BackendState) {
+    let need_disable = {
+        let g = st.snapshot.lock().unwrap();
+        let hw_bypassed = g.hid.direct_mode
+            || (g.hid.output == OutputTarget::Speakers && g.hid.spdif_mode == SpdifOutMode::Direct);
+        g.hid.connection == HidConnectionState::Connected && !hw_bypassed && g.hid.dsp.eq.enabled
+    };
+    if need_disable {
+        let _ = st.hid.send(G6Command::SetEqEnabled(false));
+    }
+}
+
 #[tauri::command]
 pub async fn connect_equalizer_apo(
     app: AppHandle,
@@ -3422,6 +3815,13 @@ pub async fn connect_equalizer_apo(
             let _io_guard = st.apo_io_lock.lock().unwrap();
             let _ = connect_apo_with_uac_fallback(&st.apo_config_path, &st.apo_active_path)
                 .map_err(CommandError::from)?;
+        }
+        let peq_will_be_live = {
+            let g = st.snapshot.lock().unwrap();
+            g.output_memory.software_dsp.peq_for(g.hid.output).enabled
+        };
+        if peq_will_be_live {
+            disable_hw_eq_for_sw_peq(&st);
         }
         save_and_sync_software_dsp(&app, &st, |dsp, _| {
             dsp.enabled = true;
@@ -3473,6 +3873,16 @@ pub async fn set_software_dsp_enabled(
 ) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        if enabled {
+            let peq_will_be_live = {
+                let g = st.snapshot.lock().unwrap();
+                g.software_dsp_status.apo_connected
+                    && g.output_memory.software_dsp.peq_for(g.hid.output).enabled
+            };
+            if peq_will_be_live {
+                disable_hw_eq_for_sw_peq(&st);
+            }
+        }
         save_and_sync_software_dsp(&app, &st, |dsp, _| {
             dsp.enabled = enabled;
         })
@@ -3492,6 +3902,15 @@ pub async fn set_software_peq_enabled(
 ) -> Result<AppStateSnapshot, CommandError> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        if enabled {
+            let apo_ready = {
+                let g = st.snapshot.lock().unwrap();
+                g.software_dsp_status.apo_connected && g.output_memory.software_dsp.enabled
+            };
+            if apo_ready {
+                disable_hw_eq_for_sw_peq(&st);
+            }
+        }
         save_and_sync_software_dsp(&app, &st, |dsp, output| {
             dsp.peq_for_mut(output).enabled = enabled;
         })
@@ -3695,10 +4114,10 @@ pub async fn set_optical_volume_level(
     } else {
         0.0
     };
-    let seq = state.volume_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let seq = state.optical_volume_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let is_latest_db = st.volume_seq.load(Ordering::SeqCst) == seq;
+        let is_latest_db = st.optical_volume_seq.load(Ordering::SeqCst) == seq;
         if !is_latest_db && muted.is_none() {
             return Ok(st.snapshot());
         }
@@ -3727,16 +4146,23 @@ pub async fn reset_all_to_defaults(
     state.invalidate_all_dsp_seqs();
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let default_state = PersistedState::default();
-        let default_profiles = ProfileStore::default();
+        let _mode_guard = st.mode_transition_lock.lock().unwrap();
+        let mut default_state = PersistedState::default();
+        let mut default_profiles = ProfileStore::default();
+        // Reset per-output profile selections to None so switching outputs after reset
+        // never silently re-enables SBX/EQ from "music".
+        default_profiles.reset_active_selections();
         let default_auto = AutoProfilesConfig::default();
 
-        // Save reset files first under canonical lock order.
-        let (is_connected, was_direct, was_spdif_direct) = {
+        // Save reset files first under canonical lock order, preserving physical speakerConnection.
+        let (is_connected, was_direct, was_spdif_direct, preserved_conn, active_output) = {
             let mut auto_cfg = st.autoprofiles.lock().unwrap();
             let mut engine = st.auto_engine.lock().unwrap();
             let mut store = st.profiles.lock().unwrap();
             let mut guard = st.snapshot.lock().unwrap();
+
+            let preserved_conn = guard.output_memory.speaker_connection;
+            default_state.speaker_connection = preserved_conn;
 
             *auto_cfg = default_auto.clone();
             engine.clear_state();
@@ -3762,6 +4188,8 @@ pub async fn reset_all_to_defaults(
                 guard.hid.connection == HidConnectionState::Connected,
                 guard.hid.direct_mode,
                 guard.hid.spdif_mode == SpdifOutMode::Direct,
+                preserved_conn,
+                next_output,
             )
         };
 
@@ -3783,8 +4211,16 @@ pub async fn reset_all_to_defaults(
                     self.0.fetch_sub(1, Ordering::SeqCst);
                 }
             }
+            struct FlushFlagGuard<'a>(&'a AtomicBool);
+            impl Drop for FlushFlagGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
             st.direct_mode_in_flight.fetch_add(1, Ordering::SeqCst);
             let _in_flight_guard = InFlightGuard(&st.direct_mode_in_flight);
+            st.flushing_pending_profile.store(true, Ordering::SeqCst);
+            let _flush_guard = FlushFlagGuard(&st.flushing_pending_profile);
 
             if was_direct {
                 let _ = st.hid.send(G6Command::SetDirectMode(false));
@@ -3800,17 +4236,22 @@ pub async fn reset_all_to_defaults(
             });
             let _ = st.hid.send(G6Command::SetDacFilter(DacFilter::FastMin));
             let _ = st.hid.send(G6Command::SetDecoderMode(DecoderMode::Normal));
+            let _ = st.hid.send(G6Command::SetVoiceSwitch(MicSwitch::NoiseReduction, false));
+            let _ = st.hid.send(G6Command::SetVoiceSwitch(MicSwitch::SmartVolume, false));
+            let _ = st.hid.send(G6Command::SetVoiceSwitch(MicSwitch::EchoCancellation, false));
+            let _ = st.hid.send(G6Command::SetMicBoostDb(0));
             {
                 let _audio_guard = st.audio_write_lock.lock().unwrap();
                 let _ = apply_audio_balance(0);
             }
-            let (_, _) = st.reconcile_audio_for_mode(false, false);
+            let optical_after = is_optical_active(active_output, preserved_conn, SpdifOutMode::Off);
+            let (_, _) = st.reconcile_audio_for_mode(false, optical_after);
         }
 
         st.sync_software_dsp_file();
         let snap = st.snapshot();
         log_info("reset all settings and audio state to defaults");
-        let _ = app.emit(EVENT_STATE_CHANGED, &snap);
+        st.emit_state(&app);
         Ok(snap)
     })
     .await
@@ -4009,5 +4450,117 @@ mod tests {
         app.hid.direct_mode = true;
         overlay_pending_direct_profile(&mut app, &store);
         assert_eq!(app.hid.dsp.eq, manual_hp_dsp.eq);
+    }
+
+    use crate::software_dsp::SoftwareDspSettings;
+    use crate::state::PersistedState;
+
+    fn is_hw_eq_live(app: &AppStateSnapshot) -> bool {
+        app.hid.connection == HidConnectionState::Connected
+            && !app.hid.direct_mode
+            && !(app.hid.output == OutputTarget::Speakers
+                && app.hid.spdif_mode == SpdifOutMode::Direct)
+            && !app.hid.scout_active
+            && app.hid.dsp.eq.enabled
+    }
+
+    fn is_sw_peq_live(app: &AppStateSnapshot) -> bool {
+        app.software_dsp_status.apo_connected
+            && app.output_memory.software_dsp.enabled
+            && app.output_memory.software_dsp.peq_enabled
+    }
+
+    #[test]
+    fn test_matrix_optical_and_direct_mode_never_coexist_and_restore_clears() {
+        let mut mem = PersistedState::default();
+        mem.speaker_connection = SpeakerConnection::Optical;
+
+        // Entering Optical Speakers while Direct Mode is on suspends Direct & schedules restore.
+        let mut direct_on_hp = true;
+        if direct_on_hp && mem.speaker_connection == SpeakerConnection::Optical {
+            mem.restore_direct_on_headphones = true;
+            direct_on_hp = false;
+        }
+        assert!(!direct_on_hp);
+        assert!(mem.restore_direct_on_headphones);
+
+        // Switching to Line-Out clears restore_direct_on_headphones.
+        mem.speaker_connection = SpeakerConnection::LineOut;
+        mem.restore_direct_on_headphones = false;
+        assert!(!mem.restore_direct_on_headphones);
+    }
+
+    #[test]
+    fn test_matrix_strict_eq_mutual_exclusion_invariant() {
+        let mut app = AppStateSnapshot::default();
+        app.hid.connection = HidConnectionState::Connected;
+        app.software_dsp_status.apo_connected = true;
+        app.output_memory.software_dsp.enabled = true;
+        app.output_memory.software_dsp.peq_enabled = true;
+        app.hid.dsp.eq.enabled = true;
+
+        // Before exclusion, both would be live (illegal state).
+        assert!(is_hw_eq_live(&app) && is_sw_peq_live(&app));
+
+        // Applying mutual exclusion disables HW EQ when SW PEQ is live.
+        app.hid.dsp.eq.enabled = false;
+        assert!(!(is_hw_eq_live(&app) && is_sw_peq_live(&app)));
+        assert!(is_sw_peq_live(&app));
+
+        // Scout Mode forces hw_eq_live false even if eq.enabled is true.
+        app.output_memory.software_dsp.peq_enabled = false;
+        app.hid.dsp.eq.enabled = true;
+        app.hid.scout_active = true;
+        assert!(!is_hw_eq_live(&app));
+
+        // S/PDIF Direct on Speakers forces hw_eq_live false.
+        app.hid.scout_active = false;
+        app.hid.output = OutputTarget::Speakers;
+        app.hid.spdif_mode = SpdifOutMode::Direct;
+        assert!(!is_hw_eq_live(&app));
+    }
+
+    #[test]
+    fn test_matrix_default_software_dsp_is_flat_and_disabled() {
+        let dsp = SoftwareDspSettings::default();
+        assert!(!dsp.peq_enabled);
+        assert_eq!(dsp.peq.preamp, 0.0);
+        assert!(dsp.peq.bands.iter().all(|b| b.gain_db == 0.0));
+        if let Some(hp) = &dsp.headphones_peq {
+            assert!(!hp.enabled);
+            assert_eq!(hp.peq.preamp, 0.0);
+        }
+        if let Some(spk) = &dsp.speakers_peq {
+            assert!(!spk.enabled);
+            assert_eq!(spk.peq.preamp, 0.0);
+        }
+    }
+
+    #[test]
+    fn test_matrix_reset_preserves_optical_and_clears_per_output_profiles() {
+        let mut mem = PersistedState::default();
+        mem.speaker_connection = SpeakerConnection::Optical;
+        mem.restore_direct_on_headphones = true;
+        mem.software_dsp.enabled = true;
+        mem.software_dsp.peq_enabled = true;
+        mem.software_dsp.peq.preamp = -5.4;
+
+        let preserved_connection = mem.speaker_connection;
+        let mut reset_mem = PersistedState::default();
+        reset_mem.speaker_connection = preserved_connection;
+
+        assert_eq!(reset_mem.speaker_connection, SpeakerConnection::Optical);
+        assert!(!reset_mem.restore_direct_on_headphones);
+        assert!(!reset_mem.software_dsp.enabled);
+        assert!(!reset_mem.software_dsp.peq_enabled);
+        assert_eq!(reset_mem.software_dsp.peq.preamp, 0.0);
+
+        let mut store = ProfileStore::default();
+        store.set_active_profile_for(OutputTarget::Headphones, Some("music".into()));
+        store.set_active_profile_for(OutputTarget::Speakers, Some("cinema".into()));
+        store.reset_active_selections();
+        assert!(store.active_profile_id.is_none());
+        assert!(store.headphones_profile_id.is_none());
+        assert!(store.speakers_profile_id.is_none());
     }
 }

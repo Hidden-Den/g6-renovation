@@ -20,6 +20,7 @@ interface OutputViewProps {
   onPlayChannelTest: () => void;
   onSetSpeakerConnection: (connection: SpeakerConnection) => void;
   onSetSpdifMode: (mode: SpdifOutMode) => void;
+  onSetG6DefaultPlayback: () => void;
 }
 
 const DAC_FILTERS: { id: DacFilter; labelKey: I18nKey }[] = [
@@ -63,6 +64,7 @@ export function OutputView({
   onPlayChannelTest,
   onSetSpeakerConnection,
   onSetSpdifMode,
+  onSetG6DefaultPlayback,
 }: OutputViewProps) {
   const { hid, audio } = state;
   const hidUnavailable = hid.connection !== "connected" || busy;
@@ -70,10 +72,16 @@ export function OutputView({
   const speakerConnection = state.outputMemory.speakerConnection;
   const opticalConfigured = speakerConnection === "optical" || hid.spdifMode === "direct";
   const opticalActive = hid.output === "speakers" && opticalConfigured;
+  const opticalApoMuted =
+    opticalActive &&
+    state.softwareDspStatus.opticalVolumeActive &&
+    state.outputMemory.softwareDsp.opticalVolumeMuted;
   const dacFilterDisabled = hidUnavailable || !hid.directMode || opticalActive;
   const spdifDirectDisabled = hidUnavailable || hid.output !== "speakers" || hid.directMode;
   const spdifDirectActive = hid.output === "speakers" && hid.spdifMode === "direct";
   const spdifPendingForSpeakers = hid.output !== "speakers" && hid.spdifMode === "direct";
+  const spdifOffDisabled = hidUnavailable || spdifPendingForSpeakers;
+  const spdifDirectHighlighted = hid.spdifMode === "direct";
 
   const currentFormat: AudioFormatOption = {
     sampleRate: audio.sampleRate,
@@ -121,6 +129,33 @@ export function OutputView({
       {!audio.endpointFound && (
         <div className="px-3 py-2.5 rounded-[10px] border border-hairline bg-paper text-[0.75rem] text-ink-muted">
           {t("output.endpointMissing")}
+        </div>
+      )}
+
+      {audio.endpointFound && audio.isDefaultPlayback === false && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-[10px] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[0.75rem] text-[var(--status-warn-text)]"
+        >
+          <span className="min-w-0">{t("output.notDefaultTitle")}</span>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onSetG6DefaultPlayback}
+            className="min-h-7 px-2.5 py-1 rounded-md border border-[var(--status-warn-border)] bg-panel text-ink text-[0.6875rem] font-medium cursor-pointer shrink-0 disabled:opacity-45 pressable"
+          >
+            {t("output.makeDefault")}
+          </button>
+        </div>
+      )}
+
+      {audio.lastFormatError && (
+        <div
+          role="alert"
+          className="flex flex-col gap-0.5 px-3 py-2.5 rounded-[10px] border border-[var(--status-error-border)] bg-[var(--status-error-bg)] text-[0.75rem] text-[var(--status-error)]"
+        >
+          <span className="font-medium">{t("output.formatErrorTitle")}</span>
+          <span className="text-[0.6875rem] opacity-90">{audio.lastFormatError}</span>
         </div>
       )}
 
@@ -246,7 +281,7 @@ export function OutputView({
 
             <button
               type="button"
-              disabled={audioUnavailable || testingChannels || audio.muted}
+              disabled={audioUnavailable || testingChannels || audio.muted || opticalApoMuted}
               onClick={onPlayChannelTest}
               className="min-h-8 px-3 py-1 rounded-md border border-hairline bg-panel text-ink text-[0.75rem] font-medium whitespace-nowrap tabular-nums hover:bg-selection cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable"
             >
@@ -329,7 +364,7 @@ export function OutputView({
             >
               <button
                 type="button"
-                disabled={hidUnavailable}
+                disabled={spdifOffDisabled}
                 aria-pressed={hid.spdifMode === "off"}
                 onClick={() => {
                   if (hid.spdifMode !== "off") onSetSpdifMode("off");
@@ -345,12 +380,12 @@ export function OutputView({
               <button
                 type="button"
                 disabled={spdifDirectDisabled}
-                aria-pressed={spdifDirectActive}
+                aria-pressed={spdifDirectHighlighted}
                 onClick={() => {
                   if (hid.spdifMode !== "direct") onSetSpdifMode("direct");
                 }}
                 className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
-                  spdifDirectActive
+                  spdifDirectHighlighted
                     ? "bg-ink text-panel"
                     : "bg-transparent text-ink-muted hover:text-ink"
                 }`}

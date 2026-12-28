@@ -268,9 +268,10 @@ export function SettingsView({
                 <button
                   key={item.id}
                   type="button"
+                  disabled={busy}
                   aria-pressed={active}
                   onClick={() => onSetCloseBehavior(item.id)}
-                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer pressable ${
+                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed pressable ${
                     active ? "bg-ink text-panel" : "bg-transparent text-ink-muted hover:text-ink"
                   }`}
                 >
@@ -299,8 +300,9 @@ export function SettingsView({
             type="button"
             role="switch"
             aria-checked={autostartEnabled}
+            disabled={busy}
             onClick={() => onSetAutostart(!autostartEnabled)}
-            className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer transition-colors duration-150 ${
+            className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-150 ${
               autostartEnabled ? "bg-ink border-ink" : "bg-transparent border-control"
             }`}
           >
@@ -333,8 +335,9 @@ export function SettingsView({
             type="button"
             role="switch"
             aria-checked={notificationsEnabled}
+            disabled={busy}
             onClick={() => onSetNotificationsEnabled(!notificationsEnabled)}
-            className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer transition-colors duration-150 ${
+            className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-150 ${
               notificationsEnabled ? "bg-ink border-ink" : "bg-transparent border-control"
             }`}
           >

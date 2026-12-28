@@ -129,14 +129,13 @@ pub fn pad_peq_bands(peq: &mut ParametricEqPreset) {
 
 impl Default for SoftwareDspSettings {
     fn default() -> Self {
-        let default_peq = default_peq_preset();
         Self {
             enabled: false,
-            peq_enabled: true,
-            peq: default_peq.clone(),
+            peq_enabled: false,
+            peq: flat_peq_preset(),
             headphones_peq: Some(OutputPeqState {
-                enabled: true,
-                peq: default_peq,
+                enabled: false,
+                peq: flat_peq_preset(),
             }),
             speakers_peq: Some(OutputPeqState {
                 enabled: false,
@@ -233,6 +232,10 @@ pub struct SoftwareDspStatus {
     pub active_dsp_path: String,
     pub backup_exists: bool,
     pub optical_volume_active: bool,
+    #[serde(default)]
+    pub last_write_error: Option<String>,
+    #[serde(default)]
+    pub crossfeed_bypass_reason: Option<String>,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -527,6 +530,8 @@ pub fn detect_apo_status(
             settings,
             optical_active,
         ),
+        last_write_error: None,
+        crossfeed_bypass_reason: None,
     }
 }
 
@@ -590,6 +595,15 @@ pub fn render_dsp_config(
     output: OutputTarget,
     optical_active: bool,
 ) -> String {
+    render_dsp_config_with_context(settings, output, optical_active, true)
+}
+
+pub fn render_dsp_config_with_context(
+    settings: &SoftwareDspSettings,
+    output: OutputTarget,
+    optical_active: bool,
+    crossfeed_allowed: bool,
+) -> String {
     let norm = settings.clone().normalized();
     if !norm.enabled {
         return "# G6 Renovation DSP disabled\n".to_string();
@@ -627,7 +641,7 @@ pub fn render_dsp_config(
         }
     }
 
-    if output == OutputTarget::Headphones {
+    if output == OutputTarget::Headphones && crossfeed_allowed {
         if let Some((label, fc_hz, delay_ms, feed_db)) = crossfeed_params(norm.crossfeed) {
             wrote_block = true;
             let cross_raw = 10_f64.powf(f64::from(feed_db) / 20.0);
@@ -898,7 +912,8 @@ fn build_elevated_ps_script(
             "$ErrorActionPreference='Stop';$cfg={cfg};$bak={bak};$dsp={dsp};$inc=('Include: '+{inc_target});\
 $activeKeys=@({active_keys_expr});$legacyKeys=@({legacy_keys_expr});\
 if(-not (Test-Path -LiteralPath $cfg)){{exit 2}};\
-if(-not (Test-Path -LiteralPath $dsp)){{$d=Split-Path -Parent $dsp;if($d -and -not (Test-Path -LiteralPath $d)){{[void](New-Item -ItemType Directory -Force -Path $d)}};[System.IO.File]::WriteAllText($dsp,\"# G6 Renovation DSP idle`n\",(New-Object System.Text.UTF8Encoding($false)));& icacls.exe $dsp /grant '*S-1-5-32-545:(M)' | Out-Null}};\
+if(-not (Test-Path -LiteralPath $dsp)){{$d=Split-Path -Parent $dsp;if($d -and -not (Test-Path -LiteralPath $d)){{[void](New-Item -ItemType Directory -Force -Path $d)}};[System.IO.File]::WriteAllText($dsp,\"# G6 Renovation DSP idle`n\",(New-Object System.Text.UTF8Encoding($false)))}};\
+& icacls.exe $dsp /grant '*S-1-5-32-545:(M)' | Out-Null;\
 if(-not (Test-Path -LiteralPath $bak)){{Copy-Item -LiteralPath $cfg -Destination $bak -Force}};\
 $bytes=[System.IO.File]::ReadAllBytes($cfg);\
 $bom=($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF);\
@@ -1104,10 +1119,16 @@ mod tests {
     #[test]
     fn test_render_dsp_config_hd560s_crossfeed_and_optical_volume() {
         let mut settings = SoftwareDspSettings::default();
+        assert!(!settings.peq_enabled);
+        assert!(!settings.peq_for(OutputTarget::Headphones).enabled);
         assert!(!render_dsp_config(&settings, OutputTarget::Headphones, false).contains("Filter "));
 
         settings.enabled = true;
         settings.peq_enabled = true;
+        settings.headphones_peq = Some(OutputPeqState {
+            enabled: true,
+            peq: default_peq_preset(),
+        });
         settings.crossfeed = CrossfeedMode::Studio;
         settings.optical_volume_enabled = true;
         settings.optical_volume_db = -12.5;
@@ -1122,6 +1143,10 @@ mod tests {
         assert!(hp_txt.contains("Delay: 0.26 ms"));
         assert!(hp_txt.contains("Filter: ON LP Fc 700 Hz"));
         assert!(!hp_txt.contains("Preamp: -12.5 dB"));
+
+        // Headphones when crossfeed disallowed (e.g. 5.1/7.1 or SBX Surround): crossfeed omitted
+        let hp_no_xf = render_dsp_config_with_context(&settings, OutputTarget::Headphones, false, false);
+        assert!(!hp_no_xf.contains("Copy: XLC=R XRC=L"));
 
         // Speakers + Optical: optical Preamp ON, BS2B crossfeed auto-bypassed
         let spk_opt_txt = render_dsp_config(&settings, OutputTarget::Speakers, true);

@@ -7,11 +7,11 @@ interface MixerViewProps {
   t: (key: I18nKey) => string;
   state: AppStateSnapshot;
   busy: boolean;
-  onSetBalance: (balance: number) => void;
-  onSetInputLevel: (kind: InputKind, volume?: number, muted?: boolean) => void;
+  onSetBalance: (balance: number) => Promise<void> | void;
+  onSetInputLevel: (kind: InputKind, volume?: number, muted?: boolean) => Promise<void> | void;
   onToggleMicMute: () => void;
   onSetVoiceSwitch: (sw: MicSwitch, enabled: boolean) => void;
-  onSetNoiseReductionLevel: (level: number) => void;
+  onSetNoiseReductionLevel: (level: number) => Promise<void> | void;
   onSetMicBoost: (db: number) => void;
 }
 
@@ -70,6 +70,16 @@ export function MixerView({
     hid.output === "speakers" &&
     (state.outputMemory.speakerConnection === "optical" || hid.spdifMode === "direct");
   const balanceUnavailable = !audio.endpointFound || opticalActive;
+  const externalMicActive = audio.inputs.some(
+    (inp) => inp.kind === "external_mic" && inp.status === "active"
+  );
+
+  const [balanceDraft, setBalanceDraft] = useState(audio.balance);
+  const [nrDraft, setNrDraft] = useState(voice.noiseReductionLevel);
+  const [inputDrafts, setInputDrafts] = useState<Partial<Record<InputKind, number>>>({});
+  const draggingRef = useRef<Set<string>>(new Set());
+  const timersRef = useRef<Map<string, number>>(new Map());
+  const pendingRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     if (balanceUnavailable) {
@@ -79,22 +89,21 @@ export function MixerView({
         window.clearTimeout(existing);
         timersRef.current.delete("balance");
       }
+      pendingRef.current.delete("balance");
       setBalanceDraft(audio.balance);
     }
   }, [balanceUnavailable, audio.balance]);
 
-  const [balanceDraft, setBalanceDraft] = useState(audio.balance);
-  const [nrDraft, setNrDraft] = useState(voice.noiseReductionLevel);
-  const [inputDrafts, setInputDrafts] = useState<Partial<Record<InputKind, number>>>({});
-  const draggingRef = useRef<Set<string>>(new Set());
-  const timersRef = useRef<Map<string, number>>(new Map());
-
   useEffect(() => {
-    if (!draggingRef.current.has("balance")) setBalanceDraft(audio.balance);
+    if (!draggingRef.current.has("balance") && !pendingRef.current.has("balance")) {
+      setBalanceDraft(audio.balance);
+    }
   }, [audio.balance]);
 
   useEffect(() => {
-    if (!draggingRef.current.has("nr")) setNrDraft(voice.noiseReductionLevel);
+    if (!draggingRef.current.has("nr") && !pendingRef.current.has("nr")) {
+      setNrDraft(voice.noiseReductionLevel);
+    }
   }, [voice.noiseReductionLevel]);
 
   useEffect(() => {
@@ -102,7 +111,11 @@ export function MixerView({
       let changed = false;
       const next = { ...prev };
       for (const inp of audio.inputs) {
-        if (!draggingRef.current.has(inp.kind) && inp.kind in next) {
+        if (
+          !draggingRef.current.has(inp.kind) &&
+          !pendingRef.current.has(inp.kind) &&
+          inp.kind in next
+        ) {
           delete next[inp.kind];
           changed = true;
         }
@@ -127,13 +140,26 @@ export function MixerView({
     }
   };
 
-  const schedule = (key: string, fn: () => void) => {
+  const runTracked = (key: string, fn: () => Promise<void> | void) => {
+    const seq = (pendingRef.current.get(key) ?? 0) + 1;
+    pendingRef.current.set(key, seq);
+    void Promise.resolve(fn()).finally(() => {
+      if (pendingRef.current.get(key) === seq) {
+        pendingRef.current.delete(key);
+        if (!draggingRef.current.has(key) && key !== "balance" && key !== "nr") {
+          clearInputDraft(key as InputKind);
+        }
+      }
+    });
+  };
+
+  const schedule = (key: string, fn: () => Promise<void> | void) => {
     cancelTimer(key);
     timersRef.current.set(
       key,
       window.setTimeout(() => {
         timersRef.current.delete(key);
-        fn();
+        runTracked(key, fn);
       }, 35)
     );
   };
@@ -202,7 +228,7 @@ export function MixerView({
               onPointerUp={() => {
                 draggingRef.current.delete("balance");
                 cancelTimer("balance");
-                onSetBalance(balanceDraft);
+                runTracked("balance", () => onSetBalance(balanceDraft));
               }}
               onPointerCancel={() => {
                 draggingRef.current.delete("balance");
@@ -304,8 +330,7 @@ export function MixerView({
                       onPointerUp={() => {
                         draggingRef.current.delete(inp.kind);
                         cancelTimer(inp.kind);
-                        clearInputDraft(inp.kind);
-                        onSetInputLevel(inp.kind, val, undefined);
+                        runTracked(inp.kind, () => onSetInputLevel(inp.kind, val, undefined));
                       }}
                       onPointerCancel={() => {
                         draggingRef.current.delete(inp.kind);
@@ -336,8 +361,8 @@ export function MixerView({
           );
         })}
 
-        {/* Active hotkey mic mute quick row */}
-        {audio.micControlAvailable && (
+        {/* Active hotkey mic mute quick row (hidden when external_mic slider row is already active) */}
+        {audio.micControlAvailable && !externalMicActive && (
           <div className="flex items-center justify-between gap-4 py-3 border-t border-subtle">
             <div className="text-[0.8125rem] font-medium text-ink">
               {t("mixer.micMuteLabel")}
@@ -410,7 +435,7 @@ export function MixerView({
               onPointerUp={() => {
                 draggingRef.current.delete("nr");
                 cancelTimer("nr");
-                onSetNoiseReductionLevel(nrDraft);
+                runTracked("nr", () => onSetNoiseReductionLevel(nrDraft));
               }}
               onPointerCancel={() => {
                 draggingRef.current.delete("nr");

@@ -224,6 +224,7 @@ pub fn parse_light_theme_dword(val: u32) -> bool {
 pub enum SystemEvent {
     ForegroundChanged(Option<String>),
     HotkeyPressed(HotkeyAction),
+    ActivateMainWindow,
 }
 
 #[cfg(windows)]
@@ -233,26 +234,28 @@ mod platform {
     use std::ptr;
     use std::sync::mpsc;
     use std::thread;
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
         HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        CreateMutexW, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
     };
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
-        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_INFO, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
+        NIM_ADD, NIM_DELETE, NIM_MODIFY, NIS_HIDDEN, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
         GetWindowThreadProcessId, KillTimer, PostMessageW, PostQuitMessage, PostThreadMessageW,
         RegisterClassW, SetTimer, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG,
         WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
@@ -260,6 +263,8 @@ mod platform {
     };
     use windows_core::{HSTRING, PCWSTR, PWSTR};
 
+    const SINGLE_INSTANCE_MUTEX: &str = r"Local\G6RenovationSingleInstance";
+    const EVENT_WINDOW_CLASS: &str = "G6RenovationEventWindow";
     const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const PERSONALIZE_KEY_PATH: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -267,11 +272,54 @@ mod platform {
     const WM_APP_REBIND_HOTKEYS: u32 = WM_APP + 1;
     const WM_APP_SHOW_TOAST: u32 = WM_APP + 2;
     const WM_APP_TRAY_CB: u32 = WM_APP + 3;
+    const WM_APP_ACTIVATE_MAIN: u32 = WM_APP + 4;
     const TIMER_CLEAR_TOAST: usize = 1001;
     const TOAST_ICON_ID: u32 = 4201;
     const NIN_BALLOONHIDE_MSG: u32 = 0x0403;
     const NIN_BALLOONTIMEOUT_MSG: u32 = 0x0404;
     const NIN_BALLOONUSERCLICK_MSG: u32 = 0x0405;
+
+    pub struct SingleInstanceGuard(HANDLE);
+
+    unsafe impl Send for SingleInstanceGuard {}
+    unsafe impl Sync for SingleInstanceGuard {}
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// Try to acquire a named Win32 mutex exclusively without blocking.
+    /// Returns `None` if another holder already owns it.
+    pub fn try_acquire_named_mutex(name: &str) -> Option<SingleInstanceGuard> {
+        unsafe {
+            let wide = HSTRING::from(name);
+            let handle = CreateMutexW(None, false, PCWSTR(wide.as_ptr())).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(SingleInstanceGuard(handle))
+        }
+    }
+
+    pub fn acquire_single_instance_or_activate() -> Option<SingleInstanceGuard> {
+        if let Some(guard) = try_acquire_named_mutex(SINGLE_INSTANCE_MUTEX) {
+            return Some(guard);
+        }
+        unsafe {
+            let class_name = HSTRING::from(EVENT_WINDOW_CLASS);
+            if let Ok(hwnd) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) {
+                if !hwnd.is_invalid() {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_ACTIVATE_MAIN, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        None
+    }
 
     type EventSender = Arc<dyn Fn(SystemEvent) + Send + Sync>;
 
@@ -464,8 +512,10 @@ mod platform {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: TOAST_ICON_ID,
-            uFlags: NIF_MESSAGE | NIF_TIP | NIF_INFO,
+            uFlags: NIF_MESSAGE | NIF_STATE | NIF_TIP | NIF_INFO,
             uCallbackMessage: WM_APP_TRAY_CB,
+            dwState: NIS_HIDDEN,
+            dwStateMask: NIS_HIDDEN,
             dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
             ..Default::default()
         };
@@ -475,7 +525,7 @@ mod platform {
         let cmd = if *active { NIM_MODIFY } else { NIM_ADD };
         if Shell_NotifyIconW(cmd, &nid).as_bool() {
             *active = true;
-            let _ = SetTimer(Some(hwnd), TIMER_CLEAR_TOAST, 8000, None);
+            let _ = SetTimer(Some(hwnd), TIMER_CLEAR_TOAST, 6000, None);
         }
     }
 
@@ -556,6 +606,12 @@ mod platform {
                 }
                 LRESULT(0)
             }
+            WM_APP_ACTIVATE_MAIN => {
+                if let Some(cb) = EVENT_CB.get().and_then(|m| m.lock().unwrap().clone()) {
+                    cb(SystemEvent::ActivateMainWindow);
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wparam.0 == TIMER_CLEAR_TOAST => {
                 remove_toast_icon(hwnd);
                 LRESULT(0)
@@ -594,7 +650,7 @@ mod platform {
                 .spawn(move || unsafe {
                     let tid = GetCurrentThreadId();
                     let hinst = GetModuleHandleW(None).unwrap_or_default();
-                    let class_name = HSTRING::from("G6RenovationEventWindow");
+                    let class_name = HSTRING::from(EVENT_WINDOW_CLASS);
                     let wc = WNDCLASSW {
                         lpfnWndProc: Some(wnd_proc),
                         hInstance: hinst.into(),
@@ -734,6 +790,13 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::*;
+    pub struct SingleInstanceGuard;
+    pub fn try_acquire_named_mutex(_: &str) -> Option<SingleInstanceGuard> {
+        Some(SingleInstanceGuard)
+    }
+    pub fn acquire_single_instance_or_activate() -> Option<SingleInstanceGuard> {
+        Some(SingleInstanceGuard)
+    }
     pub fn is_system_taskbar_light() -> bool {
         false
     }
@@ -759,7 +822,8 @@ mod platform {
 }
 
 pub use platform::{
-    get_autostart_enabled, is_system_taskbar_light, set_autostart_enabled, SystemEventPump,
+    acquire_single_instance_or_activate, get_autostart_enabled, is_system_taskbar_light,
+    set_autostart_enabled, try_acquire_named_mutex, SingleInstanceGuard, SystemEventPump,
 };
 
 #[cfg(test)]
@@ -806,5 +870,18 @@ mod tests {
         assert!(!parse_light_theme_dword(0));
         assert!(parse_light_theme_dword(1));
         assert!(parse_light_theme_dword(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_single_instance_mutex_blocks_second_holder() {
+        let name = format!(r"Local\G6RenovationSingleInstanceTest_{}", std::process::id());
+        let first = try_acquire_named_mutex(&name);
+        assert!(first.is_some(), "first holder must acquire mutex");
+        let second = try_acquire_named_mutex(&name);
+        assert!(second.is_none(), "second holder must be rejected while first lives");
+        drop(first);
+        let third = try_acquire_named_mutex(&name);
+        assert!(third.is_some(), "mutex must be acquirable after first holder drops");
     }
 }

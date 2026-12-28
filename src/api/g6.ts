@@ -499,7 +499,10 @@ export class MockG6Backend {
     const initialProfile = structuredClone(
       DEFAULT_BUILTIN_PROFILES.find((p) => p.id === "music") ?? DEFAULT_BUILTIN_PROFILES[0]
     );
-    const defaultPeq = padPeqBands(structuredClone(HD560S_ENTRY.parametricEq));
+    const defaultPeq = doubleEqParam
+      ? padPeqBands(structuredClone(HD560S_ENTRY.parametricEq))
+      : flatPeqPreset();
+    const initialPeqEnabled = doubleEqParam;
 
     this.state = {
       hid: {
@@ -544,6 +547,8 @@ export class MockG6Backend {
         sampleRate: directMode ? 384000 : 96000,
         bitsPerSample: directMode ? 32 : 24,
         channels: 2,
+        isDefaultPlayback: true,
+        lastFormatError: null,
         supportedFormats: mockCapabilitiesForMode("stereo", directMode).formats,
         supportedChannelLayouts: mockCapabilitiesForMode("stereo", directMode).layouts,
         inputs: [
@@ -590,10 +595,10 @@ export class MockG6Backend {
         restoreDirectOnHeadphones: false,
         softwareDsp: {
           enabled: apoConnected,
-          peqEnabled: true,
+          peqEnabled: initialPeqEnabled,
           peq: defaultPeq,
           headphonesPeq: {
-            enabled: true,
+            enabled: initialPeqEnabled,
             peq: structuredClone(defaultPeq),
           },
           speakersPeq: {
@@ -665,6 +670,8 @@ export class MockG6Backend {
         activeDspPath: "C:\\Program Files\\EqualizerAPO\\config\\g6-renovation-dsp.txt",
         backupExists: apoConnected,
         opticalVolumeActive: apoConnected && opticalParam && optVolParam,
+        lastWriteError: null,
+        crossfeedBypassReason: null,
       },
       ...initial,
     };
@@ -675,11 +682,66 @@ export class MockG6Backend {
     const opticalActive = this.isOpticalActive();
     const dsp = this.state.outputMemory.softwareDsp;
     this.syncActivePeqMirror(this.state.hid.output);
+    const sbxSurrLive =
+      !this.state.hid.directMode &&
+      !this.state.hid.scoutActive &&
+      this.state.hid.sbxActive &&
+      this.state.hid.dsp.sbx.surroundEnabled;
+    this.state.softwareDspStatus.crossfeedBypassReason =
+      this.state.hid.output === "speakers"
+        ? "speakers"
+        : this.state.audio.channels > 2
+          ? "surround_layout"
+          : sbxSurrLive
+            ? "sbx_surround"
+            : null;
     this.state.softwareDspStatus.opticalVolumeActive =
       this.state.softwareDspStatus.apoConnected &&
       dsp.enabled &&
       dsp.opticalVolumeEnabled &&
       opticalActive;
+  }
+
+  private ensureDspEditable(blockScout = false): void {
+    if (this.state.hid.connection !== "connected") {
+      throw {
+        code: "ERR_HID_NOT_FOUND",
+        message: "G6 control interface MI_04 not found",
+      } satisfies CommandError;
+    }
+    if (this.state.hid.directMode) {
+      throw {
+        code: "ERR_DIRECT_MODE_ACTIVE",
+        message: "Direct Mode is active — SBX, EQ, and Scout Mode are bypassed",
+      } satisfies CommandError;
+    }
+    if (this.state.hid.output === "speakers" && this.state.hid.spdifMode === "direct") {
+      throw {
+        code: "ERR_SPDIF_DIRECT_ACTIVE",
+        message: "S/PDIF Direct is active — hardware DSP is bypassed on optical out",
+      } satisfies CommandError;
+    }
+    if (blockScout && this.state.hid.scoutActive) {
+      throw {
+        code: "ERR_SCOUT_MODE_ACTIVE",
+        message: "Scout Mode temporarily suspends HW EQ and Surround",
+      } satisfies CommandError;
+    }
+  }
+
+  private reconcileEqMutualExclusion(): void {
+    const out = this.state.hid.output;
+    const hwBypassed =
+      this.state.hid.directMode ||
+      (out === "speakers" && this.state.hid.spdifMode === "direct");
+    const apoReady =
+      this.state.softwareDspStatus.apoConnected &&
+      this.state.outputMemory.softwareDsp.enabled;
+    const slot = this.getPeqSlot(out);
+    if (!hwBypassed && apoReady && slot.enabled && this.state.hid.dsp.eq.enabled) {
+      slot.enabled = false;
+      this.syncActivePeqMirror(out);
+    }
   }
 
   private getPeqSlot(output: OutputTarget) {
@@ -852,6 +914,7 @@ export class MockG6Backend {
         };
       }
       this.reconcileAudio();
+      this.reconcileEqMutualExclusion();
       this.reconcileSoftwareDspStatus();
     }
     return this.emit();
@@ -872,6 +935,10 @@ export class MockG6Backend {
       this.state.outputMemory.restoreDirectOnHeadphones = false;
     }
     this.reconcileAudio();
+    if (!enabled) {
+      this.reconcileEqMutualExclusion();
+    }
+    this.reconcileSoftwareDspStatus();
     this.state.hid.connection = "connected";
     return this.emit();
   }
@@ -904,11 +971,17 @@ export class MockG6Backend {
     this.state.hid.connection = "reconnecting";
     this.emit();
     await new Promise((r) => setTimeout(r, 120));
+    if (mode === "direct" && this.state.hid.directMode) {
+      this.state.hid.directMode = false;
+    }
     this.state.hid.spdifMode = mode;
     if (mode === "direct") {
       this.state.outputMemory.speakerConnection = "optical";
     }
     this.reconcileAudio();
+    if (mode === "off") {
+      this.reconcileEqMutualExclusion();
+    }
     this.reconcileSoftwareDspStatus();
     this.state.hid.connection = "connected";
     return this.emit();
@@ -916,8 +989,11 @@ export class MockG6Backend {
 
   async setSpeakerConnection(connection: SpeakerConnection): Promise<AppStateSnapshot> {
     this.state.outputMemory.speakerConnection = connection;
-    if (connection === "line_out" && this.state.hid.spdifMode === "direct") {
-      this.state.hid.spdifMode = "off";
+    if (connection === "line_out") {
+      this.state.outputMemory.restoreDirectOnHeadphones = false;
+      if (this.state.hid.spdifMode === "direct") {
+        this.state.hid.spdifMode = "off";
+      }
     }
     if (
       connection === "optical" &&
@@ -927,7 +1003,15 @@ export class MockG6Backend {
       this.state.hid.directMode = false;
     }
     this.reconcileAudio();
+    if (connection === "line_out") {
+      this.reconcileEqMutualExclusion();
+    }
     this.reconcileSoftwareDspStatus();
+    return this.emit();
+  }
+
+  async setG6DefaultPlayback(): Promise<AppStateSnapshot> {
+    this.state.audio.isDefaultPlayback = true;
     return this.emit();
   }
 
@@ -998,14 +1082,21 @@ export class MockG6Backend {
   }
 
   async setSbxMaster(enabled: boolean): Promise<AppStateSnapshot> {
+    this.ensureDspEditable(false);
+    if (enabled && this.state.hid.scoutActive) {
+      this.state.hid.scoutActive = false;
+    }
     this.state.hid.sbxActive = enabled;
     this.clearActiveProfileForCurrentOutput();
+    this.reconcileSoftwareDspStatus();
     return this.emit();
   }
 
   async setScoutMode(enabled: boolean): Promise<AppStateSnapshot> {
+    this.ensureDspEditable(false);
     this.state.hid.scoutActive = enabled;
     this.clearActiveProfileForCurrentOutput();
+    this.reconcileSoftwareDspStatus();
     return this.emit();
   }
 
@@ -1014,6 +1105,7 @@ export class MockG6Backend {
     enabled?: boolean,
     level?: number
   ): Promise<AppStateSnapshot> {
+    this.ensureDspEditable(effect === "surround");
     const sbx = this.state.hid.dsp.sbx;
     const clamped = level !== undefined ? Math.max(0, Math.min(100, Math.round(level))) : undefined;
     if (effect === "surround") {
@@ -1033,34 +1125,46 @@ export class MockG6Backend {
       if (clamped !== undefined) sbx.dialogPlusLevel = clamped;
     }
     this.clearActiveProfileForCurrentOutput();
+    this.reconcileSoftwareDspStatus();
     return this.emit();
   }
 
   async setSmartVolumeMode(mode: SmartVolumeMode): Promise<AppStateSnapshot> {
+    this.ensureDspEditable(false);
     this.state.hid.dsp.sbx.smartVolumeMode = mode;
     this.clearActiveProfileForCurrentOutput();
     return this.emit();
   }
 
   async setBassXover(hz: number): Promise<AppStateSnapshot> {
+    this.ensureDspEditable(false);
     this.state.hid.dsp.sbx.bassXover = Math.max(10, Math.min(300, Math.round(hz)));
     this.clearActiveProfileForCurrentOutput();
     return this.emit();
   }
 
   async setEqEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    this.ensureDspEditable(true);
     this.state.hid.dsp.eq.enabled = enabled;
+    if (enabled) {
+      const output = this.state.hid.output;
+      this.getPeqSlot(output).enabled = false;
+      this.syncActivePeqMirror(output);
+    }
     this.clearActiveProfileForCurrentOutput();
+    this.reconcileSoftwareDspStatus();
     return this.emit();
   }
 
   async setEqPreamp(db: number): Promise<AppStateSnapshot> {
+    this.ensureDspEditable(true);
     this.state.hid.dsp.eq.preamp = clampDb(db);
     this.clearActiveProfileForCurrentOutput();
     return this.emit();
   }
 
   async setEqBand(bandIndex: number, db: number): Promise<AppStateSnapshot> {
+    this.ensureDspEditable(true);
     if (bandIndex >= 0 && bandIndex < 10) {
       this.state.hid.dsp.eq.bands[bandIndex] = clampDb(db);
       this.clearActiveProfileForCurrentOutput();
@@ -1069,6 +1173,7 @@ export class MockG6Backend {
   }
 
   async resetEqFlat(): Promise<AppStateSnapshot> {
+    this.ensureDspEditable(true);
     this.state.hid.dsp.eq.preamp = 0;
     this.state.hid.dsp.eq.bands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     this.clearActiveProfileForCurrentOutput();
@@ -1076,6 +1181,7 @@ export class MockG6Backend {
   }
 
   async autoPreamp(): Promise<AppStateSnapshot> {
+    this.ensureDspEditable(true);
     this.state.hid.dsp.eq.preamp = computeAutoPreampDb(this.state.hid.dsp.eq.bands);
     this.clearActiveProfileForCurrentOutput();
     return this.emit();
@@ -1127,21 +1233,33 @@ export class MockG6Backend {
     const hwBypassed =
       this.state.hid.directMode ||
       (output === "speakers" && this.state.hid.spdifMode === "direct");
+    const apoReady =
+      this.state.softwareDspStatus.apoConnected &&
+      this.state.outputMemory.softwareDsp.enabled;
     const slot = this.getPeqSlot(output);
     if (hwBypassed) {
-      if (prof.parametricEq) {
+      if (apoReady) {
+        if (prof.parametricEq) {
+          slot.peq = padPeqBands(structuredClone(prof.parametricEq));
+          slot.enabled = true;
+        } else {
+          slot.peq = geq10ToPeq(prof.eq);
+          slot.enabled = prof.eq.enabled;
+        }
+      } else if (prof.parametricEq) {
         slot.peq = padPeqBands(structuredClone(prof.parametricEq));
-        slot.enabled = true;
-      } else {
-        slot.peq = geq10ToPeq(prof.eq);
-        slot.enabled = prof.eq.enabled;
       }
     } else if (prof.parametricEq) {
       slot.peq = padPeqBands(structuredClone(prof.parametricEq));
+      slot.enabled = apoReady;
+      if (apoReady) {
+        this.state.hid.dsp.eq.enabled = false;
+      }
     } else {
       slot.enabled = false;
     }
     this.syncActivePeqMirror(output);
+    this.reconcileSoftwareDspStatus();
     return this.emit();
   }
 
@@ -1150,6 +1268,14 @@ export class MockG6Backend {
     if (!trimmed) {
       throw { code: "ERR_PROFILE_SAVE", message: "Profile name cannot be empty" } satisfies CommandError;
     }
+    const lower = trimmed.toLowerCase();
+    if (this.state.profiles.some((p) => p.name.trim().toLowerCase() === lower)) {
+      throw {
+        code: "ERR_PROFILE_SAVE",
+        message: "A profile with this name already exists",
+      } satisfies CommandError;
+    }
+    const slot = this.getPeqSlot(this.state.hid.output);
     const id = `custom-${Date.now()}`;
     this.state.profiles.push({
       id,
@@ -1160,6 +1286,7 @@ export class MockG6Backend {
       scoutMode: this.state.hid.scoutActive,
       sbx: structuredClone(this.state.hid.dsp.sbx),
       eq: structuredClone(this.state.hid.dsp.eq),
+      parametricEq: slot.enabled ? structuredClone(slot.peq) : null,
       source: "user",
     });
     this.setActiveProfileForOutput(this.state.hid.output, id);
@@ -1564,6 +1691,9 @@ export class MockG6Backend {
     this.state.softwareDspStatus.apoConnected = true;
     this.state.softwareDspStatus.backupExists = true;
     this.state.outputMemory.softwareDsp.enabled = true;
+    if (this.getPeqSlot(this.state.hid.output).enabled && !this.state.hid.directMode) {
+      this.state.hid.dsp.eq.enabled = false;
+    }
     this.reconcileSoftwareDspStatus();
     return this.emit();
   }
@@ -1579,6 +1709,11 @@ export class MockG6Backend {
 
   async setSoftwareDspEnabled(enabled: boolean): Promise<AppStateSnapshot> {
     this.state.outputMemory.softwareDsp.enabled = enabled;
+    if (enabled && this.state.softwareDspStatus.apoConnected) {
+      if (this.getPeqSlot(this.state.hid.output).enabled && !this.state.hid.directMode) {
+        this.state.hid.dsp.eq.enabled = false;
+      }
+    }
     this.reconcileSoftwareDspStatus();
     return this.emit();
   }
@@ -1586,7 +1721,14 @@ export class MockG6Backend {
   async setSoftwarePeqEnabled(enabled: boolean): Promise<AppStateSnapshot> {
     const output = this.state.hid.output;
     this.getPeqSlot(output).enabled = enabled;
+    const apoReady =
+      this.state.softwareDspStatus.apoConnected &&
+      this.state.outputMemory.softwareDsp.enabled;
+    if (enabled && apoReady && !this.state.hid.directMode) {
+      this.state.hid.dsp.eq.enabled = false;
+    }
     this.syncActivePeqMirror(output);
+    this.reconcileSoftwareDspStatus();
     return this.emit();
   }
 
@@ -1648,8 +1790,8 @@ export class MockG6Backend {
     this.state.deletedBuiltinCount = 0;
     this.state.profiles = structuredClone(DEFAULT_BUILTIN_PROFILES);
     this.state.activeProfileId = null;
-    this.state.headphonesProfileId = "music";
-    this.state.speakersProfileId = "music";
+    this.state.headphonesProfileId = null;
+    this.state.speakersProfileId = null;
     this.state.headphonesQuickIds = [...DEFAULT_HEADPHONES_QUICK_IDS];
     this.state.speakersQuickIds = [...DEFAULT_SPEAKERS_QUICK_IDS];
     this.state.hid.directMode = false;
@@ -1663,7 +1805,8 @@ export class MockG6Backend {
       eq: { enabled: false, preamp: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
     };
     this.state.audio.balance = 0;
-    const defaultPeq = padPeqBands(structuredClone(HD560S_ENTRY.parametricEq));
+    const preservedSpeakerConnection = this.state.outputMemory.speakerConnection;
+    const flatPeq = flatPeqPreset();
     this.state.outputMemory = {
       headphones: { volume: 30, muted: false },
       speakers: { volume: 40, muted: false },
@@ -1671,15 +1814,15 @@ export class MockG6Backend {
       destroyOnClose: false,
       balance: 0,
       notificationsEnabled: true,
-      speakerConnection: "line_out",
+      speakerConnection: preservedSpeakerConnection,
       restoreDirectOnHeadphones: false,
       softwareDsp: {
         enabled: false,
-        peqEnabled: true,
-        peq: defaultPeq,
+        peqEnabled: false,
+        peq: flatPeq,
         headphonesPeq: {
-          enabled: true,
-          peq: structuredClone(defaultPeq),
+          enabled: false,
+          peq: structuredClone(flatPeq),
         },
         speakersPeq: {
           enabled: false,
@@ -1776,6 +1919,11 @@ export const g6Api = {
     return isTauriRuntime()
       ? invoke("set_channel_layout", { layout })
       : mockBackend.setChannelLayout(layout);
+  },
+  async setG6DefaultPlayback(): Promise<AppStateSnapshot> {
+    return isTauriRuntime()
+      ? invoke("set_g6_default_playback")
+      : mockBackend.setG6DefaultPlayback();
   },
   async playChannelTest(): Promise<void> {
     return isTauriRuntime() ? invoke("play_channel_test") : mockBackend.playChannelTest();
