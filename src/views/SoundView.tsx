@@ -10,12 +10,14 @@ import type {
   SoundProfile,
 } from "../api/types";
 import type { CatalogTab } from "../components/PresetCatalogDialog";
+import { ActiveSignalChain } from "../components/ActiveSignalChain";
 import { EqCurveChart } from "../components/EqCurveChart";
 import { PeqEditor } from "../components/PeqEditor";
 import { SoftwareDspPanel } from "../components/SoftwareDspPanel";
 import type { I18nKey } from "../i18n";
 import { isDoubleEqRisk } from "../lib/eqMath";
 import { getProfileDisplayName } from "../lib/profileDisplay";
+import { computeSignalChainSummary, type ChainPillAction } from "../lib/signalChain";
 
 export type EqViewMode = "hardware" | "peq";
 
@@ -24,7 +26,12 @@ interface SoundViewProps {
   state: AppStateSnapshot;
   busy: boolean;
   eqMode: EqViewMode;
+  draftResetToken: number;
   onSetEqMode: (mode: EqViewMode) => void;
+  onChainAction: (action: ChainPillAction) => void;
+  onMakeDefault: () => void;
+  onUnmute: () => void;
+  onDisableDirect: () => void;
   abSlot: "a" | "b";
   onSwitchAbSlot: (slot: "a" | "b") => void;
   onSetSbxMaster: (enabled: boolean) => void;
@@ -155,7 +162,12 @@ export function SoundView({
   state,
   busy,
   eqMode,
+  draftResetToken,
   onSetEqMode,
+  onChainAction,
+  onMakeDefault,
+  onUnmute,
+  onDisableDirect,
   abSlot,
   onSwitchAbSlot,
   onSetSbxMaster,
@@ -209,6 +221,13 @@ export function SoundView({
     eq.enabled;
   const peqLive = apoReady && softwareDsp.peqEnabled;
   const peqDisabled = busy || !apoReady;
+  const peqControlsDisabled = peqDisabled || !softwareDsp.peqEnabled;
+  const sbxMasterDisabled = hidUnavailable || directBypass || spdifDirectBypass;
+  const sbxSubDisabled = sbxMasterDisabled || !hid.sbxActive;
+  const hwEqSwitchDisabled = hidUnavailable || directBypass || spdifDirectBypass || scoutConflict;
+  const hwEqControlsDisabled = hwEqSwitchDisabled || !eq.enabled;
+  const abDisabled = busy || (!apoReady && (hidUnavailable || directBypass || spdifDirectBypass));
+  const chainSummary = useMemo(() => computeSignalChainSummary(state), [state]);
 
   // Optimistic local slider values + 35ms per-key throttle for 60fps dragging
   const [drafts, setDrafts] = useState<Record<string, number>>({});
@@ -256,6 +275,14 @@ export function SoundView({
     draftGenRef.current.forEach((gen, k) => draftGenRef.current.set(k, gen + 1));
     setDrafts({});
   }, []);
+
+  const prevResetTokenRef = useRef(draftResetToken);
+  useEffect(() => {
+    if (prevResetTokenRef.current !== draftResetToken) {
+      prevResetTokenRef.current = draftResetToken;
+      clearAllDrafts();
+    }
+  }, [draftResetToken, clearAllDrafts]);
 
   const flushKey = useCallback((key: string, send: () => Promise<void> | void, gen: number) => {
     inFlightRef.current.set(key, (inFlightRef.current.get(key) ?? 0) + 1);
@@ -439,10 +466,11 @@ export function SoundView({
 
   const commitReorder = useCallback(
     (fromId: string, insertIdx: number) => {
-      const currentIds = quickProfiles.map((p) => p.id);
+      const currentIds = pinnedIds.filter((id) => profiles.some((p) => p.id === id));
       const fromIdx = currentIds.indexOf(fromId);
       if (fromIdx < 0) return;
-      const targetIdx = insertIdx > fromIdx ? insertIdx - 1 : insertIdx;
+      const clampedInsert = Math.min(currentIds.length, Math.max(0, insertIdx));
+      const targetIdx = clampedInsert > fromIdx ? clampedInsert - 1 : clampedInsert;
       if (targetIdx === fromIdx) return;
       const next = [...currentIds];
       const [moved] = next.splice(fromIdx, 1);
@@ -452,15 +480,15 @@ export function SoundView({
       const label = movedProf ? profileDisplayName(t, movedProf) : fromId;
       setLiveAnnouncement(`${label} · ${t("sound.profileReordered")} ${targetIdx + 1}`);
     },
-    [quickProfiles, onReorderQuickProfiles, hid.output, profiles, t]
+    [pinnedIds, onReorderQuickProfiles, hid.output, profiles, t]
   );
 
   const handleChipKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, profId: string) => {
     if (!e.altKey || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
-    e.preventDefault();
-    const ids = quickProfiles.map((p) => p.id);
+    const ids = pinnedIds.filter((id) => profiles.some((p) => p.id === id));
     const idx = ids.indexOf(profId);
     if (idx < 0) return;
+    e.preventDefault();
     const nextIdx = e.key === "ArrowLeft" ? idx - 1 : idx + 1;
     if (nextIdx < 0 || nextIdx >= ids.length) return;
     const next = [...ids];
@@ -590,6 +618,22 @@ export function SoundView({
         </div>
       </div>
 
+      {/* Active Signal Chain & Silence Diagnostics */}
+      <ActiveSignalChain
+        t={t}
+        summary={chainSummary}
+        busy={busy}
+        onAction={onChainAction}
+        onAutoPreamp={() => {
+          clearAllDrafts();
+          if (eqMode === "peq") onAutoSoftwarePeqPreamp();
+          else onAutoPreamp();
+        }}
+        onMakeDefault={onMakeDefault}
+        onUnmute={onUnmute}
+        onDisableDirect={onDisableDirect}
+      />
+
       {/* Direct Mode bypass banner (no duplicate Direct Mode toggle here) */}
       {directBypass && (
         <div
@@ -640,6 +684,7 @@ export function SoundView({
           >
             {quickProfiles.map((prof) => {
               const active = activeProfileId === prof.id;
+              const isPinned = pinnedIds.includes(prof.id);
               const isDragging = draggingChipId === prof.id;
               return (
                 <button
@@ -649,7 +694,7 @@ export function SoundView({
                   disabled={hidUnavailable}
                   aria-pressed={active}
                   onPointerDown={(e) => {
-                    if (e.button !== 0 || hidUnavailable) return;
+                    if (e.button !== 0 || hidUnavailable || !isPinned) return;
                     suppressClickIdRef.current = null;
                     dragChipRef.current = {
                       id: prof.id,
@@ -664,7 +709,7 @@ export function SoundView({
                   onPointerMove={(e) => {
                     const st = dragChipRef.current;
                     if (!st || st.pointerId !== e.pointerId || st.id !== prof.id) return;
-                    if (!st.dragging && Math.abs(e.clientX - st.startX) >= 5) {
+                    if (!st.dragging && Math.abs(e.clientX - st.startX) >= 10) {
                       st.dragging = true;
                       setDraggingChipId(prof.id);
                       document.documentElement.classList.add("g6-dragging-cursor");
@@ -867,7 +912,7 @@ export function SoundView({
                 <button
                   key={slot}
                   type="button"
-                  disabled={hidUnavailable || directBypass}
+                  disabled={abDisabled}
                   aria-pressed={active}
                   onClick={() => {
                     if (slot !== abSlot) {
@@ -897,7 +942,7 @@ export function SoundView({
             <MonoSwitch
               id="sound-scout-mode"
               checked={hid.scoutActive}
-              disabled={hidUnavailable || directBypass}
+              disabled={sbxMasterDisabled}
               onChange={onSetScoutMode}
             />
           </div>
@@ -939,7 +984,7 @@ export function SoundView({
             <MonoSwitch
               id="sbx-master-switch"
               checked={hid.sbxActive}
-              disabled={hidUnavailable || directBypass}
+              disabled={sbxMasterDisabled}
               onChange={onSetSbxMaster}
             />
           </div>
@@ -953,7 +998,8 @@ export function SoundView({
               const sliderKey = `sbx_${row.effect}`;
               const val = getVal(sliderKey, row.level);
               const label = t(row.labelKey);
-              const rowDisabled = hidUnavailable || directBypass || Boolean(row.scoutSuspended);
+              const rowSwitchDisabled = sbxSubDisabled || Boolean(row.scoutSuspended);
+              const rowSliderDisabled = rowSwitchDisabled || !row.enabled;
 
               return (
                 <div
@@ -966,7 +1012,7 @@ export function SoundView({
                       <MonoSwitch
                         compact
                         checked={row.enabled}
-                        disabled={rowDisabled}
+                        disabled={rowSwitchDisabled}
                         ariaLabel={label}
                         onChange={(next) => onSetSbxEffect(row.effect, next, undefined)}
                       />
@@ -988,7 +1034,7 @@ export function SoundView({
                     max={100}
                     step={1}
                     value={val}
-                    disabled={rowDisabled}
+                    disabled={rowSliderDisabled}
                     aria-label={label}
                     aria-valuetext={`${val}%`}
                     onPointerDown={() => draggingKeysRef.current.add(sliderKey)}
@@ -1017,7 +1063,7 @@ export function SoundView({
                         max={300}
                         step={5}
                         value={bassXover}
-                        disabled={rowDisabled || !row.enabled}
+                        disabled={rowSliderDisabled}
                         aria-label={t("sound.sbx.bassXover")}
                         aria-valuetext={`${bassXover} Hz`}
                         onPointerDown={() => draggingKeysRef.current.add("bass_xover")}
@@ -1055,7 +1101,7 @@ export function SoundView({
                             <button
                               key={m.id}
                               type="button"
-                              disabled={rowDisabled}
+                              disabled={rowSliderDisabled}
                               aria-pressed={active}
                               onClick={() => onSetSmartVolumeMode(m.id)}
                               className={`min-h-6 px-2 py-0.5 rounded-[5px] text-[0.6875rem] font-medium cursor-pointer disabled:opacity-45 pressable ${
@@ -1119,11 +1165,7 @@ export function SoundView({
               <MonoSwitch
                 id="eq-master-switch"
                 checked={eqMode === "peq" ? softwareDsp.peqEnabled : eq.enabled}
-                disabled={
-                  eqMode === "hardware"
-                    ? hidUnavailable || directBypass || scoutConflict
-                    : peqDisabled
-                }
+                disabled={eqMode === "hardware" ? hwEqSwitchDisabled : peqDisabled}
                 onChange={eqMode === "peq" ? onSetSoftwarePeqEnabled : onSetEqEnabled}
               />
             </div>
@@ -1166,11 +1208,7 @@ export function SoundView({
               <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
-                  disabled={
-                    eqMode === "hardware"
-                      ? hidUnavailable || directBypass || scoutConflict
-                      : peqDisabled
-                  }
+                  disabled={eqMode === "hardware" ? hwEqControlsDisabled : peqControlsDisabled}
                   onClick={() => {
                     clearAllDrafts();
                     if (eqMode === "peq") onAutoSoftwarePeqPreamp();
@@ -1183,11 +1221,7 @@ export function SoundView({
                 </button>
                 <button
                   type="button"
-                  disabled={
-                    eqMode === "hardware"
-                      ? hidUnavailable || directBypass || scoutConflict
-                      : peqDisabled
-                  }
+                  disabled={eqMode === "hardware" ? hwEqControlsDisabled : peqControlsDisabled}
                   onClick={() => {
                     clearAllDrafts();
                     if (eqMode === "peq") onResetSoftwarePeqFlat();
@@ -1211,30 +1245,48 @@ export function SoundView({
                 <div className="font-medium">{t("sound.doubleEqTitle")}</div>
                 <div className="opacity-85">{t("sound.doubleEqDesc")}</div>
               </div>
-              <button
-                type="button"
-                disabled={hidUnavailable}
-                onClick={() => onSetEqEnabled(false)}
-                className="min-h-6 px-2 py-0.5 rounded border border-[var(--status-warn-border)] bg-panel text-ink font-medium cursor-pointer shrink-0 disabled:opacity-45 pressable"
-              >
-                {t("sound.doubleEqDisableHw")}
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={hidUnavailable}
+                  onClick={() => onSetEqEnabled(false)}
+                  className="min-h-6 px-2 py-0.5 rounded border border-[var(--status-warn-border)] bg-panel text-ink font-medium cursor-pointer shrink-0 disabled:opacity-45 pressable"
+                >
+                  {t("sound.doubleEqDisableHw")}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onSetSoftwarePeqEnabled(false)}
+                  className="min-h-6 px-2 py-0.5 rounded border border-[var(--status-warn-border)] bg-panel text-ink font-medium cursor-pointer shrink-0 disabled:opacity-45 pressable"
+                >
+                  {t("sound.doubleEqDisableSw")}
+                </button>
+              </div>
             </div>
           )}
 
           {eqMode === "peq" ? (
             <div className="flex flex-col gap-2 min-w-0">
+              <div className="flex items-center justify-between gap-2">
+                <span className="px-1.5 py-0.5 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
+                  {hid.output === "speakers"
+                    ? t("sound.peqOutputHintSpk")
+                    : t("sound.peqOutputHintHp")}
+                </span>
+              </div>
               {!apoReady && (
                 <div className="px-2.5 py-1.5 rounded-[8px] border border-hairline bg-panel text-[0.6875rem] text-ink-muted">
                   {t("sound.peqApoHint")}
                 </div>
               )}
-              <div className={!apoReady ? "opacity-45" : ""}>
+              <div className={!apoReady || !softwareDsp.peqEnabled ? "opacity-45" : ""}>
                 <PeqEditor
+                  key={`${hid.output}-${draftResetToken}`}
                   t={t}
                   peq={softwareDsp.peq}
                   enabled={softwareDsp.peqEnabled}
-                  disabled={peqDisabled}
+                  disabled={peqControlsDisabled}
                   canLoadFromProfile={Boolean(activeProfile?.parametricEq)}
                   onLoadFromProfile={() => {
                     if (activeProfile) onLoadSoftwarePeqFromProfile(activeProfile.id);
@@ -1247,14 +1299,14 @@ export function SoundView({
           ) : (
             <div
               className={`flex-1 flex flex-col justify-center gap-2 transition-opacity duration-150 ${
-                !eq.enabled || scoutConflict ? "opacity-45" : ""
+                !eq.enabled || scoutConflict || spdifDirectBypass ? "opacity-45" : ""
               }`}
             >
             <EqCurveChart
               bands={liveBands}
               preamp={preampVal}
               enabled={eq.enabled}
-              disabled={hidUnavailable || directBypass || scoutConflict}
+              disabled={hwEqControlsDisabled}
               ariaLabel={t("sound.eqCurveLabel")}
               clippingHint={t("sound.eqClippingHint")}
               onChangeBand={(idx, db) => {
@@ -1294,7 +1346,7 @@ export function SoundView({
                     max={12}
                     step={0.5}
                     value={preampVal}
-                    disabled={hidUnavailable || directBypass || scoutConflict}
+                    disabled={hwEqControlsDisabled}
                     aria-label={t("sound.eqPreamp")}
                     aria-valuetext={formatDbFull(preampVal)}
                     onPointerDown={() => draggingKeysRef.current.add("eq_preamp")}
@@ -1333,7 +1385,7 @@ export function SoundView({
                         max={12}
                         step={0.5}
                         value={val}
-                        disabled={hidUnavailable || directBypass || scoutConflict}
+                        disabled={hwEqControlsDisabled}
                         aria-label={band.full}
                         aria-valuetext={formatDbFull(val)}
                         onPointerDown={() => draggingKeysRef.current.add(key)}

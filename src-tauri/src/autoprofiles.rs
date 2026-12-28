@@ -110,16 +110,8 @@ impl AutoProfilesConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp = path.with_extension("json.tmp");
         let serialized = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&tmp, serialized).map_err(|e| e.to_string())?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path).map_err(|e| e.to_string())
+        crate::state::atomic_write_file(path, &serialized)
     }
 
     pub fn upsert_rule(&mut self, mut rule: AutoProfileRule) -> Result<AutoProfileRule, String> {
@@ -221,21 +213,30 @@ pub struct AutoProfileEngine {
     pub saved_state: Option<SavedAudioState>,
     /// Holds the user's manual switch until the active rule exits or loses & regains focus.
     pub manual_override_rule_id: Option<String>,
+    /// Suppresses infinite 3s retries for a rule that failed to apply until match changes.
+    pub failed_rule_id: Option<String>,
     last_foreground_exe: Option<String>,
 }
 
 impl AutoProfileEngine {
     /// Record that the user manually changed profile, output, or Direct Mode.
+    /// Clears `saved_state` so exiting the matched app never reverts the manual choice.
     pub fn notify_manual_override(&mut self) {
         if self.active_rule_id.is_some() {
             self.manual_override_rule_id = self.active_rule_id.clone();
+            self.saved_state = None;
         }
+    }
+
+    pub fn mark_rule_failed(&mut self, rule_id: &str) {
+        self.failed_rule_id = Some(rule_id.to_string());
     }
 
     pub fn clear_state(&mut self) {
         self.active_rule_id = None;
         self.saved_state = None;
         self.manual_override_rule_id = None;
+        self.failed_rule_id = None;
     }
 
     pub fn snapshot_transition(&self) -> (Option<String>, Option<SavedAudioState>, Option<String>) {
@@ -306,6 +307,10 @@ impl AutoProfileEngine {
                 if self.manual_override_rule_id.as_deref() == Some(rule.id.as_str()) {
                     return AutoProfileAction::None;
                 }
+                if self.failed_rule_id.as_deref() == Some(rule.id.as_str()) {
+                    return AutoProfileAction::None;
+                }
+                self.failed_rule_id = None;
                 if self.saved_state.is_none() {
                     self.saved_state = Some(current_state);
                 }
@@ -319,6 +324,7 @@ impl AutoProfileEngine {
             }
             None => {
                 self.manual_override_rule_id = None;
+                self.failed_rule_id = None;
                 if let (Some(prev_id), Some(saved)) =
                     (self.active_rule_id.take(), self.saved_state.take())
                 {
@@ -327,6 +333,7 @@ impl AutoProfileEngine {
                         previous_rule_id: prev_id,
                     }
                 } else {
+                    self.active_rule_id = None;
                     AutoProfileAction::None
                 }
             }
@@ -445,7 +452,20 @@ mod tests {
         );
         assert!(matches!(a4, AutoProfileAction::ApplyRule { ref rule, .. } if rule.id == "r1"));
 
-        // Elevated/unreadable window (Changed(None)) clears last_foreground_exe and restores
+        // Manual override while r1 is active keeps user choice even after app exits
+        engine.notify_manual_override();
+        let a_exit_after_override =
+            engine.evaluate(&config, ForegroundUpdate::Changed(None), &running, baseline.clone());
+        assert_eq!(a_exit_after_override, AutoProfileAction::None);
+
+        // Elevated/unreadable window (Changed(None)) restores when NOT manually overridden
+        let a4b = engine.evaluate(
+            &config,
+            ForegroundUpdate::Changed(Some("cs2.exe")),
+            &running,
+            baseline.clone(),
+        );
+        assert!(matches!(a4b, AutoProfileAction::ApplyRule { ref rule, .. } if rule.id == "r1"));
         let a5 = engine.evaluate(&config, ForegroundUpdate::Changed(None), &running, baseline.clone());
         assert_eq!(
             a5,

@@ -22,6 +22,8 @@ interface PresetCatalogDialogProps {
   t: (key: I18nKey) => string;
   open: boolean;
   initialTab: CatalogTab;
+  hidConnected: boolean;
+  busy: boolean;
   profiles: SoundProfile[];
   activeProfileId: string | null;
   currentOutput: OutputTarget;
@@ -73,6 +75,8 @@ export function PresetCatalogDialog({
   t,
   open,
   initialTab,
+  hidConnected,
+  busy,
   profiles,
   activeProfileId,
   currentOutput,
@@ -95,6 +99,7 @@ export function PresetCatalogDialog({
   onImportTxt,
   onClose,
 }: PresetCatalogDialogProps) {
+  const applyDisabled = !hidConnected || busy;
   const dialogRef = useRef<HTMLDialogElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pressedOutsideRef = useRef(false);
@@ -408,11 +413,12 @@ export function PresetCatalogDialog({
                             <>
                               <button
                                 type="button"
+                                disabled={applyDisabled}
                                 onClick={() => {
                                   onApplyProfile(prof.id);
                                   onClose();
                                 }}
-                                className="flex items-center gap-3 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer"
+                                className="flex items-center gap-3 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 <MiniEqCurve bands={prof.eq.bands} />
                                 <div className="min-w-0 flex-1">
@@ -574,6 +580,7 @@ export function PresetCatalogDialog({
                         >
                           <button
                             type="button"
+                            disabled={applyDisabled}
                             onClick={() => {
                               if (existing) {
                                 onApplyAndPinProfile(currentOutput, existing.id);
@@ -582,7 +589,7 @@ export function PresetCatalogDialog({
                               }
                               onClose();
                             }}
-                            className="flex items-center gap-3 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer"
+                            className="flex items-center gap-3 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             <MiniEqCurve bands={entry.eq.bands} />
                             <div className="min-w-0 flex-1">
@@ -715,11 +722,12 @@ export function PresetCatalogDialog({
                       </button>
                       <button
                         type="button"
+                        disabled={applyDisabled}
                         onClick={() => {
                           onImportTxt(txtName || txtPreview.name, txtContent, true);
                           onClose();
                         }}
-                        className="min-h-8 px-3.5 rounded-md bg-ink text-panel text-[0.75rem] font-medium cursor-pointer pressable"
+                        className="min-h-8 px-3.5 rounded-md bg-ink text-panel text-[0.75rem] font-medium cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed pressable"
                       >
                         {t("catalog.addApply")}
                       </button>

@@ -166,6 +166,8 @@ export interface DspAbSlot {
   sbx: SbxState;
   eq: EqState;
   profileId: string | null;
+  peqEnabled?: boolean;
+  peq?: ParametricEqPreset;
 }
 
 export interface SoundProfile {
@@ -230,6 +232,8 @@ export interface AudioSnapshot {
   sampleRate: number;
   bitsPerSample: number;
   channels: number;
+  isDefaultPlayback?: boolean;
+  lastFormatError?: string | null;
   supportedFormats: AudioFormatOption[];
   supportedChannelLayouts: ChannelLayout[];
   inputs: InputEndpointSnapshot[];
@@ -268,6 +272,8 @@ export interface SoftwareDspStatus {
   activeDspPath: string;
   backupExists: boolean;
   opticalVolumeActive: boolean;
+  lastWriteError?: string | null;
+  crossfeedBypassReason?: string | null;
 }
 
 export type CloseBehavior = "hide_to_tray" | "unload_ui" | "quit";

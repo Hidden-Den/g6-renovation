@@ -402,6 +402,10 @@ pub fn classify_capture_input_kind(friendly_name: &str) -> Option<InputKind> {
     None
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioSnapshot {
@@ -415,6 +419,10 @@ pub struct AudioSnapshot {
     pub sample_rate: u32,
     pub bits_per_sample: u16,
     pub channels: u16,
+    #[serde(default = "default_true")]
+    pub is_default_playback: bool,
+    #[serde(default)]
+    pub last_format_error: Option<String>,
     #[serde(default)]
     pub supported_formats: Vec<AudioFormatOption>,
     #[serde(default)]
@@ -927,6 +935,21 @@ mod platform {
             let (supported_channel_layouts, supported_formats) =
                 filter_capabilities_for_mode(&matrix, channel_layout, direct_mode, optical_active);
 
+            let is_default_playback = CoCreateInstance::<_, IMMDeviceEnumerator>(
+                &MMDeviceEnumerator,
+                None,
+                CLSCTX_ALL,
+            )
+            .ok()
+            .and_then(|en| en.GetDefaultAudioEndpoint(eRender, eConsole).ok())
+            .and_then(|def_dev| def_dev.GetId().ok())
+            .map(|id_pw| {
+                let def_id = id_pw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(id_pw.0 as *const c_void));
+                def_id.eq_ignore_ascii_case(&cand.id)
+            })
+            .unwrap_or(true);
+
             Ok(AudioSnapshot {
                 endpoint_found: true,
                 endpoint_name: Some(cand.friendly_name),
@@ -938,6 +961,8 @@ mod platform {
                 sample_rate,
                 bits_per_sample: bits,
                 channels,
+                is_default_playback,
+                last_format_error: None,
                 supported_formats,
                 supported_channel_layouts,
                 inputs,
@@ -1155,6 +1180,31 @@ mod platform {
         set_format_and_channels_raw(sample_rate, valid_bits, layout)
     }
 
+    pub fn set_g6_default_playback() -> Result<(), AudioError> {
+        let _com = ComGuard::init()?;
+        unsafe {
+            let (cand, _dev) = find_g6_render_device()?;
+            let policy: IPolicyConfig = CoCreateInstance(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL)
+                .map_err(|e| AudioError::Com(e.to_string()))?;
+            let dev_id = HSTRING::from(cand.id.as_str());
+            for role in 0u32..3u32 {
+                let hr = policy.set_default_endpoint(PCWSTR(dev_id.as_ptr()), role);
+                if !hr.is_ok() {
+                    return match classify_policy_hresult(hr.0) {
+                        PolicyErrorKind::AccessDeniedRequiresElevation => {
+                            Err(AudioError::ElevationRequired)
+                        }
+                        _ => Err(AudioError::Com(format!(
+                            "SetDefaultEndpoint(role={role}) failed: 0x{:08X}",
+                            hr.0 as u32
+                        ))),
+                    };
+                }
+            }
+            Ok(())
+        }
+    }
+
     pub fn play_channel_test_tone_with_progress<F>(mut on_channel: F) -> Result<(), AudioError>
     where
         F: FnMut(Option<&'static str>),
@@ -1162,7 +1212,7 @@ mod platform {
         let _guard = TestToneGuard::acquire()?;
         let _com = ComGuard::init()?;
 
-        let result = (|| -> Result<(), AudioError> {
+        let run_once = |on_channel: &mut F| -> Result<(), AudioError> {
             unsafe {
             let (_cand, dev) = find_g6_render_device()?;
             if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
@@ -1339,7 +1389,15 @@ mod platform {
             let _ = client.Reset();
             Ok(())
             }
-        })();
+        };
+
+        let result = match run_once(&mut on_channel) {
+            Err(AudioError::Com(ref msg)) if msg.contains("0x88890004") => {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                run_once(&mut on_channel)
+            }
+            other => other,
+        };
 
         on_channel(None);
         result
@@ -1433,6 +1491,9 @@ mod platform {
     pub fn set_format_and_channels(_: AudioFormatPreset, _: ChannelLayout) -> Result<(), AudioError> {
         Err(AudioError::EndpointNotFound)
     }
+    pub fn set_g6_default_playback() -> Result<(), AudioError> {
+        Err(AudioError::EndpointNotFound)
+    }
     pub fn play_channel_test_tone_with_progress<F: FnMut(Option<&'static str>)>(
         _: F,
     ) -> Result<(), AudioError> {
@@ -1453,8 +1514,8 @@ pub use platform::{
     is_sb_command_running, play_channel_test_tone, play_channel_test_tone_with_progress,
     probe_supported_audio_matrix, read_audio_snapshot, read_audio_snapshot_for_mode,
     running_exe_names, set_balance, set_format_and_channels, set_format_and_channels_raw,
-    set_input_volume_and_mute, set_volume_and_mute, set_volume_and_mute_balanced,
-    toggle_active_mic_mute,
+    set_g6_default_playback, set_input_volume_and_mute, set_volume_and_mute,
+    set_volume_and_mute_balanced, toggle_active_mic_mute,
 };
 
 #[cfg(test)]

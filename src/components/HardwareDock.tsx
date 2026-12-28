@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { Volume2, VolumeX } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Volume2, VolumeX } from "lucide-react";
 import type { AppStateSnapshot, OutputTarget } from "../api/types";
 import type { I18nKey } from "../i18n";
+import { computeSignalChainSummary } from "../lib/signalChain";
 
 interface HardwareDockProps {
   t: (key: I18nKey) => string;
@@ -29,17 +30,26 @@ export function HardwareDock({
   const [localVol, setLocalVol] = useState(audio.volume);
   const [localOptDb, setLocalOptDb] = useState(optDsp.opticalVolumeDb);
   const draggingRef = useRef(false);
+  const unmutingRef = useRef(false);
+  const holdUntilRef = useRef(0);
   const throttleRef = useRef<number | null>(null);
   const pendingVolRef = useRef<number | null>(null);
+  const chain = useMemo(() => computeSignalChainSummary(state), [state]);
 
   useEffect(() => {
-    if (!draggingRef.current) {
+    if (!audio.muted && !optDsp.opticalVolumeMuted) {
+      unmutingRef.current = false;
+    }
+  }, [audio.muted, optDsp.opticalVolumeMuted]);
+
+  useEffect(() => {
+    if (!draggingRef.current && Date.now() > holdUntilRef.current) {
       setLocalVol(audio.volume);
     }
   }, [audio.volume]);
 
   useEffect(() => {
-    if (!draggingRef.current) {
+    if (!draggingRef.current && Date.now() > holdUntilRef.current) {
       setLocalOptDb(optDsp.opticalVolumeDb);
     }
   }, [optDsp.opticalVolumeDb]);
@@ -76,16 +86,21 @@ export function HardwareDock({
 
   const handleSliderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const next = Number(e.target.value);
+    holdUntilRef.current = Date.now() + 250;
     setLocalVol(next);
-    if (audio.muted && next > 0) {
+    if (audio.muted && next > 0 && !unmutingRef.current) {
+      unmutingRef.current = true;
       clearPendingVolumeTimer();
-      onSetMute(false);
+      void Promise.resolve(onSetMute(false)).finally(() => {
+        unmutingRef.current = false;
+      });
     }
     scheduleVolumeSend(next);
   };
 
   const handleSliderCommit = () => {
     draggingRef.current = false;
+    holdUntilRef.current = Date.now() + 250;
     if (throttleRef.current !== null) {
       window.clearTimeout(throttleRef.current);
       throttleRef.current = null;
@@ -268,6 +283,7 @@ export function HardwareDock({
             }}
             onPointerUp={() => {
               draggingRef.current = false;
+              holdUntilRef.current = Date.now() + 250;
               if (throttleRef.current !== null) {
                 window.clearTimeout(throttleRef.current);
                 throttleRef.current = null;
@@ -277,6 +293,11 @@ export function HardwareDock({
                 pendingVolRef.current = null;
                 onSetOpticalVolume(next, undefined);
               }
+            }}
+            onPointerCancel={() => {
+              draggingRef.current = false;
+              clearPendingVolumeTimer();
+              setLocalOptDb(optDsp.opticalVolumeDb);
             }}
             onBlur={() => {
               draggingRef.current = false;
@@ -292,10 +313,14 @@ export function HardwareDock({
             }}
             onChange={(e) => {
               const next = Number(e.target.value);
+              holdUntilRef.current = Date.now() + 250;
               setLocalOptDb(next);
-              if (optDsp.opticalVolumeMuted && next > -60) {
+              if (optDsp.opticalVolumeMuted && next > -60 && !unmutingRef.current) {
+                unmutingRef.current = true;
                 clearPendingVolumeTimer();
-                onSetOpticalVolume(next, false);
+                void Promise.resolve(onSetOpticalVolume(next, false)).finally(() => {
+                  unmutingRef.current = false;
+                });
               } else {
                 scheduleOptDbSend(next);
               }
@@ -322,6 +347,11 @@ export function HardwareDock({
               draggingRef.current = true;
             }}
             onPointerUp={handleSliderCommit}
+            onPointerCancel={() => {
+              draggingRef.current = false;
+              clearPendingVolumeTimer();
+              setLocalVol(audio.volume);
+            }}
             onBlur={handleSliderCommit}
             onChange={handleSliderChange}
             style={
@@ -352,6 +382,21 @@ export function HardwareDock({
         <p className="text-[0.6875rem] text-ink-muted leading-[1.3] m-0">
           {opticalApoActive ? t("dock.opticalApoHint") : t("dock.opticalVolumeHint")}
         </p>
+      )}
+
+      {(chain.silenceIssues.length > 0 || chain.pills.length > 0) && (
+        <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-subtle min-w-0">
+          {chain.silenceIssues.length > 0 ? (
+            <span className="inline-flex items-center gap-1 text-[0.6875rem] font-medium text-[var(--status-warn-text)] truncate">
+              <AlertTriangle className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+              <span className="truncate">{t("dock.silenceAlert")}</span>
+            </span>
+          ) : (
+            <span className="text-[0.625rem] text-ink-muted truncate">
+              {chain.pills.map((p) => t(p.labelKey)).slice(0, 3).join(" · ")}
+            </span>
+          )}
+        </div>
       )}
     </section>
   );

@@ -114,6 +114,22 @@ impl Default for PersistedState {
     }
 }
 
+pub fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    if fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    // Safe fallback when destination exists on Windows: overwrite in place via copy before removing tmp.
+    // Never delete the destination file before the replacement bytes are written.
+    fs::copy(&tmp, path).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&tmp);
+    Ok(())
+}
+
 impl PersistedState {
     pub fn get_output_memory(&self, target: OutputTarget) -> OutputVolumeMemory {
         match target {
@@ -179,16 +195,8 @@ impl PersistedState {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp = path.with_extension("json.tmp");
         let serialized = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&tmp, serialized).map_err(|e| e.to_string())?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path).map_err(|e| e.to_string())
+        atomic_write_file(path, &serialized)
     }
 }
 
@@ -300,7 +308,8 @@ mod tests {
         assert_eq!(legacy_loaded.speakers.volume, 41);
         assert!(!legacy_loaded.software_dsp.enabled);
         assert_eq!(legacy_loaded.software_dsp.peq.bands.len(), 10);
-        assert_eq!(legacy_loaded.software_dsp.peq.preamp, -5.4);
+        assert_eq!(legacy_loaded.software_dsp.peq.preamp, 0.0);
+        assert!(!legacy_loaded.software_dsp.peq_enabled);
 
         // Legacy state.json without closeBehavior: destroyOnClose=false -> Quit
         let legacy_quit_json = r#"{"headphones":{"volume":22,"muted":false},"speakers":{"volume":41,"muted":false},"destroyOnClose":false,"balance":0,"notificationsEnabled":true}"#;

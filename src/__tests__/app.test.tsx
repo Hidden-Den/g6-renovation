@@ -434,14 +434,14 @@ describe("QA UI/UX polish regressions", () => {
     expect(screen.getByRole("navigation", { name: /Основная навигация|Main navigation/ })).toBeInTheDocument();
   });
 
-  it("resets invalid hexDraft and avoids duplicate Static enable button in DeviceView", async () => {
+  it("enables Static click to turn lighting on and disables hex input when lighting is off in DeviceView", async () => {
     const { DeviceView } = await import("../views/DeviceView");
     const mock = new MockG6Backend();
     const snap = await mock.getState();
     snap.hid.lighting.enabled = false;
     snap.hid.lighting.mode = "off";
     const onSetLightingEnabled = vi.fn();
-    render(
+    const { rerender } = render(
       <DeviceView
         t={(k) => en[k]}
         state={snap}
@@ -452,8 +452,30 @@ describe("QA UI/UX polish regressions", () => {
         onSetLightingColor={() => {}}
       />
     );
-    expect(screen.getByRole("button", { name: en["device.lighting.static"] })).toBeDisabled();
+    const staticBtn = screen.getByRole("button", { name: en["device.lighting.static"] });
+    expect(staticBtn).toBeEnabled();
+    fireEvent.click(staticBtn);
+    expect(onSetLightingEnabled).toHaveBeenCalledWith(true);
+
+    const hexInputOff = screen.getByLabelText(en["device.lightingHex"]);
+    expect(hexInputOff).toBeDisabled();
+
+    const snapOn = structuredClone(snap);
+    snapOn.hid.lighting.enabled = true;
+    snapOn.hid.lighting.mode = "static";
+    rerender(
+      <DeviceView
+        t={(k) => en[k]}
+        state={snapOn}
+        busy={false}
+        onRefresh={() => {}}
+        onSetDecoderMode={() => {}}
+        onSetLightingEnabled={onSetLightingEnabled}
+        onSetLightingColor={() => {}}
+      />
+    );
     const hexInput = screen.getByLabelText(en["device.lightingHex"]);
+    expect(hexInput).toBeEnabled();
     fireEvent.change(hexInput, { target: { value: "#ZZZ" } });
     fireEvent.keyDown(hexInput, { key: "Enter" });
     expect(hexInput).toHaveValue("#00FF88");
@@ -462,7 +484,7 @@ describe("QA UI/UX polish regressions", () => {
     expect(hexInput).toHaveValue("#00FF88");
   });
 
-  it("does not mark disabled S/PDIF Direct as aria-pressed when Headphones are active", async () => {
+  it("shows saved S/PDIF Direct as disabled and pressed when Headphones are active", async () => {
     const { OutputView } = await import("../views/OutputView");
     const mock = new MockG6Backend();
     const snap = await mock.getState();
@@ -481,11 +503,14 @@ describe("QA UI/UX polish regressions", () => {
         onPlayChannelTest={() => {}}
         onSetSpeakerConnection={() => {}}
         onSetSpdifMode={() => {}}
+        onSetG6DefaultPlayback={() => {}}
       />
     );
     const directBtn = screen.getByRole("button", { name: en["output.spdif.direct"] });
+    const offBtn = screen.getByRole("button", { name: en["output.spdif.off"] });
     expect(directBtn).toBeDisabled();
-    expect(directBtn).toHaveAttribute("aria-pressed", "false");
+    expect(offBtn).toBeDisabled();
+    expect(directBtn).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText(en["output.spdifSavedForSpeakers"])).toBeInTheDocument();
   });
 
@@ -509,6 +534,7 @@ describe("QA UI/UX polish regressions", () => {
         onPlayChannelTest={() => {}}
         onSetSpeakerConnection={() => {}}
         onSetSpdifMode={onSetSpdifMode}
+        onSetG6DefaultPlayback={() => {}}
       />
     );
     expect(screen.getByText(en["output.spdifDirectActiveDesc"])).toBeInTheDocument();
@@ -548,6 +574,7 @@ describe("QA UI/UX polish regressions", () => {
         onPlayChannelTest={() => {}}
         onSetSpeakerConnection={() => {}}
         onSetSpdifMode={() => {}}
+        onSetG6DefaultPlayback={() => {}}
       />
     );
     expect(screen.getByText(en["output.dacFilterDirectOnly"])).toBeInTheDocument();
@@ -572,6 +599,7 @@ describe("QA UI/UX polish regressions", () => {
         onPlayChannelTest={() => {}}
         onSetSpeakerConnection={() => {}}
         onSetSpdifMode={() => {}}
+        onSetG6DefaultPlayback={() => {}}
       />
     );
     expect(screen.getByText(en["output.dacFilterDesc"])).toBeInTheDocument();
@@ -632,6 +660,7 @@ describe("QA UI/UX polish regressions", () => {
         onPlayChannelTest={() => {}}
         onSetSpeakerConnection={() => {}}
         onSetSpdifMode={() => {}}
+        onSetG6DefaultPlayback={() => {}}
       />
     );
     expect(screen.getByText(en["output.dacFilterOpticalUnavailable"])).toBeInTheDocument();
@@ -718,6 +747,11 @@ describe("QA UI/UX polish regressions", () => {
       onOpenCatalog: noop,
       eqMode: "hardware" as const,
       onSetEqMode: noop,
+      draftResetToken: 0,
+      onChainAction: noop,
+      onMakeDefault: noop,
+      onUnmute: noop,
+      onDisableDirect: noop,
       onRefreshApo: noop,
       onConnectApo: noop,
       onDisconnectApo: noop,
@@ -740,7 +774,7 @@ describe("QA UI/UX polish regressions", () => {
     const { rerender } = render(<SoundView {...commonProps} state={speakersDirect} />);
     expect(screen.getByText(en["sound.spdifDirectActive"])).toBeInTheDocument();
     expect(screen.getByText(en["sound.spdifDirectNote"])).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: en["sound.sbxTitle"] })).toBeEnabled();
+    expect(screen.getByRole("switch", { name: en["sound.sbxTitle"] })).toBeDisabled();
 
     const speakersDsp = structuredClone(base);
     speakersDsp.hid.directMode = false;
@@ -907,6 +941,7 @@ describe("QA UI/UX polish regressions", () => {
         onPlayChannelTest={() => {}}
         onSetSpeakerConnection={() => {}}
         onSetSpdifMode={() => {}}
+        onSetG6DefaultPlayback={() => {}}
       />
     );
     expect(screen.getByRole("button", { name: "5.1" })).toBeDisabled();
@@ -1049,7 +1084,7 @@ describe("M6 Advanced Software DSP", () => {
     const init = await mock.getState();
     expect(init.softwareDspStatus.apoConnected).toBe(true);
     expect(init.outputMemory.softwareDsp.peq.bands).toHaveLength(10);
-    expect(init.outputMemory.softwareDsp.peq.preamp).toBe(-5.4);
+    expect(init.outputMemory.softwareDsp.peq.preamp).toBe(0);
 
     // Edit band + auto-preamp
     const edited = await mock.setSoftwarePeqBand(0, {
@@ -1089,7 +1124,12 @@ describe("M6 Advanced Software DSP", () => {
       state,
       busy: false,
       eqMode,
+      draftResetToken: 0,
       onSetEqMode: noop,
+      onChainAction: noop,
+      onMakeDefault: noop,
+      onUnmute: noop,
+      onDisableDirect: noop,
       abSlot: "a" as const,
       onSwitchAbSlot: noop,
       onSetSbxMaster: noop,
@@ -1365,6 +1405,7 @@ describe("M8 Mode Coherence, Optical Direct Guard, Per-Output PEQ & Reset All De
   });
 
   it("isolates software PEQ per output and converts GEQ profiles via Variant A in Direct Mode", async () => {
+    window.history.replaceState({}, "", "/?apo=connected");
     const mock = new MockG6Backend();
     await mock.setSoftwareDspEnabled(true);
     await mock.setSoftwarePeqPreamp(-4.0);

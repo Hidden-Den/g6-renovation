@@ -2,7 +2,7 @@
 
 use crate::commands::BackendState;
 use crate::protocol::OutputTarget;
-use crate::state::WindowBounds;
+use crate::state::{is_optical_active, AppStateSnapshot, WindowBounds};
 use crate::system::is_system_taskbar_light;
 use std::sync::Arc;
 use tauri::image::Image;
@@ -22,9 +22,7 @@ pub const MENU_OPEN: &str = "tray_open";
 pub const MENU_HP: &str = "tray_hp";
 pub const MENU_SPEAKERS: &str = "tray_speakers";
 pub const MENU_DIRECT: &str = "tray_direct";
-pub const MENU_PROFILE_MUSIC: &str = "tray_profile_music";
-pub const MENU_PROFILE_GAMING: &str = "tray_profile_gaming";
-pub const MENU_PROFILE_MOVIE: &str = "tray_profile_movie";
+pub const MENU_PROFILE_PREFIX: &str = "tray_profile:";
 pub const MENU_QUIT: &str = "tray_quit";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,87 +190,174 @@ pub fn update_tray_icon_for_theme(app: &AppHandle, is_light: bool) -> bool {
     tray.set_icon(Some(icon)).is_ok()
 }
 
-pub fn setup_tray(app: &App) -> tauri::Result<Option<bool>> {
+pub fn tray_menu_key(snap: &AppStateSnapshot) -> String {
+    let optical = is_optical_active(
+        snap.hid.output,
+        snap.output_memory.speaker_connection,
+        snap.hid.spdif_mode,
+    );
+    let quick_ids = match snap.hid.output {
+        OutputTarget::Headphones => &snap.headphones_quick_ids,
+        OutputTarget::Speakers => &snap.speakers_quick_ids,
+    };
+    let mut parts = vec![
+        format!("{:?}", snap.hid.output),
+        snap.hid.direct_mode.to_string(),
+        optical.to_string(),
+        snap.active_profile_id.clone().unwrap_or_default(),
+    ];
+    for id in quick_ids.iter().take(4) {
+        if let Some(p) = snap.profiles.iter().find(|pr| pr.id == *id) {
+            parts.push(format!("{}:{}", p.id, p.name));
+        }
+    }
+    parts.join("|")
+}
+
+fn build_tray_menu(app: &AppHandle, snap: &AppStateSnapshot) -> tauri::Result<Menu<tauri::Wry>> {
+    let optical = is_optical_active(
+        snap.hid.output,
+        snap.output_memory.speaker_connection,
+        snap.hid.spdif_mode,
+    );
     let open_item = MenuItem::with_id(app, MENU_OPEN, "Open G6 Renovation", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
-    let hp_item = MenuItem::with_id(app, MENU_HP, "Headphones", true, None::<&str>)?;
-    let spk_item = MenuItem::with_id(app, MENU_SPEAKERS, "Speakers", true, None::<&str>)?;
-    let direct_item = MenuItem::with_id(app, MENU_DIRECT, "Toggle Direct Mode", true, None::<&str>)?;
-    let sep2 = PredefinedMenuItem::separator(app)?;
-    let p_music = MenuItem::with_id(app, MENU_PROFILE_MUSIC, "Profile · Music", true, None::<&str>)?;
-    let p_gaming = MenuItem::with_id(app, MENU_PROFILE_GAMING, "Profile · Gaming", true, None::<&str>)?;
-    let p_movie = MenuItem::with_id(app, MENU_PROFILE_MOVIE, "Profile · Movie", true, None::<&str>)?;
-    let sep3 = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, MENU_QUIT, "Quit", true, None::<&str>)?;
+    let hp_label = if snap.hid.output == OutputTarget::Headphones {
+        "• Headphones"
+    } else {
+        "Headphones"
+    };
+    let spk_label = if snap.hid.output == OutputTarget::Speakers {
+        "• Speakers"
+    } else {
+        "Speakers"
+    };
+    let hp_item = MenuItem::with_id(app, MENU_HP, hp_label, true, None::<&str>)?;
+    let spk_item = MenuItem::with_id(app, MENU_SPEAKERS, spk_label, true, None::<&str>)?;
+    let direct_label = if snap.hid.direct_mode {
+        "• Direct Mode"
+    } else {
+        "Direct Mode"
+    };
+    let direct_enabled = !(optical && !snap.hid.direct_mode);
+    let direct_item =
+        MenuItem::with_id(app, MENU_DIRECT, direct_label, direct_enabled, None::<&str>)?;
 
-    let menu = Menu::with_items(
+    let mut menu_items: Vec<Box<dyn tauri::menu::IsMenuItem<tauri::Wry>>> = vec![
+        Box::new(open_item),
+        Box::new(sep1),
+        Box::new(hp_item),
+        Box::new(spk_item),
+        Box::new(direct_item),
+    ];
+
+    let quick_ids = match snap.hid.output {
+        OutputTarget::Headphones => &snap.headphones_quick_ids,
+        OutputTarget::Speakers => &snap.speakers_quick_ids,
+    };
+    let mut profile_items = Vec::new();
+    for id in quick_ids.iter().take(4) {
+        if let Some(p) = snap.profiles.iter().find(|pr| pr.id == *id) {
+            let prefix = if snap.active_profile_id.as_deref() == Some(p.id.as_str()) {
+                "• "
+            } else {
+                ""
+            };
+            let item = MenuItem::with_id(
+                app,
+                format!("{MENU_PROFILE_PREFIX}{}", p.id),
+                format!("{prefix}{}", p.name),
+                true,
+                None::<&str>,
+            )?;
+            profile_items.push(item);
+        }
+    }
+    if !profile_items.is_empty() {
+        menu_items.push(Box::new(PredefinedMenuItem::separator(app)?));
+        for item in profile_items {
+            menu_items.push(Box::new(item));
+        }
+    }
+
+    menu_items.push(Box::new(PredefinedMenuItem::separator(app)?));
+    menu_items.push(Box::new(MenuItem::with_id(
         app,
-        &[
-            &open_item,
-            &sep1,
-            &hp_item,
-            &spk_item,
-            &direct_item,
-            &sep2,
-            &p_music,
-            &p_gaming,
-            &p_movie,
-            &sep3,
-            &quit_item,
-        ],
-    )?;
+        MENU_QUIT,
+        "Quit",
+        true,
+        None::<&str>,
+    )?));
+
+    let refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> =
+        menu_items.iter().map(|b| b.as_ref()).collect();
+    Menu::with_items(app, &refs)
+}
+
+pub fn sync_tray_menu(app: &AppHandle, snap: &AppStateSnapshot) -> bool {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return false;
+    };
+    if let Ok(menu) = build_tray_menu(app, snap) {
+        let _ = tray.set_menu(Some(menu));
+        return true;
+    }
+    false
+}
+
+pub fn setup_tray(app: &App, initial_snapshot: &AppStateSnapshot) -> tauri::Result<Option<bool>> {
+    let menu = build_tray_menu(app.handle(), initial_snapshot)?;
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("G6 Renovation")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            MENU_OPEN => show_or_recreate_main_window(app),
-            MENU_HP => {
-                let app_handle = app.clone();
-                let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
-                tauri::async_runtime::spawn_blocking(move || {
-                    let _ = st.switch_output_inner(&app_handle, OutputTarget::Headphones);
-                });
-            }
-            MENU_SPEAKERS => {
-                let app_handle = app.clone();
-                let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
-                tauri::async_runtime::spawn_blocking(move || {
-                    let _ = st.switch_output_inner(&app_handle, OutputTarget::Speakers);
-                });
-            }
-            MENU_DIRECT => {
-                let app_handle = app.clone();
-                let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
-                tauri::async_runtime::spawn_blocking(move || {
-                    let next = !st.snapshot().hid.direct_mode;
-                    let _ = st.set_direct_mode_inner(&app_handle, next);
-                });
-            }
-            MENU_PROFILE_MUSIC | MENU_PROFILE_GAMING | MENU_PROFILE_MOVIE => {
-                let profile_id = match event.id().as_ref() {
-                    MENU_PROFILE_MUSIC => "music",
-                    MENU_PROFILE_GAMING => "gaming",
-                    _ => "movie",
-                };
-                let app_handle = app.clone();
-                let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
-                tauri::async_runtime::spawn_blocking(move || {
-                    let _ = st.apply_profile_inner(&app_handle, profile_id);
-                });
-            }
-            MENU_QUIT => {
-                if let Some(backend) = app.try_state::<Arc<BackendState>>() {
-                    if let Some(window) = app.get_webview_window("main") {
-                        backend.capture_window_bounds(&window);
-                    }
-                    backend.flush_window_bounds();
-                    backend.mark_exiting();
+        .on_menu_event(|app, event| {
+            let id = event.id().as_ref();
+            match id {
+                MENU_OPEN => show_or_recreate_main_window(app),
+                MENU_HP => {
+                    let app_handle = app.clone();
+                    let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = st.switch_output_inner(&app_handle, OutputTarget::Headphones);
+                    });
                 }
-                app.exit(0);
+                MENU_SPEAKERS => {
+                    let app_handle = app.clone();
+                    let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = st.switch_output_inner(&app_handle, OutputTarget::Speakers);
+                    });
+                }
+                MENU_DIRECT => {
+                    let app_handle = app.clone();
+                    let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let next = !st.snapshot().hid.direct_mode;
+                        let _ = st.set_direct_mode_inner(&app_handle, next);
+                    });
+                }
+                MENU_QUIT => {
+                    if let Some(backend) = app.try_state::<Arc<BackendState>>() {
+                        if let Some(window) = app.get_webview_window("main") {
+                            backend.capture_window_bounds(&window);
+                        }
+                        backend.flush_window_bounds();
+                        backend.mark_exiting();
+                    }
+                    app.exit(0);
+                }
+                other if other.starts_with(MENU_PROFILE_PREFIX) => {
+                    let profile_id = other[MENU_PROFILE_PREFIX.len()..].to_string();
+                    let app_handle = app.clone();
+                    let st = Arc::clone(app.state::<Arc<BackendState>>().inner());
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = st.apply_profile_inner(&app_handle, &profile_id);
+                    });
+                }
+                _ => {}
             }
-            _ => {}
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {

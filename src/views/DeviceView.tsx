@@ -40,9 +40,12 @@ export function DeviceView({
   const currentHex = rgbToHex(hid.lighting.color);
   const [hexDraft, setHexDraft] = useState(currentHex);
   const colorTimerRef = useRef<number | null>(null);
+  const hexFocusedRef = useRef(false);
 
   useEffect(() => {
-    setHexDraft(currentHex);
+    if (!hexFocusedRef.current) {
+      setHexDraft(currentHex);
+    }
   }, [currentHex]);
 
   useEffect(() => {
@@ -184,12 +187,15 @@ export function DeviceView({
               >
                 <button
                   type="button"
-                  disabled={hidUnavailable || !hid.lighting.enabled}
+                  disabled={hidUnavailable}
                   aria-pressed={hid.lighting.enabled}
-                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed pressable ${
+                  onClick={() => {
+                    if (!hid.lighting.enabled) onSetLightingEnabled(true);
+                  }}
+                  className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.75rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed pressable ${
                     hid.lighting.enabled
-                      ? "bg-ink text-panel cursor-default"
-                      : "bg-transparent text-ink-muted"
+                      ? "bg-ink text-panel"
+                      : "bg-transparent text-ink-muted hover:text-ink"
                   }`}
                 >
                   {t("device.lighting.static")}
@@ -250,12 +256,18 @@ export function DeviceView({
                   <button
                     key={swatch}
                     type="button"
-                    disabled={hidUnavailable}
+                    disabled={hidUnavailable || !hid.lighting.enabled}
                     aria-label={swatch}
                     aria-pressed={selected}
-                    onClick={() => onSetLightingColor(swatch)}
+                    onClick={() => {
+                      if (colorTimerRef.current !== null) {
+                        window.clearTimeout(colorTimerRef.current);
+                        colorTimerRef.current = null;
+                      }
+                      onSetLightingColor(swatch);
+                    }}
                     style={{ backgroundColor: swatch }}
-                    className={`w-5 h-5 rounded-full border cursor-pointer disabled:opacity-45 pressable ${
+                    className={`w-5 h-5 rounded-full border cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed pressable ${
                       selected ? "ring-2 ring-ink ring-offset-2 ring-offset-paper border-ink" : "border-control"
                     }`}
                   />
@@ -265,25 +277,34 @@ export function DeviceView({
               <input
                 type="color"
                 value={/^#[0-9a-fA-F]{6}$/.test(hexDraft) ? hexDraft.toLowerCase() : currentHex.toLowerCase()}
-                disabled={hidUnavailable}
+                disabled={hidUnavailable || !hid.lighting.enabled}
                 aria-label={t("device.lightingColor")}
                 onChange={(e) => scheduleColor(e.target.value)}
                 onBlur={(e) => commitHex(e.target.value)}
-                className="w-7 h-7 p-0 rounded border border-control bg-transparent cursor-pointer disabled:opacity-45"
+                className="w-7 h-7 p-0 rounded border border-control bg-transparent cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               />
 
               <input
                 type="text"
                 value={hexDraft}
-                disabled={hidUnavailable}
+                disabled={hidUnavailable || !hid.lighting.enabled}
                 aria-label={t("device.lightingHex")}
                 maxLength={7}
-                onChange={(e) => setHexDraft(e.target.value.toUpperCase())}
-                onBlur={() => commitHex(hexDraft)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") commitHex(hexDraft);
+                onFocus={() => {
+                  hexFocusedRef.current = true;
                 }}
-                className="w-[5.25rem] min-h-7 px-2 rounded-md border border-control bg-panel text-[0.75rem] font-mono text-ink tabular-nums"
+                onChange={(e) => setHexDraft(e.target.value.toUpperCase())}
+                onBlur={() => {
+                  hexFocusedRef.current = false;
+                  commitHex(hexDraft);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    hexFocusedRef.current = false;
+                    commitHex(hexDraft);
+                  }
+                }}
+                className="w-[5.25rem] min-h-7 px-2 rounded-md border border-control bg-panel text-[0.75rem] font-mono text-ink tabular-nums disabled:opacity-45 disabled:cursor-not-allowed"
               />
             </div>
           </div>

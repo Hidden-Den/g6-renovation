@@ -774,10 +774,17 @@ impl G6WorkerHandle {
     where
         F: Fn(HidSnapshot, bool) + Send + 'static,
     {
+        Self::spawn_with_opener(Box::new(RealHidOpener), on_change)
+    }
+
+    pub fn spawn_with_opener<F>(opener: Box<dyn HidOpener>, on_change: F) -> Self
+    where
+        F: Fn(HidSnapshot, bool) + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
         let _ = thread::Builder::new()
             .name("g6-hid-worker".to_string())
-            .spawn(move || run_worker(Box::new(RealHidOpener), rx, on_change));
+            .spawn(move || run_worker(opener, rx, on_change));
         Self { tx }
     }
 
@@ -991,6 +998,12 @@ where
         }
         G6Command::SetSbxMaster(enabled) => {
             let active = dev.as_ref().ok_or(HidError::ControlInterfaceNotFound)?;
+            if enabled && snapshot.scout_active {
+                let off_pkts = build_global_mode_packets(GLOBAL_MODE_SCOUT, false);
+                active.write_report(&off_pkts[0])?;
+                snapshot.scout_active = false;
+                drain_pending_reports(active.as_ref(), snapshot, 4);
+            }
             let pkts = build_global_mode_packets(GLOBAL_MODE_SBX, enabled);
             active.write_report(&pkts[0])?;
             let _ = send_and_wait(

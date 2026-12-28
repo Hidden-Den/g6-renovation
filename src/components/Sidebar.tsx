@@ -11,9 +11,9 @@ interface SidebarProps {
   busy: boolean;
   onSetOutput: (target: OutputTarget) => void;
   onSetDirectMode: (enabled: boolean) => void;
-  onSetVolume: (volume: number) => void;
-  onSetMute: (muted: boolean) => void;
-  onSetOpticalVolume: (db: number, muted?: boolean) => void;
+  onSetVolume: (volume: number) => Promise<void> | void;
+  onSetMute: (muted: boolean) => Promise<void> | void;
+  onSetOpticalVolume: (db: number, muted?: boolean) => Promise<void> | void;
 }
 
 const NAV_ITEMS: { id: NavTab; labelKey: I18nKey }[] = [

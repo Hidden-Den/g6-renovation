@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { ExternalLink, RefreshCw, Unplug } from "lucide-react";
 import type {
   CrossfeedMode,
@@ -76,6 +77,38 @@ export function SoftwareDspPanel({
         : "border-hairline bg-panel text-ink-muted";
 
   const onSpeakers = output === "speakers";
+  const crossfeedBypassed = onSpeakers || Boolean(status.crossfeedBypassReason);
+  const crossfeedBypassLabel =
+    status.crossfeedBypassReason === "surround_layout"
+      ? t("sound.apoCrossfeedBypassSurround")
+      : status.crossfeedBypassReason === "sbx_surround"
+        ? t("sound.apoCrossfeedBypassSbx")
+        : t("sound.apoCrossfeedBypass");
+  const needsOpticalSafetyConfirm =
+    status.opticalVolumeActive &&
+    (settings.opticalVolumeMuted || settings.opticalVolumeDb <= -6);
+  const [pendingDangerAction, setPendingDangerAction] = useState<
+    "disable_apo" | "disable_opt_vol" | "disconnect" | null
+  >(null);
+
+  const runOrConfirm = (
+    action: "disable_apo" | "disable_opt_vol" | "disconnect",
+    fn: () => void
+  ) => {
+    if (needsOpticalSafetyConfirm) {
+      setPendingDangerAction(action);
+      return;
+    }
+    fn();
+  };
+
+  const confirmDangerAction = () => {
+    const act = pendingDangerAction;
+    setPendingDangerAction(null);
+    if (act === "disable_apo") onSetEnabled(false);
+    else if (act === "disable_opt_vol") onSetOpticalVolumeEnabled(false);
+    else if (act === "disconnect") onDisconnect();
+  };
 
   return (
     <section
@@ -113,7 +146,10 @@ export function SoftwareDspPanel({
               aria-checked={settings.enabled}
               aria-label={t("sound.apoEnableSwitch")}
               disabled={busy}
-              onClick={() => onSetEnabled(!settings.enabled)}
+              onClick={() => {
+                if (settings.enabled) runOrConfirm("disable_apo", () => onSetEnabled(false));
+                else onSetEnabled(true);
+              }}
               className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-150 ${
                 settings.enabled ? "bg-ink border-ink" : "bg-transparent border-control"
               }`}
@@ -165,6 +201,40 @@ export function SoftwareDspPanel({
 
       {isConnected && (
         <div className="flex flex-col gap-3">
+          {status.lastWriteError && (
+            <div
+              role="alert"
+              className="px-2.5 py-2 rounded-[8px] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[0.6875rem] text-[var(--status-warn-text)]"
+            >
+              {`${t("sound.apoWriteError")}: ${status.lastWriteError}`}
+            </div>
+          )}
+
+          {pendingDangerAction && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-[8px] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[0.6875rem] text-[var(--status-warn-text)]"
+            >
+              <span className="font-medium">{t("sound.apoSafetyConfirmTitle")}</span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={confirmDangerAction}
+                  className="min-h-6 px-2 py-0.5 rounded bg-[var(--status-error)] text-white font-medium cursor-pointer pressable"
+                >
+                  {t("sound.apoSafetyConfirmYes")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingDangerAction(null)}
+                  className="min-h-6 px-2 py-0.5 rounded border border-hairline bg-panel text-ink font-medium cursor-pointer pressable"
+                >
+                  {t("sound.apoSafetyConfirmCancel")}
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2 text-[0.6875rem] text-ink-muted">
             {directMode && (
               <span className="inline-flex items-center gap-1.5 text-[var(--status-success-text)] font-medium">
@@ -180,16 +250,16 @@ export function SoftwareDspPanel({
 
           <div
             className={`flex items-center justify-between gap-3 transition-opacity duration-150 ${
-              !settings.enabled ? "opacity-55" : ""
+              !settings.enabled || crossfeedBypassed ? "opacity-55" : ""
             }`}
           >
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <span className="text-[0.75rem] font-medium text-ink truncate">
                 {t("sound.apoCrossfeed")}
               </span>
-              {onSpeakers && (
+              {crossfeedBypassed && (
                 <span className="px-1.5 py-0.5 text-[0.625rem] font-medium rounded border border-hairline bg-panel text-ink-muted shrink-0">
-                  {t("sound.apoCrossfeedBypass")}
+                  {crossfeedBypassLabel}
                 </span>
               )}
             </div>
@@ -204,10 +274,10 @@ export function SoftwareDspPanel({
                   <button
                     key={opt.id}
                     type="button"
-                    disabled={busy || !settings.enabled}
+                    disabled={busy || !settings.enabled || crossfeedBypassed}
                     aria-pressed={active}
                     onClick={() => onSetCrossfeed(opt.id)}
-                    className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.6875rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-45 pressable ${
+                    className={`min-h-7 px-2.5 py-1 rounded-[6px] text-[0.6875rem] font-medium whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed pressable ${
                       active
                         ? "bg-ink text-panel"
                         : "bg-transparent text-ink-muted hover:text-ink"
@@ -249,7 +319,13 @@ export function SoftwareDspPanel({
               role="switch"
               aria-checked={settings.opticalVolumeEnabled}
               disabled={busy || !settings.enabled}
-              onClick={() => onSetOpticalVolumeEnabled(!settings.opticalVolumeEnabled)}
+              onClick={() => {
+                if (settings.opticalVolumeEnabled) {
+                  runOrConfirm("disable_opt_vol", () => onSetOpticalVolumeEnabled(false));
+                } else {
+                  onSetOpticalVolumeEnabled(true);
+                }
+              }}
               className={`w-[2.125rem] h-5 rounded-full border relative shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-150 ${
                 settings.opticalVolumeEnabled
                   ? "bg-ink border-ink"
@@ -274,7 +350,7 @@ export function SoftwareDspPanel({
             <button
               type="button"
               disabled={busy}
-              onClick={onDisconnect}
+              onClick={() => runOrConfirm("disconnect", onDisconnect)}
               className="inline-flex items-center gap-1.5 min-h-7 px-2.5 py-1 rounded-md border border-hairline bg-panel text-[0.6875rem] font-medium text-ink-muted hover:text-[var(--status-error)] hover:bg-selection cursor-pointer disabled:opacity-45 shrink-0 pressable"
             >
               <Unplug className="w-3 h-3 shrink-0" strokeWidth={1.75} />

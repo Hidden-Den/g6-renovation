@@ -26,19 +26,24 @@ use crate::commands::{
     restore_builtin_profiles, save_custom_profile, scan_sb_command_imports, set_audio_format,
     set_autoprofiles_enabled, set_autostart, set_balance, set_bass_xover, set_channel_layout,
     set_crossfeed_mode, set_dac_filter, set_decoder_mode, set_close_behavior, set_direct_mode,
-    set_eq_band, set_eq_enabled, set_eq_preamp, set_hotkeys, set_input_level, set_lighting_color,
-    set_lighting_enabled, set_lighting_mode, set_mic_boost, set_mute, set_noise_reduction_level,
-    set_notifications_enabled, set_optical_volume_enabled, set_optical_volume_level, set_output,
-    set_profile_pinned, set_sbx_effect, set_sbx_master, set_scout_mode, set_smart_volume_mode,
-    set_software_dsp_enabled, set_software_peq_band, set_software_peq_enabled,
-    set_software_peq_preamp, set_spdif_mode, set_speaker_connection, set_voice_switch, set_volume,
-    toggle_mic_mute, upsert_autoprofile_rule, BackendState,
+    set_eq_band, set_eq_enabled, set_eq_preamp, set_g6_default_playback, set_hotkeys,
+    set_input_level, set_lighting_color, set_lighting_enabled, set_lighting_mode, set_mic_boost,
+    set_mute, set_noise_reduction_level, set_notifications_enabled, set_optical_volume_enabled,
+    set_optical_volume_level, set_output, set_profile_pinned, set_sbx_effect, set_sbx_master,
+    set_scout_mode, set_smart_volume_mode, set_software_dsp_enabled, set_software_peq_band,
+    set_software_peq_enabled, set_software_peq_preamp, set_spdif_mode, set_speaker_connection,
+    set_voice_switch, set_volume, toggle_mic_mute, upsert_autoprofile_rule, BackendState,
 };
 use crate::g6_hid::G6WorkerHandle;
 use crate::software_dsp::{default_active_dsp_path, default_apo_config_path};
 use crate::state::{AppStateSnapshot, CloseBehavior};
-use crate::system::{get_autostart_enabled, is_system_taskbar_light, log_info, SystemEvent, SystemEventPump};
-use crate::tray::{apply_saved_window_bounds, setup_tray, update_tray_icon_for_theme};
+use crate::system::{
+    acquire_single_instance_or_activate, get_autostart_enabled, is_system_taskbar_light, log_info,
+    SystemEvent, SystemEventPump,
+};
+use crate::tray::{
+    apply_saved_window_bounds, setup_tray, show_or_recreate_main_window, update_tray_icon_for_theme,
+};
 use crate::win_audio::{read_audio_snapshot_for_mode, running_exe_names};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
@@ -47,6 +52,10 @@ use std::time::Duration;
 use tauri::{Manager, RunEvent, WindowEvent};
 
 pub fn run() {
+    let Some(_single_instance) = acquire_single_instance_or_activate() else {
+        return;
+    };
+
     let app = tauri::Builder::default()
         .setup(|app| {
             let (state_path, persisted) = initial_persisted_state();
@@ -94,6 +103,7 @@ pub fn run() {
                     autoprofiles: Arc::new(Mutex::new(autoprofiles_cfg.clone())),
                     auto_engine: Arc::new(Mutex::new(AutoProfileEngine::default())),
                     auto_eval_lock: Mutex::new(()),
+                    mode_transition_lock: Mutex::new(()),
                     system_pump: Mutex::new(None),
                     flushing_pending_profile: AtomicBool::new(false),
                     direct_mode_in_flight: AtomicUsize::new(0),
@@ -103,6 +113,9 @@ pub fn run() {
                     dsp_param_seq: Mutex::new(HashMap::new()),
                     audio_write_lock: Arc::new(Mutex::new(())),
                     volume_seq: AtomicU64::new(0),
+                    optical_volume_seq: AtomicU64::new(0),
+                    hotkey_in_flight: AtomicBool::new(false),
+                    last_tray_key: Mutex::new(None),
                     apo_config_path: default_apo_config_path(),
                     apo_active_path: default_active_dsp_path(),
                     apo_io_lock: Mutex::new(()),
@@ -157,6 +170,9 @@ pub fn run() {
                     SystemEvent::HotkeyPressed(action) => {
                         sys_backend.handle_hotkey(&app_handle_sys, action);
                     }
+                    SystemEvent::ActivateMainWindow => {
+                        show_or_recreate_main_window(&app_handle_sys);
+                    }
                 });
             *backend.system_pump.lock().unwrap() = Some(Arc::new(pump));
             if !hotkey_errors.is_empty() {
@@ -165,7 +181,13 @@ pub fn run() {
             log_info("G6 Renovation started");
             app.manage(Arc::clone(&backend));
 
-            let applied_taskbar_light = setup_tray(app)?;
+            let initial_snap = backend.snapshot();
+            let applied_taskbar_light = setup_tray(app, &initial_snap)?;
+            let post_tray_snap = backend.snapshot();
+            if crate::tray::sync_tray_menu(app.handle(), &post_tray_snap) {
+                *backend.last_tray_key.lock().unwrap() =
+                    Some(crate::tray::tray_menu_key(&post_tray_snap));
+            }
 
             if let Some(window) = app.get_webview_window("main") {
                 apply_saved_window_bounds(&window, backend.saved_window_bounds());
@@ -274,6 +296,7 @@ pub fn run() {
             set_speaker_connection,
             set_audio_format,
             set_channel_layout,
+            set_g6_default_playback,
             play_channel_test,
             set_close_behavior,
             set_sbx_master,

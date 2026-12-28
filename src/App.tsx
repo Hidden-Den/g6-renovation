@@ -40,6 +40,7 @@ import { PresetCatalogDialog, type CatalogTab } from "./components/PresetCatalog
 import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
 import { detectInitialLocale, saveLocale, translate, type I18nKey, type Locale } from "./i18n";
+import type { ChainPillAction } from "./lib/signalChain";
 import { applyThemeMode, loadThemeMode, type ThemeMode } from "./lib/theme";
 import {
   applyZoomValue,
@@ -165,6 +166,8 @@ const INITIAL_STATE: AppStateSnapshot = {
     ],
     micMuted: false,
     micControlAvailable: false,
+    isDefaultPlayback: true,
+    lastFormatError: null,
   },
   outputMemory: {
     headphones: { volume: 30, muted: false },
@@ -176,8 +179,40 @@ const INITIAL_STATE: AppStateSnapshot = {
     speakerConnection: "line_out",
     softwareDsp: {
       enabled: false,
-      peqEnabled: true,
-      peq: { preamp: 0, bands: [] },
+      peqEnabled: false,
+      peq: {
+        preamp: 0,
+        bands: [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000].map((freqHz) => ({
+          filterType: "PK" as const,
+          freqHz,
+          gainDb: 0,
+          q: 1.41,
+        })),
+      },
+      headphonesPeq: {
+        enabled: false,
+        peq: {
+          preamp: 0,
+          bands: [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000].map((freqHz) => ({
+            filterType: "PK" as const,
+            freqHz,
+            gainDb: 0,
+            q: 1.41,
+          })),
+        },
+      },
+      speakersPeq: {
+        enabled: false,
+        peq: {
+          preamp: 0,
+          bands: [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000].map((freqHz) => ({
+            filterType: "PK" as const,
+            freqHz,
+            gainDb: 0,
+            q: 1.41,
+          })),
+        },
+      },
       crossfeed: "off",
       opticalVolumeEnabled: false,
       opticalVolumeDb: 0,
@@ -187,8 +222,8 @@ const INITIAL_STATE: AppStateSnapshot = {
   sbCommandRunning: false,
   profiles: DEFAULT_BUILTIN_PROFILES,
   activeProfileId: null,
-  headphonesProfileId: "music",
-  speakersProfileId: "music",
+  headphonesProfileId: null,
+  speakersProfileId: null,
   headphonesQuickIds: DEFAULT_HEADPHONES_QUICK_IDS,
   speakersQuickIds: DEFAULT_SPEAKERS_QUICK_IDS,
   deletedBuiltinCount: 0,
@@ -210,6 +245,8 @@ const INITIAL_STATE: AppStateSnapshot = {
     activeDspPath: "",
     backupExists: false,
     opticalVolumeActive: false,
+    lastWriteError: null,
+    crossfeedBypassReason: null,
   },
 };
 
@@ -261,7 +298,21 @@ export function App() {
   const [state, setState] = useState<AppStateSnapshot>(
     () => g6Api.getInitialStateSync() ?? INITIAL_STATE
   );
-  const [busy, setBusy] = useState(false);
+  const [busyCount, setBusyCount] = useState(0);
+  const busy = busyCount > 0;
+  const busyCountRef = useRef(0);
+  const beginBusy = useCallback(() => {
+    busyCountRef.current += 1;
+    setBusyCount(busyCountRef.current);
+  }, []);
+  const endBusy = useCallback(() => {
+    busyCountRef.current = Math.max(0, busyCountRef.current - 1);
+    setBusyCount(busyCountRef.current);
+  }, []);
+  const [draftResetToken, setDraftResetToken] = useState(0);
+  const bumpDraftReset = useCallback(() => {
+    setDraftResetToken((n) => n + 1);
+  }, []);
   const [testingChannels, setTestingChannels] = useState(false);
   const [testingChannel, setTestingChannel] = useState<string | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
@@ -299,11 +350,14 @@ export function App() {
   const dragStartRef = useRef<{ x: number; w: number } | null>(null);
   const zoomToastTimerRef = useRef<number | null>(null);
   const volumeSeqRef = useRef(0);
-  const dspSeqRef = useRef(0);
+  const opticalVolSeqRef = useRef(0);
+  const dspSeqMapRef = useRef<Map<string, number>>(new Map());
   const balanceSeqRef = useRef(0);
   const nrSeqRef = useRef(0);
   const inputSeqRef = useRef<Record<string, number>>({});
   const lightingColorSeqRef = useRef(0);
+  const prevSubscribeKeyRef = useRef<string | null>(null);
+  const prevProfileIdRef = useRef<string | null>(null);
 
   const t = useCallback((key: I18nKey) => translate(locale, key), [locale]);
 
@@ -420,6 +474,17 @@ export function App() {
       });
     void g6Api.subscribe((snap) => {
       if (active) {
+        const key = `${snap.hid.output}|${snap.hid.directMode}|${snap.hid.spdifMode}`;
+        const routeChanged =
+          prevSubscribeKeyRef.current !== null && prevSubscribeKeyRef.current !== key;
+        const profileSwitchedToOther =
+          prevProfileIdRef.current !== snap.activeProfileId &&
+          snap.activeProfileId !== null;
+        if (routeChanged || profileSwitchedToOther) {
+          bumpDraftReset();
+        }
+        prevSubscribeKeyRef.current = key;
+        prevProfileIdRef.current = snap.activeProfileId;
         setState(snap);
         if (!snap.sbCommandRunning) setBannerDismissed(false);
       }
@@ -443,26 +508,36 @@ export function App() {
     };
   }, []);
 
-  const runAction = useCallback(async (fn: () => Promise<AppStateSnapshot>) => {
-    setBusy(true);
-    try {
-      const next = await fn();
-      setState(next);
-      setErrorToast(null);
-    } catch (err) {
-      setErrorToast(normalizeCommandError(err));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+  const runAction = useCallback(
+    async (fn: () => Promise<AppStateSnapshot>, resetDrafts = false) => {
+      beginBusy();
+      try {
+        const next = await fn();
+        setState(next);
+        if (resetDrafts) bumpDraftReset();
+        setErrorToast(null);
+      } catch (err) {
+        setErrorToast(normalizeCommandError(err));
+      } finally {
+        endBusy();
+      }
+    },
+    [beginBusy, endBusy, bumpDraftReset]
+  );
 
-  // Auto-switch EQ tab to PEQ when entering Direct Mode / S/PDIF Direct while APO is ready.
+  // Bidirectional EQ tab auto-switch on Direct Mode / S/PDIF Direct transitions.
   useEffect(() => {
     const hwBypassed =
       state.hid.directMode ||
       (state.hid.output === "speakers" && state.hid.spdifMode === "direct");
     const apoReady =
       state.softwareDspStatus.apoConnected && state.outputMemory.softwareDsp.enabled;
+    const hwEqLive =
+      state.hid.connection === "connected" &&
+      !hwBypassed &&
+      !state.hid.scoutActive &&
+      state.hid.dsp.eq.enabled;
+    const peqLive = apoReady && state.outputMemory.softwareDsp.peqEnabled;
     const prev = prevHwBypassedRef.current;
     prevHwBypassedRef.current = hwBypassed;
     if (prev === null) {
@@ -473,29 +548,35 @@ export function App() {
     }
     if (!prev && hwBypassed && apoReady) {
       setEqMode("peq");
+    } else if (prev && !hwBypassed && !peqLive && hwEqLive) {
+      setEqMode("hardware");
     }
   }, [
+    state.hid.connection,
     state.hid.directMode,
     state.hid.output,
     state.hid.spdifMode,
+    state.hid.scoutActive,
+    state.hid.dsp.eq.enabled,
     state.softwareDspStatus.apoConnected,
     state.outputMemory.softwareDsp.enabled,
+    state.outputMemory.softwareDsp.peqEnabled,
     explicitEqModeParam,
   ]);
 
   const handleSetOutput = useCallback(
-    (target: OutputTarget) => void runAction(() => g6Api.setOutput(target)),
+    (target: OutputTarget) => void runAction(() => g6Api.setOutput(target), true),
     [runAction]
   );
 
   const handleSetDirectMode = useCallback(
-    (enabled: boolean) => void runAction(() => g6Api.setDirectMode(enabled)),
+    (enabled: boolean) => void runAction(() => g6Api.setDirectMode(enabled), true),
     [runAction]
   );
 
-  const handleSetVolume = useCallback((volume: number) => {
+  const handleSetVolume = useCallback((volume: number): Promise<void> => {
     const seq = ++volumeSeqRef.current;
-    void g6Api
+    return g6Api
       .setVolume(volume)
       .then((next) => {
         if (seq === volumeSeqRef.current) {
@@ -505,10 +586,15 @@ export function App() {
       .catch((err) => setErrorToast(normalizeCommandError(err)));
   }, []);
 
-  const handleSetMute = useCallback((muted: boolean) => {
-    void g6Api
+  const handleSetMute = useCallback((muted: boolean): Promise<void> => {
+    const seq = ++volumeSeqRef.current;
+    return g6Api
       .setMute(muted)
-      .then((next) => setState(next))
+      .then((next) => {
+        if (seq === volumeSeqRef.current) {
+          setState(next);
+        }
+      })
       .catch((err) => setErrorToast(normalizeCommandError(err)));
   }, []);
 
@@ -529,13 +615,18 @@ export function App() {
   );
 
   const handleSetSpdifMode = useCallback(
-    (mode: SpdifOutMode) => void runAction(() => g6Api.setSpdifMode(mode)),
+    (mode: SpdifOutMode) => void runAction(() => g6Api.setSpdifMode(mode), true),
     [runAction]
   );
 
   const handleSetSpeakerConnection = useCallback(
     (connection: SpeakerConnection) =>
-      void runAction(() => g6Api.setSpeakerConnection(connection)),
+      void runAction(() => g6Api.setSpeakerConnection(connection), true),
+    [runAction]
+  );
+
+  const handleSetG6DefaultPlayback = useCallback(
+    () => void runAction(() => g6Api.setG6DefaultPlayback()),
     [runAction]
   );
 
@@ -556,9 +647,9 @@ export function App() {
     [runAction]
   );
 
-  const handleSetBalance = useCallback((balance: number) => {
+  const handleSetBalance = useCallback((balance: number): Promise<void> => {
     const seq = ++balanceSeqRef.current;
-    void g6Api
+    return g6Api
       .setBalance(balance)
       .then((next) => {
         if (seq === balanceSeqRef.current) setState(next);
@@ -567,10 +658,10 @@ export function App() {
   }, []);
 
   const handleSetInputLevel = useCallback(
-    (kind: InputKind, volume?: number, muted?: boolean) => {
+    (kind: InputKind, volume?: number, muted?: boolean): Promise<void> => {
       const seq = (inputSeqRef.current[kind] ?? 0) + 1;
       inputSeqRef.current[kind] = seq;
-      void g6Api
+      return g6Api
         .setInputLevel(kind, volume, muted)
         .then((next) => {
           if (seq === inputSeqRef.current[kind]) setState(next);
@@ -592,9 +683,9 @@ export function App() {
     [runAction]
   );
 
-  const handleSetNoiseReductionLevel = useCallback((level: number) => {
+  const handleSetNoiseReductionLevel = useCallback((level: number): Promise<void> => {
     const seq = ++nrSeqRef.current;
-    void g6Api
+    return g6Api
       .setNoiseReductionLevel(level)
       .then((next) => {
         if (seq === nrSeqRef.current) setState(next);
@@ -709,7 +800,7 @@ export function App() {
   }, []);
 
   const handleResetAllDefaults = useCallback(async (): Promise<boolean> => {
-    setBusy(true);
+    beginBusy();
     try {
       const next = await g6Api.resetAllToDefaults();
       setState(next);
@@ -722,6 +813,7 @@ export function App() {
         // ignore storage errors
       }
       setEqMode("hardware");
+      bumpDraftReset();
       setAbSlots({
         headphones: { slot: "a", a: null, b: null },
         speakers: { slot: "a", a: null, b: null },
@@ -733,74 +825,80 @@ export function App() {
       setErrorToast(normalizeCommandError(err));
       return false;
     } finally {
-      setBusy(false);
+      endBusy();
     }
-  }, [setTheme, updateZoom]);
+  }, [beginBusy, endBusy, bumpDraftReset, setTheme, updateZoom]);
 
   const handleRefresh = useCallback(() => {
     setBannerDismissed(false);
     void runAction(() => g6Api.refreshState());
   }, [runAction]);
 
-  const runDspQuiet = useCallback((fn: () => Promise<AppStateSnapshot>): Promise<void> => {
-    const seq = ++dspSeqRef.current;
-    return fn()
-      .then((next) => {
-        if (seq === dspSeqRef.current) {
-          setState(next);
-        }
-      })
-      .catch((err) => setErrorToast(normalizeCommandError(err)));
-  }, []);
+  const runDspQuiet = useCallback(
+    (key: string, fn: () => Promise<AppStateSnapshot>): Promise<void> => {
+      const seq = (dspSeqMapRef.current.get(key) ?? 0) + 1;
+      dspSeqMapRef.current.set(key, seq);
+      return fn()
+        .then((next) => {
+          if (dspSeqMapRef.current.get(key) === seq) {
+            setState(next);
+          }
+        })
+        .catch((err) => setErrorToast(normalizeCommandError(err)));
+    },
+    []
+  );
 
   const handleSetSbxMaster = useCallback(
-    (enabled: boolean) => runDspQuiet(() => g6Api.setSbxMaster(enabled)),
+    (enabled: boolean) => runDspQuiet("sbx_master", () => g6Api.setSbxMaster(enabled)),
     [runDspQuiet]
   );
 
   const handleSetScoutMode = useCallback(
-    (enabled: boolean) => runDspQuiet(() => g6Api.setScoutMode(enabled)),
+    (enabled: boolean) => runDspQuiet("scout", () => g6Api.setScoutMode(enabled)),
     [runDspQuiet]
   );
 
   const handleSetSbxEffect = useCallback(
     (effect: SbxEffect, enabled?: boolean, level?: number) =>
-      runDspQuiet(() => g6Api.setSbxEffect(effect, enabled, level)),
+      runDspQuiet(`sbx_${effect}`, () => g6Api.setSbxEffect(effect, enabled, level)),
     [runDspQuiet]
   );
 
   const handleSetSmartVolumeMode = useCallback(
-    (mode: SmartVolumeMode) => runDspQuiet(() => g6Api.setSmartVolumeMode(mode)),
+    (mode: SmartVolumeMode) =>
+      runDspQuiet("smart_vol_mode", () => g6Api.setSmartVolumeMode(mode)),
     [runDspQuiet]
   );
 
   const handleSetBassXover = useCallback(
-    (hz: number) => runDspQuiet(() => g6Api.setBassXover(hz)),
+    (hz: number) => runDspQuiet("bass_xover", () => g6Api.setBassXover(hz)),
     [runDspQuiet]
   );
 
   const handleSetEqEnabled = useCallback(
-    (enabled: boolean) => runDspQuiet(() => g6Api.setEqEnabled(enabled)),
+    (enabled: boolean) => runDspQuiet("eq_enabled", () => g6Api.setEqEnabled(enabled)),
     [runDspQuiet]
   );
 
   const handleSetEqPreamp = useCallback(
-    (db: number) => runDspQuiet(() => g6Api.setEqPreamp(db)),
+    (db: number) => runDspQuiet("eq_preamp", () => g6Api.setEqPreamp(db)),
     [runDspQuiet]
   );
 
   const handleSetEqBand = useCallback(
-    (bandIndex: number, db: number) => runDspQuiet(() => g6Api.setEqBand(bandIndex, db)),
+    (bandIndex: number, db: number) =>
+      runDspQuiet(`eq_band_${bandIndex}`, () => g6Api.setEqBand(bandIndex, db)),
     [runDspQuiet]
   );
 
   const handleResetEqFlat = useCallback(
-    () => runDspQuiet(() => g6Api.resetEqFlat()),
+    () => runDspQuiet("eq_reset", () => g6Api.resetEqFlat()),
     [runDspQuiet]
   );
 
   const handleAutoPreamp = useCallback(
-    () => runDspQuiet(() => g6Api.autoPreamp()),
+    () => runDspQuiet("eq_auto_preamp", () => g6Api.autoPreamp()),
     [runDspQuiet]
   );
 
@@ -809,12 +907,15 @@ export function App() {
       const output = state.hid.output;
       const entry = abSlotsRef.current[output];
       if (entry.slot === nextSlot) return;
+      const currentSw = state.outputMemory.softwareDsp;
       const currentSnap: DspAbSlot = {
         sbxMaster: state.hid.sbxActive,
         scoutMode: state.hid.scoutActive,
         sbx: structuredClone(state.hid.dsp.sbx),
         eq: structuredClone(state.hid.dsp.eq),
         profileId: state.activeProfileId,
+        peqEnabled: currentSw.peqEnabled,
+        peq: structuredClone(currentSw.peq),
       };
       const target = entry[nextSlot];
       if (!target) {
@@ -829,40 +930,62 @@ export function App() {
         };
         abSlotsRef.current = updated;
         setAbSlots(updated);
+        bumpDraftReset();
         return;
       }
       const prevSlot = entry.slot;
-      setBusy(true);
-      void g6Api
-        .applyDspSnapshot(
-          target.sbxMaster,
-          target.scoutMode,
-          target.sbx,
-          target.eq,
-          target.profileId
-        )
-        .then((next) => {
-          setState(next);
-          setErrorToast(null);
-          const updated = {
-            ...abSlotsRef.current,
-            [output]: {
-              ...abSlotsRef.current[output],
-              slot: nextSlot,
-              [prevSlot]: currentSnap,
-            },
-          };
-          abSlotsRef.current = updated;
-          setAbSlots(updated);
-        })
+      const hwCanApply =
+        state.hid.connection === "connected" &&
+        !state.hid.directMode &&
+        !(state.hid.output === "speakers" && state.hid.spdifMode === "direct");
+      const apoReady =
+        state.softwareDspStatus.apoConnected && state.outputMemory.softwareDsp.enabled;
+      beginBusy();
+      void (async () => {
+        let next = state;
+        if (hwCanApply) {
+          next = await g6Api.applyDspSnapshot(
+            target.sbxMaster,
+            target.scoutMode,
+            target.sbx,
+            target.eq,
+            target.profileId
+          );
+        }
+        if (apoReady && target.peq !== undefined && target.peqEnabled !== undefined) {
+          next = await g6Api.setSoftwarePeqEnabled(target.peqEnabled);
+          next = await g6Api.setSoftwarePeqPreamp(target.peq.preamp);
+          for (let i = 0; i < target.peq.bands.length; i++) {
+            next = await g6Api.setSoftwarePeqBand(i, target.peq.bands[i]);
+          }
+        }
+        setState(next);
+        bumpDraftReset();
+        setErrorToast(null);
+        const updated = {
+          ...abSlotsRef.current,
+          [output]: {
+            ...abSlotsRef.current[output],
+            slot: nextSlot,
+            [prevSlot]: currentSnap,
+          },
+        };
+        abSlotsRef.current = updated;
+        setAbSlots(updated);
+      })()
         .catch((err) => setErrorToast(normalizeCommandError(err)))
-        .finally(() => setBusy(false));
+        .finally(() => endBusy());
     },
-    [state.hid.output, state.hid.sbxActive, state.hid.scoutActive, state.hid.dsp, state.activeProfileId]
+    [
+      state,
+      beginBusy,
+      endBusy,
+      bumpDraftReset,
+    ]
   );
 
   const handleApplyProfile = useCallback(
-    (profileId: string) => void runAction(() => g6Api.applyProfile(profileId)),
+    (profileId: string) => void runAction(() => g6Api.applyProfile(profileId), true),
     [runAction]
   );
 
@@ -985,52 +1108,115 @@ export function App() {
     void g6Api.openEqualizerApoSite().catch((err) => setErrorToast(normalizeCommandError(err)));
   }, []);
   const handleSetSoftwareDspEnabled = useCallback(
-    (enabled: boolean) => void runDspQuiet(() => g6Api.setSoftwareDspEnabled(enabled)),
+    (enabled: boolean) => void runDspQuiet("sw_enabled", () => g6Api.setSoftwareDspEnabled(enabled)),
     [runDspQuiet]
   );
   const handleSetSoftwarePeqEnabled = useCallback(
-    (enabled: boolean) => void runDspQuiet(() => g6Api.setSoftwarePeqEnabled(enabled)),
+    (enabled: boolean) =>
+      void runDspQuiet("sw_peq_enabled", () => g6Api.setSoftwarePeqEnabled(enabled)),
     [runDspQuiet]
   );
   const handleSetSoftwarePeqPreamp = useCallback(
-    (db: number) => void runDspQuiet(() => g6Api.setSoftwarePeqPreamp(db)),
+    (db: number): Promise<void> =>
+      runDspQuiet("sw_peq_preamp", () => g6Api.setSoftwarePeqPreamp(db)),
     [runDspQuiet]
   );
   const handleSetSoftwarePeqBand = useCallback(
-    (bandIndex: number, band: PeqBand) =>
-      void runDspQuiet(() => g6Api.setSoftwarePeqBand(bandIndex, band)),
+    (bandIndex: number, band: PeqBand): Promise<void> =>
+      runDspQuiet(`sw_peq_band_${bandIndex}`, () => g6Api.setSoftwarePeqBand(bandIndex, band)),
     [runDspQuiet]
   );
   const handleAutoSoftwarePeqPreamp = useCallback(
-    () => void runDspQuiet(() => g6Api.autoSoftwarePeqPreamp()),
+    () => void runDspQuiet("sw_peq_auto", () => g6Api.autoSoftwarePeqPreamp()),
     [runDspQuiet]
   );
   const handleResetSoftwarePeqFlat = useCallback(
-    () => void runDspQuiet(() => g6Api.resetSoftwarePeqFlat()),
+    () => void runDspQuiet("sw_peq_reset", () => g6Api.resetSoftwarePeqFlat()),
     [runDspQuiet]
   );
   const handleLoadSoftwarePeqFromProfile = useCallback(
     (profileId: string) =>
-      void runDspQuiet(() => g6Api.loadSoftwarePeqFromProfile(profileId)),
+      void runDspQuiet("sw_peq_load", () => g6Api.loadSoftwarePeqFromProfile(profileId)),
     [runDspQuiet]
   );
   const handleSetCrossfeed = useCallback(
-    (mode: CrossfeedMode) => void runDspQuiet(() => g6Api.setCrossfeedMode(mode)),
+    (mode: CrossfeedMode) => void runDspQuiet("sw_crossfeed", () => g6Api.setCrossfeedMode(mode)),
     [runDspQuiet]
   );
   const handleSetOpticalVolumeEnabled = useCallback(
-    (enabled: boolean) => void runDspQuiet(() => g6Api.setOpticalVolumeEnabled(enabled)),
+    (enabled: boolean) =>
+      void runDspQuiet("sw_opt_vol_enabled", () => g6Api.setOpticalVolumeEnabled(enabled)),
     [runDspQuiet]
   );
-  const handleSetOpticalVolume = useCallback((db: number, muted?: boolean) => {
-    const seq = ++volumeSeqRef.current;
-    void g6Api
+  const handleSetOpticalVolume = useCallback((db: number, muted?: boolean): Promise<void> => {
+    const seq = ++opticalVolSeqRef.current;
+    return g6Api
       .setOpticalVolumeLevel(db, muted)
       .then((next) => {
-        if (seq === volumeSeqRef.current) setState(next);
+        if (seq === opticalVolSeqRef.current) setState(next);
       })
       .catch((err) => setErrorToast(normalizeCommandError(err)));
   }, []);
+
+  const handleChainAction = useCallback(
+    (action: ChainPillAction) => {
+      switch (action) {
+        case "disable_direct":
+          handleSetDirectMode(false);
+          break;
+        case "disable_spdif_direct":
+          handleSetSpdifMode("off");
+          break;
+        case "disable_scout":
+          void handleSetScoutMode(false);
+          break;
+        case "disable_sbx_master":
+          void handleSetSbxMaster(false);
+          break;
+        case "disable_hw_eq":
+          void handleSetEqEnabled(false);
+          break;
+        case "disable_sw_peq":
+          handleSetSoftwarePeqEnabled(false);
+          break;
+        case "disable_crossfeed":
+          handleSetCrossfeed("off");
+          break;
+        case "reset_balance":
+          void handleSetBalance(0);
+          break;
+      }
+    },
+    [
+      handleSetDirectMode,
+      handleSetSpdifMode,
+      handleSetScoutMode,
+      handleSetSbxMaster,
+      handleSetEqEnabled,
+      handleSetSoftwarePeqEnabled,
+      handleSetCrossfeed,
+      handleSetBalance,
+    ]
+  );
+
+  const handleSilenceUnmute = useCallback(() => {
+    if (state.audio.muted) {
+      void handleSetMute(false);
+    }
+    if (
+      state.softwareDspStatus.opticalVolumeActive &&
+      state.outputMemory.softwareDsp.opticalVolumeMuted
+    ) {
+      void handleSetOpticalVolume(state.outputMemory.softwareDsp.opticalVolumeDb, false);
+    }
+  }, [
+    state.audio.muted,
+    state.softwareDspStatus.opticalVolumeActive,
+    state.outputMemory.softwareDsp.opticalVolumeMuted,
+    state.outputMemory.softwareDsp.opticalVolumeDb,
+    handleSetMute,
+    handleSetOpticalVolume,
+  ]);
 
   useEffect(() => {
     if (catalogOpen && importScan === null && !importLoading) {
@@ -1101,6 +1287,11 @@ export function App() {
     const opticalActive =
       state.hid.output === "speakers" &&
       (state.outputMemory.speakerConnection === "optical" || state.hid.spdifMode === "direct");
+    const spdifDirectBypass =
+      state.hid.output === "speakers" && state.hid.spdifMode === "direct";
+    const hidReady = state.hid.connection === "connected" && !busy;
+    const apoReady =
+      state.softwareDspStatus.apoConnected && state.outputMemory.softwareDsp.enabled;
     return [
       { id: "tab-output", label: t("nav.output"), run: () => setActiveTab("output") },
       { id: "tab-sound", label: t("nav.sound"), run: () => setActiveTab("sound") },
@@ -1108,13 +1299,17 @@ export function App() {
       { id: "tab-device", label: t("nav.device"), run: () => setActiveTab("device") },
       { id: "tab-auto", label: t("nav.auto"), run: () => setActiveTab("auto") },
       { id: "tab-settings", label: t("nav.settings"), run: () => setActiveTab("settings") },
-      {
-        id: "act-output",
-        label: t("palette.switchOutput"),
-        run: () =>
-          handleSetOutput(state.hid.output === "headphones" ? "speakers" : "headphones"),
-      },
-      ...(!(opticalActive && !state.hid.directMode)
+      ...(hidReady
+        ? [
+            {
+              id: "act-output",
+              label: t("palette.switchOutput"),
+              run: () =>
+                handleSetOutput(state.hid.output === "headphones" ? "speakers" : "headphones"),
+            },
+          ]
+        : []),
+      ...(hidReady && !(opticalActive && !state.hid.directMode)
         ? [
             {
               id: "act-direct",
@@ -1123,7 +1318,7 @@ export function App() {
             },
           ]
         : []),
-      ...(state.hid.connection === "connected" && !state.hid.directMode
+      ...(hidReady && !state.hid.directMode && !spdifDirectBypass
         ? [
             {
               id: "act-scout",
@@ -1148,15 +1343,27 @@ export function App() {
           handleOpenCatalog("sb");
         },
       },
-      ...(state.hid.connection === "connected" && !state.hid.directMode
+      ...(eqMode === "peq" && apoReady && !busy
         ? [
             {
               id: "act-auto-preamp",
               label: t("palette.autoPreamp"),
-              run: () => handleAutoPreamp(),
+              run: () => handleAutoSoftwarePeqPreamp(),
             },
           ]
-        : []),
+        : eqMode === "hardware" &&
+            hidReady &&
+            !state.hid.directMode &&
+            !spdifDirectBypass &&
+            !state.hid.scoutActive
+          ? [
+              {
+                id: "act-auto-preamp",
+                label: t("palette.autoPreamp"),
+                run: () => handleAutoPreamp(),
+              },
+            ]
+          : []),
       {
         id: "act-eq-mode",
         label: t("palette.toggleEqMode"),
@@ -1208,8 +1415,12 @@ export function App() {
       state.audio.endpointFound,
       state.audio.muted,
       state.softwareDspStatus.opticalVolumeActive,
+      state.softwareDspStatus.apoConnected,
+      state.outputMemory.softwareDsp.enabled,
       state.outputMemory.softwareDsp.opticalVolumeDb,
       state.outputMemory.softwareDsp.opticalVolumeMuted,
+      busy,
+      eqMode,
       theme,
       locale,
       handleSetOutput,
@@ -1217,6 +1428,7 @@ export function App() {
       handleSetScoutMode,
       handleOpenCatalog,
       handleAutoPreamp,
+      handleAutoSoftwarePeqPreamp,
       handleSetMute,
       handleSetOpticalVolume,
       setTheme,
@@ -1278,6 +1490,7 @@ export function App() {
                   onPlayChannelTest={handlePlayChannelTest}
                   onSetSpeakerConnection={handleSetSpeakerConnection}
                   onSetSpdifMode={handleSetSpdifMode}
+                  onSetG6DefaultPlayback={handleSetG6DefaultPlayback}
                 />
               )}
 
@@ -1287,7 +1500,12 @@ export function App() {
                   state={state}
                   busy={busy}
                   eqMode={eqMode}
+                  draftResetToken={draftResetToken}
                   onSetEqMode={setEqMode}
+                  onChainAction={handleChainAction}
+                  onMakeDefault={handleSetG6DefaultPlayback}
+                  onUnmute={handleSilenceUnmute}
+                  onDisableDirect={() => handleSetDirectMode(false)}
                   abSlot={activeAbSlot}
                   onSwitchAbSlot={handleSwitchAbSlot}
                   onSetSbxMaster={handleSetSbxMaster}
@@ -1457,6 +1675,8 @@ export function App() {
         t={t}
         open={catalogOpen}
         initialTab={catalogTab}
+        hidConnected={state.hid.connection === "connected"}
+        busy={busy}
         profiles={state.profiles}
         activeProfileId={state.activeProfileId}
         currentOutput={state.hid.output}
@@ -1489,6 +1709,7 @@ export function App() {
         open={ruleDialogOpen}
         initialRule={editingRule}
         profiles={state.profiles}
+        speakerConnection={state.outputMemory.speakerConnection}
         onSave={handleUpsertRule}
         onClose={() => {
           setRuleDialogOpen(false);

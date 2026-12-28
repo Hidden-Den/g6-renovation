@@ -11,8 +11,8 @@ interface PeqEditorProps {
   disabled: boolean;
   canLoadFromProfile: boolean;
   onLoadFromProfile: () => void;
-  onChangePreamp: (db: number) => void;
-  onChangeBand: (index: number, band: PeqBand) => void;
+  onChangePreamp: (db: number) => Promise<void> | void;
+  onChangeBand: (index: number, band: PeqBand) => Promise<void> | void;
 }
 
 const FILTER_TYPES: PeqFilterType[] = ["PK", "LSC", "HSC"];
@@ -105,8 +105,11 @@ export function PeqEditor({
 }: PeqEditorProps) {
   const [draftPreamp, setDraftPreamp] = useState<number | null>(null);
   const [draftBands, setDraftBands] = useState<Record<number, PeqBand>>({});
+  const latestBandsRef = useRef<Record<number, PeqBand>>({});
   const timersRef = useRef<Map<string, number>>(new Map());
-  const pendingRef = useRef<Map<string, () => void>>(new Map());
+  const pendingRef = useRef<Map<string, () => Promise<void> | void>>(new Map());
+  const inFlightRef = useRef<Map<string, number>>(new Map());
+  const genRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     const timers = timersRef.current;
@@ -116,30 +119,58 @@ export function PeqEditor({
     };
   }, []);
 
-  const scheduleKey = useCallback((key: string, fn: () => void) => {
-    pendingRef.current.set(key, fn);
-    if (!timersRef.current.has(key)) {
-      const id = window.setTimeout(() => {
-        timersRef.current.delete(key);
-        const latest = pendingRef.current.get(key);
-        pendingRef.current.delete(key);
-        latest?.();
-      }, 35);
-      timersRef.current.set(key, id);
-    }
-  }, []);
+  const runTracked = useCallback(
+    (key: string, fn: () => Promise<void> | void, gen: number, clearDraft: () => void) => {
+      inFlightRef.current.set(key, (inFlightRef.current.get(key) ?? 0) + 1);
+      void Promise.resolve(fn()).finally(() => {
+        const rem = Math.max(0, (inFlightRef.current.get(key) ?? 1) - 1);
+        if (rem === 0) inFlightRef.current.delete(key);
+        else inFlightRef.current.set(key, rem);
+        if (rem === 0 && (genRef.current.get(key) ?? 0) === gen) {
+          clearDraft();
+        }
+      });
+    },
+    []
+  );
 
-  const flushKey = useCallback((key: string, clearDraft: () => void) => {
-    const timer = timersRef.current.get(key);
-    if (timer !== undefined) {
-      window.clearTimeout(timer);
-      timersRef.current.delete(key);
-    }
-    const latest = pendingRef.current.get(key);
-    pendingRef.current.delete(key);
-    latest?.();
-    clearDraft();
-  }, []);
+  const scheduleKey = useCallback(
+    (key: string, fn: () => Promise<void> | void, clearDraft: () => void) => {
+      const gen = (genRef.current.get(key) ?? 0) + 1;
+      genRef.current.set(key, gen);
+      pendingRef.current.set(key, fn);
+      if (!timersRef.current.has(key)) {
+        const id = window.setTimeout(() => {
+          timersRef.current.delete(key);
+          const latest = pendingRef.current.get(key);
+          pendingRef.current.delete(key);
+          const curGen = genRef.current.get(key) ?? gen;
+          if (latest) runTracked(key, latest, curGen, clearDraft);
+        }, 35);
+        timersRef.current.set(key, id);
+      }
+    },
+    [runTracked]
+  );
+
+  const flushKey = useCallback(
+    (key: string, clearDraft: () => void) => {
+      const timer = timersRef.current.get(key);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timersRef.current.delete(key);
+      }
+      const latest = pendingRef.current.get(key);
+      pendingRef.current.delete(key);
+      const gen = genRef.current.get(key) ?? 0;
+      if (latest) {
+        runTracked(key, latest, gen, clearDraft);
+      } else if ((inFlightRef.current.get(key) ?? 0) === 0) {
+        clearDraft();
+      }
+    },
+    [runTracked]
+  );
 
   const livePeq = useMemo<ParametricEqPreset>(() => {
     const bands = peq.bands.slice(0, 10).map((b, idx) => draftBands[idx] ?? b);
@@ -151,28 +182,39 @@ export function PeqEditor({
 
   const preampPct = ((Math.max(-12, Math.min(12, livePeq.preamp)) + 12) / 24) * 100;
 
+  const clearBandDraft = useCallback((index: number) => {
+    delete latestBandsRef.current[index];
+    setDraftBands((prev) => {
+      if (!(index in prev)) return prev;
+      const next = { ...prev };
+      delete next[index];
+      return next;
+    });
+  }, []);
+
   const updateBandField = (index: number, patch: Partial<PeqBand>, immediate = true) => {
-    const current = draftBands[index] ?? peq.bands[index];
+    const current = latestBandsRef.current[index] ?? draftBands[index] ?? peq.bands[index];
     if (!current) return;
     const clamped = clampPeqBand({ ...current, ...patch });
+    latestBandsRef.current[index] = clamped;
+    setDraftBands((prev) => ({ ...prev, [index]: clamped }));
+    const key = `peq_band_${index}`;
     if (immediate) {
-      const key = `peq_band_${index}`;
       const timer = timersRef.current.get(key);
       if (timer !== undefined) {
         window.clearTimeout(timer);
         timersRef.current.delete(key);
       }
       pendingRef.current.delete(key);
-      setDraftBands((prev) => {
-        if (!(index in prev)) return prev;
-        const next = { ...prev };
-        delete next[index];
-        return next;
-      });
-      onChangeBand(index, clamped);
+      const gen = (genRef.current.get(key) ?? 0) + 1;
+      genRef.current.set(key, gen);
+      runTracked(key, () => onChangeBand(index, clamped), gen, () => clearBandDraft(index));
     } else {
-      setDraftBands((prev) => ({ ...prev, [index]: clamped }));
-      scheduleKey(`peq_band_${index}`, () => onChangeBand(index, clamped));
+      scheduleKey(
+        key,
+        () => onChangeBand(index, clamped),
+        () => clearBandDraft(index)
+      );
     }
   };
 
@@ -189,16 +231,7 @@ export function PeqEditor({
         ariaLabel={t("sound.peqCurveLabel")}
         clippingHint={t("sound.eqClippingHint")}
         onChangeBandGain={(idx, gainDb) => updateBandField(idx, { gainDb }, false)}
-        onCommitBandGain={(idx) =>
-          flushKey(`peq_band_${idx}`, () =>
-            setDraftBands((prev) => {
-              if (!(idx in prev)) return prev;
-              const next = { ...prev };
-              delete next[idx];
-              return next;
-            })
-          )
-        }
+        onCommitBandGain={(idx) => flushKey(`peq_band_${idx}`, () => clearBandDraft(idx))}
       />
 
       <div className="flex flex-wrap items-center gap-2">
@@ -221,7 +254,11 @@ export function PeqEditor({
           onChange={(e) => {
             const next = Number(e.target.value);
             setDraftPreamp(next);
-            scheduleKey("peq_preamp", () => onChangePreamp(next));
+            scheduleKey(
+              "peq_preamp",
+              () => onChangePreamp(next),
+              () => setDraftPreamp(null)
+            );
           }}
           onPointerUp={() => flushKey("peq_preamp", () => setDraftPreamp(null))}
           onPointerCancel={() => flushKey("peq_preamp", () => setDraftPreamp(null))}

@@ -5,6 +5,7 @@ import type {
   AutoProfileRule,
   OutputTarget,
   SoundProfile,
+  SpeakerConnection,
 } from "../api/types";
 import type { I18nKey } from "../i18n";
 import { getProfileDisplayName } from "../lib/profileDisplay";
@@ -14,6 +15,7 @@ interface AutoRuleDialogProps {
   open: boolean;
   initialRule: AutoProfileRule | null;
   profiles: SoundProfile[];
+  speakerConnection?: SpeakerConnection;
   onSave: (rule: AutoProfileRule) => void;
   onClose: () => void;
 }
@@ -27,6 +29,7 @@ export function AutoRuleDialog({
   open,
   initialRule,
   profiles,
+  speakerConnection,
   onSave,
   onClose,
 }: AutoRuleDialogProps) {
@@ -226,6 +229,15 @@ export function AutoRuleDialog({
               </select>
             </label>
           </div>
+
+          {output === "speakers" && directMode === "on" && speakerConnection === "optical" && (
+            <div
+              role="status"
+              className="px-2.5 py-2 rounded-[8px] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[0.6875rem] text-[var(--status-warn-text)]"
+            >
+              {t("auto.opticalDirectConflictHint")}
+            </div>
+          )}
 
           {error && (
             <div role="alert" className="text-[0.75rem] text-[var(--status-error)]">
