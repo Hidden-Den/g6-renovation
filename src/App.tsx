@@ -357,6 +357,7 @@ export function App() {
   const inputSeqRef = useRef<Record<string, number>>({});
   const lightingColorSeqRef = useRef(0);
   const prevSubscribeKeyRef = useRef<string | null>(null);
+  const prevProfileIdRef = useRef<string | null>(null);
 
   const t = useCallback((key: I18nKey) => translate(locale, key), [locale]);
 
@@ -473,11 +474,17 @@ export function App() {
       });
     void g6Api.subscribe((snap) => {
       if (active) {
-        const key = `${snap.hid.output}|${snap.hid.directMode}|${snap.hid.spdifMode}|${snap.activeProfileId ?? ""}`;
-        if (prevSubscribeKeyRef.current !== null && prevSubscribeKeyRef.current !== key) {
+        const key = `${snap.hid.output}|${snap.hid.directMode}|${snap.hid.spdifMode}`;
+        const routeChanged =
+          prevSubscribeKeyRef.current !== null && prevSubscribeKeyRef.current !== key;
+        const profileSwitchedToOther =
+          prevProfileIdRef.current !== snap.activeProfileId &&
+          snap.activeProfileId !== null;
+        if (routeChanged || profileSwitchedToOther) {
           bumpDraftReset();
         }
         prevSubscribeKeyRef.current = key;
+        prevProfileIdRef.current = snap.activeProfileId;
         setState(snap);
         if (!snap.sbCommandRunning) setBannerDismissed(false);
       }

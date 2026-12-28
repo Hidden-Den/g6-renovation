@@ -251,15 +251,16 @@ mod platform {
         RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
     };
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_INFO, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
-        NIM_ADD, NIM_DELETE, NIM_MODIFY, NIS_HIDDEN, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-        GetWindowThreadProcessId, KillTimer, PostMessageW, PostQuitMessage, PostThreadMessageW,
-        RegisterClassW, SetTimer, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
-        WM_QUIT, WM_TIMER, WNDCLASSW,
+        AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        DispatchMessageW, FindWindowW, GetMessageW, GetWindowThreadProcessId, KillTimer,
+        PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SetTimer,
+        TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_QUIT, WM_TIMER,
+        WNDCLASSW,
     };
     use windows_core::{HSTRING, PCWSTR, PWSTR};
 
@@ -314,6 +315,11 @@ mod platform {
             let class_name = HSTRING::from(EVENT_WINDOW_CLASS);
             if let Ok(hwnd) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) {
                 if !hwnd.is_invalid() {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid != 0 {
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
                     let _ = PostMessageW(Some(hwnd), WM_APP_ACTIVATE_MAIN, WPARAM(0), LPARAM(0));
                 }
             }
@@ -512,10 +518,8 @@ mod platform {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: TOAST_ICON_ID,
-            uFlags: NIF_MESSAGE | NIF_STATE | NIF_TIP | NIF_INFO,
+            uFlags: NIF_MESSAGE | NIF_TIP | NIF_INFO,
             uCallbackMessage: WM_APP_TRAY_CB,
-            dwState: NIS_HIDDEN,
-            dwStateMask: NIS_HIDDEN,
             dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
             ..Default::default()
         };

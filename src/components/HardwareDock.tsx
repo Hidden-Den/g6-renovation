@@ -91,7 +91,9 @@ export function HardwareDock({
     if (audio.muted && next > 0 && !unmutingRef.current) {
       unmutingRef.current = true;
       clearPendingVolumeTimer();
-      onSetMute(false);
+      void Promise.resolve(onSetMute(false)).finally(() => {
+        unmutingRef.current = false;
+      });
     }
     scheduleVolumeSend(next);
   };
@@ -316,7 +318,9 @@ export function HardwareDock({
               if (optDsp.opticalVolumeMuted && next > -60 && !unmutingRef.current) {
                 unmutingRef.current = true;
                 clearPendingVolumeTimer();
-                onSetOpticalVolume(next, false);
+                void Promise.resolve(onSetOpticalVolume(next, false)).finally(() => {
+                  unmutingRef.current = false;
+                });
               } else {
                 scheduleOptDbSend(next);
               }

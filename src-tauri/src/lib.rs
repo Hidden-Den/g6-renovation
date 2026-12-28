@@ -182,8 +182,12 @@ pub fn run() {
             app.manage(Arc::clone(&backend));
 
             let initial_snap = backend.snapshot();
-            *backend.last_tray_key.lock().unwrap() = Some(crate::tray::tray_menu_key(&initial_snap));
             let applied_taskbar_light = setup_tray(app, &initial_snap)?;
+            let post_tray_snap = backend.snapshot();
+            if crate::tray::sync_tray_menu(app.handle(), &post_tray_snap) {
+                *backend.last_tray_key.lock().unwrap() =
+                    Some(crate::tray::tray_menu_key(&post_tray_snap));
+            }
 
             if let Some(window) = app.get_webview_window("main") {
                 apply_saved_window_bounds(&window, backend.saved_window_bounds());

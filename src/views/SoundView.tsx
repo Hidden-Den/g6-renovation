@@ -1282,6 +1282,7 @@ export function SoundView({
               )}
               <div className={!apoReady || !softwareDsp.peqEnabled ? "opacity-45" : ""}>
                 <PeqEditor
+                  key={`${hid.output}-${draftResetToken}`}
                   t={t}
                   peq={softwareDsp.peq}
                   enabled={softwareDsp.peqEnabled}

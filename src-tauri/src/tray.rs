@@ -294,13 +294,15 @@ fn build_tray_menu(app: &AppHandle, snap: &AppStateSnapshot) -> tauri::Result<Me
     Menu::with_items(app, &refs)
 }
 
-pub fn sync_tray_menu(app: &AppHandle, snap: &AppStateSnapshot) {
+pub fn sync_tray_menu(app: &AppHandle, snap: &AppStateSnapshot) -> bool {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
-        return;
+        return false;
     };
     if let Ok(menu) = build_tray_menu(app, snap) {
         let _ = tray.set_menu(Some(menu));
+        return true;
     }
+    false
 }
 
 pub fn setup_tray(app: &App, initial_snapshot: &AppStateSnapshot) -> tauri::Result<Option<bool>> {

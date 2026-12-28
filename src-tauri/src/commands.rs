@@ -469,17 +469,12 @@ impl BackendState {
     pub fn emit_state(&self, app: &AppHandle) {
         let snap = self.snapshot();
         let next_key = crate::tray::tray_menu_key(&snap);
-        let should_sync_tray = {
-            let mut key_guard = self.last_tray_key.lock().unwrap();
-            if key_guard.as_deref() != Some(next_key.as_str()) {
-                *key_guard = Some(next_key);
-                true
-            } else {
-                false
-            }
+        let needs_sync = {
+            let key_guard = self.last_tray_key.lock().unwrap();
+            key_guard.as_deref() != Some(next_key.as_str())
         };
-        if should_sync_tray {
-            crate::tray::sync_tray_menu(app, &snap);
+        if needs_sync && crate::tray::sync_tray_menu(app, &snap) {
+            *self.last_tray_key.lock().unwrap() = Some(next_key);
         }
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
     }
@@ -1179,7 +1174,11 @@ impl BackendState {
     }
 
     pub fn handle_hotkey(self: &Arc<Self>, app: &AppHandle, action: HotkeyAction) {
-        if self.hotkey_in_flight.swap(true, Ordering::SeqCst) {
+        let is_routing = matches!(
+            action,
+            HotkeyAction::ToggleOutput | HotkeyAction::ToggleDirect
+        );
+        if is_routing && self.hotkey_in_flight.swap(true, Ordering::SeqCst) {
             return;
         }
         let st = Arc::clone(self);
@@ -1187,13 +1186,15 @@ impl BackendState {
         if std::thread::Builder::new()
             .name("g6-hotkey-action".into())
             .spawn(move || {
-                struct HotkeyGuard<'a>(&'a AtomicBool);
+                struct HotkeyGuard<'a>(Option<&'a AtomicBool>);
                 impl Drop for HotkeyGuard<'_> {
                     fn drop(&mut self) {
-                        self.0.store(false, Ordering::SeqCst);
+                        if let Some(flag) = self.0 {
+                            flag.store(false, Ordering::SeqCst);
+                        }
                     }
                 }
-                let _guard = HotkeyGuard(&st.hotkey_in_flight);
+                let _guard = HotkeyGuard(is_routing.then_some(&st.hotkey_in_flight));
                 match action {
                     HotkeyAction::ToggleOutput => {
                         let next = match st.snapshot().hid.output {
@@ -1258,7 +1259,9 @@ impl BackendState {
             })
             .is_err()
         {
-            self.hotkey_in_flight.store(false, Ordering::SeqCst);
+            if is_routing {
+                self.hotkey_in_flight.store(false, Ordering::SeqCst);
+            }
         }
     }
 
@@ -2460,6 +2463,15 @@ pub async fn set_audio_format(
             guard.audio = audio;
             guard.clone()
         };
+        if snap.software_dsp_status.apo_connected {
+            let updated = st.sync_software_dsp_file();
+            let mut guard = st.snapshot.lock().unwrap();
+            guard.software_dsp_status = updated;
+            let final_snap = guard.clone();
+            drop(guard);
+            let _ = app.emit(EVENT_STATE_CHANGED, &final_snap);
+            return Ok(final_snap);
+        }
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)
     })
@@ -2527,6 +2539,15 @@ pub async fn set_channel_layout(
             guard.audio = audio;
             guard.clone()
         };
+        if snap.software_dsp_status.apo_connected {
+            let updated = st.sync_software_dsp_file();
+            let mut guard = st.snapshot.lock().unwrap();
+            guard.software_dsp_status = updated;
+            let final_snap = guard.clone();
+            drop(guard);
+            let _ = app.emit(EVENT_STATE_CHANGED, &final_snap);
+            return Ok(final_snap);
+        }
         let _ = app.emit(EVENT_STATE_CHANGED, &snap);
         Ok(snap)
     })
@@ -2587,7 +2608,13 @@ pub async fn set_sbx_master(
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let _ = st.hid.send(G6Command::SetSbxMaster(enabled))?;
-        Ok(st.clear_active_profile_after_manual_dsp(&app))
+        let snap = st.clear_active_profile_after_manual_dsp(&app);
+        if snap.software_dsp_status.apo_connected {
+            st.sync_software_dsp_file();
+            st.emit_state(&app);
+            return Ok(st.snapshot());
+        }
+        Ok(snap)
     })
     .await
     .map_err(|e| CommandError {
@@ -2606,7 +2633,13 @@ pub async fn set_scout_mode(
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let _ = st.hid.send(G6Command::SetScoutMode(enabled))?;
-        Ok(st.clear_active_profile_after_manual_dsp(&app))
+        let snap = st.clear_active_profile_after_manual_dsp(&app);
+        if snap.software_dsp_status.apo_connected {
+            st.sync_software_dsp_file();
+            st.emit_state(&app);
+            return Ok(st.snapshot());
+        }
+        Ok(snap)
     })
     .await
     .map_err(|e| CommandError {
